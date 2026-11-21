@@ -23,7 +23,7 @@ RAWTEXT — so their end tags match normally.
 | --- | --- | --- |
 | close-list-address-through-figcaption | address article aside blockquote center details dialog dir div dl dt dd fieldset figcaption | 5 |
 | close-list-figure-through-li | figure footer form h1 h2 h3 h4 h5 h6 header hgroup hr li | 3, 5 |
-| close-list-listing-through-xmp | listing main menu nav ol p plaintext pre section summary table ul xmp | 4, 5, 8 |
+| close-list-listing-through-xmp | listing main menu nav ol p plaintext pre section summary table ul xmp | 4, 5; table text is foster-parented |
 | close-p-truncates-inline-then-stray-p-end-tag | div again, with an open inline inside p and a stray `</p>` | 5, 6 |
 
 ### close-list-address-through-figcaption
@@ -436,8 +436,8 @@ Expected DOM outline (indented, one node per line, text in double quotes, attrib
         "j"
       p
         "11"
+      "k"
       table
-        "k"
       p
         "12"
       ul
@@ -449,10 +449,10 @@ Expected DOM outline (indented, one node per line, text in double quotes, attrib
 ```
 Expected serialization (the fixed point):
 ```html
-<!DOCTYPE html><html><head></head><body><p>1</p><listing>a</listing><p>2</p><main>b</main><p>3</p><menu>c</menu><p>4</p><nav>d</nav><p>5</p><ol>e</ol><p>6</p><p>f</p><p>7</p><plaintext>g</plaintext><p>8</p><pre>h</pre><p>9</p><section>i</section><p>10</p><summary>j</summary><p>11</p><table>k</table><p>12</p><ul>l</ul><p>13</p><xmp>m</xmp></body></html>
+<!DOCTYPE html><html><head></head><body><p>1</p><listing>a</listing><p>2</p><main>b</main><p>3</p><menu>c</menu><p>4</p><nav>d</nav><p>5</p><ol>e</ol><p>6</p><p>f</p><p>7</p><plaintext>g</plaintext><p>8</p><pre>h</pre><p>9</p><section>i</section><p>10</p><summary>j</summary><p>11</p>k<table></table><p>12</p><ul>l</ul><p>13</p><xmp>m</xmp></body></html>
 ```
 Expected parse errors: none
-Rules applied: 1, 2, 4 (`xmp` is RAWTEXT: `m` is kept verbatim and `</xmp>` terminates it; `listing`, `pre` and `plaintext` are not RAWTEXT in this subset, so their end tags match normally), 5 (listing main menu nav ol p plaintext pre section summary table ul xmp each close the open `p`; the `p` start tag is itself in the list, so the second `<p>` closes the `p` holding "6" and opens a sibling `p`), 8 (no implicit `tbody`: the text in `table` is a direct child as written), 9
+Rules applied: 1, 2, 4 (`xmp` is RAWTEXT: `m` is kept verbatim and `</xmp>` terminates it; `listing`, `pre` and `plaintext` are not RAWTEXT in this subset, so their end tags match normally), 5 (listing main menu nav ol p plaintext pre section summary table ul xmp each close the open `p`; the `p` start tag is itself in the list, so the second `<p>` closes the `p` holding "6" and opens a sibling `p`), 9; the non-whitespace text `k` directly inside `<table>` goes through the transient `in table text` mode and is foster-parented before the table in its parent (the `body`), so the table is left empty and `k` serializes between `</p>` and `<table>`
 
 ### close-p-truncates-inline-then-stray-p-end-tag
 

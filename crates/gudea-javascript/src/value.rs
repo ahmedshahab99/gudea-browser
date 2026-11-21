@@ -37,15 +37,18 @@
 //! - `to_debug_string` — **Implemented and tested** (stable, test-friendly).
 //! - RegExp exotic objects with a first-party matcher (see [`crate::regexp`])
 //!   are **Implemented and tested**; RegExp literals and the `RegExp`
-//!   constructor produce them. The remaining builtin prototypes
-//!   (`JSON`/`Promise`/`Map`/`Set`, ...) are still **Planned**.
+//!   constructor produce them. `JSON` is implemented in [`crate::json`];
+//!   the remaining builtin prototypes (`Promise`/`Map`/`Set`, ...) are still
+//!   **Planned**.
 //! - **Planned** (never faked): BigInt, Symbol, full builtin prototypes
-//!   (`Object`/`Array`/`String`/`Number`/`Math`/`JSON`/`Promise`/
-//!   `Map`/`Set`), property attributes (writable/enumerable/configurable),
-//!   Proxy, typed arrays. A deterministic builtin subset lives in
+//!   (`Object`/`Array`/`String`/`Number`/`Math`/`Promise`/`Map`/`Set`),
+//!   property attributes (writable/enumerable/configurable), Proxy, typed
+//!   arrays. A deterministic builtin subset lives in
 //!   [`crate::builtins`] and is resolved *by name* in
-//!   [`crate::interp::get_property`] (there are still no real prototype
-//!   objects). The default `ToPrimitive` behavior of `Object.prototype`/
+//!   [`crate::interp::get_property`]. Real prototype objects exist for
+//!   `Error`/its subtypes, `Function.prototype` (`call`/`apply`),
+//!   `RegExp.prototype` and `JSON` is a first-party global — see [`crate::json`].
+//!   The default `ToPrimitive` behavior of `Object.prototype`/
 //!   `Array.prototype` is emulated inside [`Value::to_primitive`] (documented
 //!   divergence: functions stringify to `"[object Function]"` — a source
 //!   printer for `Function.prototype.toString` is **Planned**).

@@ -20,9 +20,13 @@
 //!    wrapping. Floats are placed from the available line and shorten the
 //!    line boxes beside them; `clear` pushes the next block below floats.
 //!    Flex containers use [`flex`] instead (main-axis sizing and
-//!    distribution, cross-axis alignment, wrapping); grid containers use
-//!    [`grid`] (explicit tracks, gaps, sparse auto-placement, numeric
-//!    line/span placement, block-axis alignment). In-tree coordinates:
+//!    distribution, cross-axis alignment, wrapping, item `order`,
+//!    `align-content` and `justify-content: space-evenly`); grid containers
+//!    use [`grid`] (explicit tracks, gaps, sparse auto-placement, numeric
+//!    line/span placement, block-axis alignment). The four min/max size
+//!    constraints are clamped in every path with exact
+//!    [`BoxSizing`](gudea_engine::style::BoxSizing) interaction (see
+//!    [`constraints`]). In-tree coordinates:
 //!    absolute `x`, `y` relative to the box's own border top; the parent then
 //!    places the box.
 //! 3. [`positioning_pass`]-style positioning — relative offsets shift
@@ -45,19 +49,22 @@
 //! * List markers are a fixed `"• "` string (counters/`marker-position`
 //!   **Planned**).
 //! * Absolutely positioned boxes are blockified. Flexbox supports the
-//!   documented subset in [`flex`] (no `align-content`, `baseline`,
-//!   `wrap-reverse`, min/max sizing or fragmentation). Grid supports the
-//!   documented subset in [`grid`] (no named lines/areas, `auto-fit`/
-//!   `auto-fill`, dense packing, subgrid, full alignment or fragmentation).
+//!   documented subset in [`flex`] (no `baseline` or `wrap-reverse`). Grid
+//!   supports the documented subset in [`grid`] (no named lines/areas,
+//!   `auto-fit`/`auto-fill`, dense packing, subgrid, full alignment or
+//!   fragmentation). Min/max constraints are layout-owned inputs supplied via
+//!   [`StyleSource`] because the engine's `ComputedStyle` is a frozen contract;
+//!   see [`constraints`].
 //! * The static position of an absolute box is the containing block's
 //!   padding-box top-left; `position: fixed` is absolute against the viewport.
 //! * Line breaking happens at collapsed whitespace and around atomic inline
 //!   boxes only (UAX #14 **Planned**); `vertical-align` is **Planned** —
 //!   items are top-aligned in their line box; inline boxes report a union
 //!   rect across their line fragments (per-line inline border boxes
-//!   **Planned**); `min-width`/`max-width`/`min-height`/`max-height` are
-//!   **Planned**; percentage heights against an auto-height containing block
-//!   compute to `auto` (CSS-conformant).
+//!   **Planned**); `calc()` is a non-goal in the CSS/engine crates, so
+//!   constraints carry only `px`/`%`/`auto` (already-resolved `calc()` results
+//!   would arrive as `px`); percentage heights against an auto-height
+//!   containing block compute to `auto` (CSS-conformant).
 //!
 //! ## Coverage
 //!
@@ -79,12 +86,17 @@
 //!   left`/`center`/`right`, line-height-driven multi-line heights (n lines
 //!   → n × line-height), line fragments with x/width per line.
 //! * Flexbox: `flex-direction` (incl. reverse), `nowrap`/`wrap`,
-//!   `flex-grow`/`flex-shrink`/`flex-basis`, `justify-content`,
-//!   `align-items`/`align-self`, gaps, nested flex containers.
+//!   `flex-grow`/`flex-shrink`/`flex-basis`, `justify-content` (incl.
+//!   `space-evenly`), `align-items`/`align-self`, item `order`, gap, nested
+//!   flex containers, and `align-content` (`stretch`/`flex-start`/`center`/
+//!   `flex-end`/`space-between`/`space-around`) for wrapped lines.
 //! * Grid: `px`/`%`/`fr` tracks with `repeat()`, row/column gaps, sparse
 //!   row-major auto-placement, explicit line numbers (incl. negative) and
 //!   `span N`, mixed explicit/auto items, `align-items`/`align-self`,
 //!   nested grids and `inline-grid`.
+//! * Size constraints: `min-width`/`max-width`/`min-height`/`max-height` on
+//!   block, flex and grid items with `px`/percentage values, `min` winning
+//!   over `max`, and exact `content-box`/`border-box` interaction.
 //! * Floats (documented subset): `float: left|right` boxes stack from the
 //!   available line, their width/margins form the footprint, line boxes wrap
 //!   on the space left between left and right floats, the footprint is
@@ -118,12 +130,14 @@
 //!   newline emits an empty final line.
 //!
 //! **Planned** (unsupported — not faked):
-//! * Tables, full CSS Box Alignment (`align-content`, baseline alignment,
-//!   `space-evenly`, `wrap-reverse`), intrinsic flex sizing and
+//! * Tables, baseline alignment, `wrap-reverse`, intrinsic flex sizing and
 //!   fragmentation (pagination/columns). Grid non-goals (all unsupported,
 //!   never faked): implicit named lines/areas, `auto-fit`/`auto-fill`,
 //!   dense packing, subgrid, `justify-items`/`justify-self`/`align-content`,
-//!   `minmax()`/`fit-content()`, grid fragmentation.
+//!   `minmax()`/`fit-content()`, grid item `order`, grid fragmentation.
+//!   `calc()`-based constraints are unsupported: the CSS/engine crates reject
+//!   `calc()` and [`SizeValue`](gudea_engine::style::SizeValue) has no variant
+//!   for it; a pre-resolved `px` result is of course accepted.
 //! * Full CSS 2.1 float rules beyond the documented subset: float
 //!   fragmentation/line wrapping onto a new row, `shape-outside`, floats in
 //!   table formatting contexts, BFC-root float containment via `overflow`,
@@ -135,13 +149,13 @@
 //!   justify`, bidirectional text.
 //! * Fragmentation (pagination/columns), scrollbars, `overflow: auto/scroll`
 //!   behavior (clip rects are recorded; scrolling is not implemented).
-//! * `min-width`/`max-width`/`min-height`/`max-height`, `z-index` and
-//!   painting order.
+//! * `z-index` and painting order.
 //!
 //! **Blocked**: none.
 
 #![forbid(unsafe_code)]
 
+pub mod constraints;
 pub mod geometry;
 pub mod image;
 pub mod model;
@@ -155,6 +169,7 @@ mod inline;
 mod position;
 mod tree;
 
+pub use constraints::{AlignContent, LayoutConstraints, LayoutExtras, LayoutJustifyContent};
 pub use geometry::Rect;
 pub use image::{
     parse_length_attr, CachedImage, ImageBox, ImageCache, ImageHandle, ImageSize,

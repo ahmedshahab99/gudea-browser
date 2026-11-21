@@ -217,9 +217,12 @@ fn sample_document_structure() {
     let br = body_elements[5];
     assert_eq!(doc.child_count(br), 0, "br must not have children");
 
-    // Table as written (no foster parenting, no implicit tbody).
+    // Spec: bare rows in a table get an implied tbody.
     let table = body_elements[6];
-    let rows = element_children(doc, table);
+    let sections = element_children(doc, table);
+    assert_eq!(sections.len(), 1);
+    assert_eq!(doc.tag_name(sections[0]), Some("tbody"));
+    let rows = element_children(doc, sections[0]);
     assert_eq!(rows.len(), 2);
     let cells: Vec<String> = rows
         .iter()
@@ -450,8 +453,12 @@ fn malformed_document_recovers_with_implied_end_tags() {
     assert_eq!(doc.text_content(options[0]), "a");
     assert_eq!(doc.text_content(options[1]), "b");
 
-    // Table as written: <td> closes <td>, </table> truncates the stack.
-    let rows = element_children(doc, body_elements[7]);
+    // Spec: `<td>` closes `<td>`, `</table>` truncates the stack, and the
+    // bare row is wrapped in an implied tbody.
+    let sections = element_children(doc, body_elements[7]);
+    assert_eq!(sections.len(), 1);
+    assert_eq!(doc.tag_name(sections[0]), Some("tbody"));
+    let rows = element_children(doc, sections[0]);
     assert_eq!(rows.len(), 1);
     let cells = element_children(doc, rows[0]);
     assert_eq!(cells.len(), 2);

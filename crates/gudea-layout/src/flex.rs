@@ -2,9 +2,10 @@
 //!
 //! Supported: `flex-direction` (four values), `flex-wrap: nowrap|wrap`,
 //! `justify-content` (`flex-start`, `center`, `flex-end`, `space-between`,
-//! `space-around`), `align-items`/`align-self` (`stretch`, `center`,
-//! `flex-start`, `flex-end`), `flex-grow`/`flex-shrink`/`flex-basis` and
-//! `row-gap`/`column-gap`.
+//! `space-around`, `space-evenly`), `align-items`/`align-self` (`stretch`,
+//! `center`, `flex-start`, `flex-end`), `flex-grow`/`flex-shrink`/`flex-basis`,
+//! `row-gap`/`column-gap`, item `order`, min/max size constraints and
+//! `align-content` for the cross-axis distribution of wrapped lines.
 //!
 //! # Algorithm
 //!
@@ -21,31 +22,40 @@
 //!    (proportional to the factor). Negative free space is distributed by
 //!    `flex-shrink`, scaled by `flex-shrink × flex-basis` per CSS, and
 //!    clamped at zero (min-content floors are **Planned**).
-//! 4. **Placement.** `justify-content` distributes any leftover main space;
+//! 4. **Placement.** Items are visited in ascending `order` (stable for ties).
+//!    `justify-content` distributes any leftover main space;
 //!    `align-items`/`align-self` position each item in its line's cross axis,
-//!    with `stretch` overriding an `auto` cross size. Reverse directions
-//!    reverse the main-axis order/flow only (the cross axis is unchanged).
+//!    with `stretch` overriding an `auto` cross size. `align-content`
+//!    distributes the cross-axis free space between wrapped lines. Reverse
+//!    directions reverse the main-axis order/flow only (the cross axis is
+//!    unchanged).
 //!
 //! # Documented limitations
 //!
-//! * No `align-content`, `place-*` shorthands, `baseline` alignment,
-//!   `space-evenly`, or `wrap-reverse` (not modeled by the frozen enums).
+//! * No `place-*` shorthands, `baseline` alignment or `wrap-reverse` (not
+//!   modeled by the frozen enums). `align-content` supports the six values
+//!   documented in [`crate::constraints::AlignContent`]; `space-evenly` is
+//!   available only for main-axis `justify-content`.
 //! * Intrinsic sizing uses the existing approximate text measurer and
 //!   shrink-to-fit machinery; `flex-basis: content` is treated as `auto`.
 //! * Auto margins on flex items compute to zero (they do not absorb free
 //!   space). Percentage margins resolve against the container's width for
 //!   both axes, matching the rest of the engine.
 //! * A column flex container with `height: auto` has an indefinite main size,
-//!   so grow/shrink are no-ops and `wrap` places all items on one line.
-//! * `order`, out-of-flow absolute positioning as flex items (they are
-//!   skipped by normal flow and positioned later by `crate::position`),
-//!   min/max size constraints and fragmentation are **Planned**.
+//!   so grow/shrink are no-ops and `wrap` places all items on one line;
+//!   `align-content` then has no free cross space to distribute.
+//! * Min/max constraints act as floors/caps on the item's content size with
+//!   exact `box-sizing` interaction (see [`crate::constraints`]). They are
+//!   applied after grow/shrink so `min-*` overrides shrinking. Out-of-flow
+//!   absolute items are skipped here and positioned by `crate::position`;
+//!   fragmentation is **Planned**.
 
-use gudea_engine::style::{
-    AlignItems, AlignSelf, BoxSizing, FlexDirection, FlexWrap, JustifyContent, SizeValue,
-};
+use gudea_engine::style::{AlignItems, AlignSelf, BoxSizing, FlexDirection, FlexWrap, SizeValue};
 
 use crate::block::{layout_block, ContainingBlock, WidthMode};
+use crate::constraints::{
+    clamp_axis, clamp_content_size, AlignContent, LayoutConstraints, LayoutJustifyContent,
+};
 use crate::geometry::{resolve_or_zero, resolve_px};
 use crate::model::LayoutBox;
 use crate::text::TextMeasurer;
@@ -67,6 +77,12 @@ struct ItemInfo {
     mb: f32,
     border_pad_main: f32,
     border_pad_cross: f32,
+    /// Definite percentage basis for the item's main-axis min/max constraints.
+    main_basis: Option<f32>,
+    /// The item's min/max size constraints.
+    constraints: LayoutConstraints,
+    /// `box-sizing` used to interpret those constraints.
+    box_sizing: BoxSizing,
 }
 
 /// Lays out the in-flow flex items of container `b`.
@@ -84,6 +100,16 @@ pub(crate) fn layout_flex_children(
     measurer: &dyn TextMeasurer,
 ) -> f32 {
     let style = b.style;
+    // CSS `order`: ascending, with a stable sort so ties keep DOM order.
+    // `ordered[pos]` maps a position in the flexing loops back to the child.
+    let mut ordered: Vec<usize> = in_flow.to_vec();
+    ordered.sort_by_key(|&i| b.children[i].extras.order);
+    // `space-evenly` is the one layout-only `justify-content` value.
+    let justify = b
+        .extras
+        .justify_content
+        .unwrap_or_else(|| style.justify_content.into());
+    let align_content = b.extras.align_content;
     let horizontal = matches!(
         style.flex_direction,
         FlexDirection::Row | FlexDirection::RowReverse
@@ -106,6 +132,13 @@ pub(crate) fn layout_flex_children(
         if horizontal { cb_height } else { content_width },
     )
     .unwrap_or(0.0);
+    // A definite cross size gives `align-content` free space to distribute;
+    // for a row flex container with `height: auto` the cross size is indefinite.
+    let cross_size = if horizontal {
+        content_h_spec
+    } else {
+        Some(content_width)
+    };
 
     // ---- 1. measure pass ----
     let measure_cb = ContainingBlock {
@@ -118,10 +151,11 @@ pub(crate) fn layout_flex_children(
     } else {
         WidthMode::Fill
     };
-    let mut items: Vec<ItemInfo> = Vec::with_capacity(in_flow.len());
-    for &idx in in_flow {
+    let mut items: Vec<ItemInfo> = Vec::with_capacity(ordered.len());
+    for &idx in &ordered {
         let child = &mut b.children[idx];
         let s = child.style;
+        let c = child.extras.constraints;
         let _ = layout_block(child, &measure_cb, measure_mode, None, false, measurer);
         let border_pad_h =
             s.border_width.left + s.padding.left + s.padding.right + s.border_width.right;
@@ -144,6 +178,9 @@ pub(crate) fn layout_flex_children(
         let margins_main = if horizontal { ml + mr } else { mt + mb };
         let margins_cross = if horizontal { mt + mb } else { ml + mr };
 
+        // Percentage min/max constraints resolve against the definite main
+        // size (the container's content box in this axis).
+        let main_basis = if main_definite { Some(main_size) } else { None };
         let main_content = match s.flex_basis {
             SizeValue::Auto => {
                 if horizontal {
@@ -160,6 +197,7 @@ pub(crate) fn layout_flex_children(
                 }
             }
         };
+        let main_content = clamp_axis(&s, c, main_content, main_basis, border_pad_main, horizontal);
         let cross_content = if horizontal {
             child.content_box.height
         } else {
@@ -178,6 +216,9 @@ pub(crate) fn layout_flex_children(
             mb,
             border_pad_main,
             border_pad_cross,
+            main_basis,
+            constraints: c,
+            box_sizing: s.box_sizing,
         });
     }
 
@@ -206,13 +247,67 @@ pub(crate) fn layout_flex_children(
         lines.push(current);
     }
 
+    // Cross size of each line, then `align-content` distributes the
+    // container's free cross space between/around the wrapped lines. With an
+    // indefinite cross size there is no free space, so `stretch` is a no-op
+    // and lines stack exactly as before.
+    let line_crosses: Vec<f32> = lines
+        .iter()
+        .map(|line| line.iter().map(|&i| items[i].cross).fold(0.0f32, f32::max))
+        .collect();
+    let lines_count = lines.len();
+    let free_cross = cross_size
+        .map(|size| {
+            (size
+                - line_crosses.iter().sum::<f32>()
+                - cross_gap * lines_count.saturating_sub(1) as f32)
+                .max(0.0)
+        })
+        .unwrap_or(0.0);
+    let (lead_line, extra_line_gap, stretch_each) = match align_content {
+        AlignContent::Stretch => (
+            0.0,
+            0.0,
+            if lines_count > 0 {
+                free_cross / lines_count as f32
+            } else {
+                0.0
+            },
+        ),
+        AlignContent::FlexStart => (0.0, 0.0, 0.0),
+        AlignContent::Center => (free_cross / 2.0, 0.0, 0.0),
+        AlignContent::FlexEnd => (free_cross, 0.0, 0.0),
+        AlignContent::SpaceBetween => (
+            0.0,
+            if lines_count > 1 {
+                free_cross / (lines_count - 1) as f32
+            } else {
+                0.0
+            },
+            0.0,
+        ),
+        AlignContent::SpaceAround => (
+            if lines_count > 0 {
+                free_cross / (2.0 * lines_count as f32)
+            } else {
+                0.0
+            },
+            if lines_count > 0 {
+                free_cross / lines_count as f32
+            } else {
+                0.0
+            },
+            0.0,
+        ),
+    };
+
     // ---- 3./4. flexing + placement, one line at a time ----
     let cross_start = if horizontal {
         content_top
     } else {
         b.content_box.x
     };
-    let mut cross_cursor = cross_start;
+    let mut cross_pos = cross_start + lead_line;
     let mut max_line_extent = 0.0f32;
     for (line_idx, line) in lines.iter().enumerate() {
         let n = line.len();
@@ -243,27 +338,61 @@ pub(crate) fn layout_flex_children(
                 }
             }
         }
+        // Min/max constraints are floors/caps on the used content size and
+        // are applied *after* grow/shrink, so `min-*` overrides shrinking and
+        // `max-*` caps growth. Keeping this consistent with `final_main` makes
+        // the subsequent `justify-content` math agree with the final boxes.
+        for (k, &pos) in line.iter().enumerate() {
+            let info = &items[pos];
+            let margins = if horizontal {
+                info.ml + info.mr
+            } else {
+                info.mt + info.mb
+            };
+            let content = (final_main[k] - info.border_pad_main - margins).max(0.0);
+            let (min, max) = if horizontal {
+                (info.constraints.min_width, info.constraints.max_width)
+            } else {
+                (info.constraints.min_height, info.constraints.max_height)
+            };
+            let used = clamp_content_size(
+                content,
+                min,
+                max,
+                info.main_basis,
+                info.border_pad_main,
+                info.box_sizing,
+            );
+            final_main[k] = used + info.border_pad_main + margins;
+        }
         let final_sum: f32 = final_main.iter().sum();
         let leftover = if main_definite {
             (main_size - final_sum - gaps_total).max(0.0)
         } else {
             0.0
         };
-        let (lead, extra_gap) = match style.justify_content {
-            JustifyContent::FlexStart => (0.0, 0.0),
-            JustifyContent::Center => (leftover / 2.0, 0.0),
-            JustifyContent::FlexEnd => (leftover, 0.0),
-            JustifyContent::SpaceBetween => {
+        let (lead, extra_gap) = match justify {
+            LayoutJustifyContent::FlexStart => (0.0, 0.0),
+            LayoutJustifyContent::Center => (leftover / 2.0, 0.0),
+            LayoutJustifyContent::FlexEnd => (leftover, 0.0),
+            LayoutJustifyContent::SpaceBetween => {
                 if n > 1 {
                     (0.0, leftover / (n - 1) as f32)
                 } else {
                     (0.0, 0.0)
                 }
             }
-            JustifyContent::SpaceAround => (leftover / (2.0 * n as f32), leftover / n as f32),
+            LayoutJustifyContent::SpaceAround => (leftover / (2.0 * n as f32), leftover / n as f32),
+            // n+1 equal spaces (before, between and after the items).
+            LayoutJustifyContent::SpaceEvenly => {
+                let each = leftover / (n + 1) as f32;
+                (each, each)
+            }
         };
 
-        let line_cross = line.iter().map(|&i| items[i].cross).fold(0.0f32, f32::max);
+        // `align-content: stretch` enlarges the line's cross size; items with
+        // `align-items: stretch` then fill the enlarged line.
+        let line_cross = line_crosses[line_idx] + stretch_each;
         let main_start = if horizontal {
             b.content_box.x
         } else {
@@ -279,11 +408,13 @@ pub(crate) fn layout_flex_children(
         } else {
             main_start + lead
         };
-        // Items are always visited in DOM order; `pos` walks backwards for
-        // reverse directions, so a second reversal here would undo it.
+        // Items are visited in `order` order; `pos` (the main-axis cursor)
+        // walks backwards for reverse directions, so a second reversal here
+        // would undo it.
         for k in 0..n {
-            let i = line[k];
-            let info = &items[i];
+            let item_pos = line[k];
+            let i = ordered[item_pos];
+            let info = &items[item_pos];
             let align = match info.align_self {
                 AlignSelf::Auto => style.align_items,
                 AlignSelf::Stretch => AlignItems::Stretch,
@@ -318,11 +449,11 @@ pub(crate) fn layout_flex_children(
             let (border_x, border_y) = if horizontal {
                 (
                     main_border + margin_main_start,
-                    cross_cursor + cross_offset + margin_cross_start,
+                    cross_pos + cross_offset + margin_cross_start,
                 )
             } else {
                 (
-                    cross_cursor + cross_offset + margin_cross_start,
+                    cross_pos + cross_offset + margin_cross_start,
                     main_border + margin_main_start,
                 )
             };
@@ -371,18 +502,16 @@ pub(crate) fn layout_flex_children(
             };
         }
         max_line_extent = max_line_extent.max(final_sum + gaps_total);
-        cross_cursor += line_cross;
-        if line_idx + 1 < lines.len() {
-            cross_cursor += cross_gap;
-        }
+        cross_pos += line_cross + cross_gap + extra_line_gap;
     }
 
     // The returned value is a *vertical* content bottom. For a row flex
     // container the cross axis is vertical (lines stack downward); for a
     // column container the main axis is vertical and lines are parallel
-    // columns, so their largest vertical extent wins.
+    // columns, so their largest vertical extent wins. With a definite cross
+    // size this return is overridden by the container's specified height.
     if horizontal {
-        cross_cursor
+        cross_pos - cross_gap - extra_line_gap
     } else {
         content_top + max_line_extent
     }

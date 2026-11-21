@@ -6,7 +6,7 @@ Conformance oracle for rule 5's `caption`/`colgroup` clause: the two close one a
 | --- | --- | --- |
 | caption-start-tag-closes-colgroup | `caption` start tag closes the open `colgroup` | 1, 2, 3, 5, 8, 9 |
 | colgroup-start-tag-closes-caption | `colgroup` start tag closes the open `caption` | 1, 2, 3, 5, 6, 8, 9 |
-| tr-start-tag-closes-colgroup | row tag `tr` closes the open `colgroup` | 1, 2, 3, 5, 6, 8, 9 |
+| tr-start-tag-closes-colgroup | row tag `tr` closes the open `colgroup`, then gets an implied `tbody` | 1, 2, 3, 5, 6, 9 |
 | section-tags-close-caption-and-colgroup | `thead` closes `caption`, `tbody` closes `colgroup` | 1, 2, 3, 5, 6, 8, 9 |
 
 ### caption-start-tag-closes-colgroup
@@ -106,16 +106,17 @@ Expected DOM outline (indented, one node per line, text in double quotes, attrib
       table
         colgroup
           col
-        tr
-          td
-            "a"
+        tbody
+          tr
+            td
+              "a"
 ```
 Expected serialization (the fixed point):
 ```html
-<!DOCTYPE html><html><head></head><body><table><colgroup><col></colgroup><tr><td>a</td></tr></table></body></html>
+<!DOCTYPE html><html><head></head><body><table><colgroup><col></colgroup><tbody><tr><td>a</td></tr></tbody></table></body></html>
 ```
 Expected parse errors: none
-Rules applied: 1, 2, 3, 5 (`tr` is a row tag, so its start tag closes the open `colgroup`; `td` closes only `td`/`th`, none open here), 6 (`</td>`, `</tr>`, `</table>` close their nearest matching open elements), 8 (`tr` attaches to `table` and `td` to `tr` exactly as written — no `tbody` layer appears), 9
+Rules applied: 1, 2, 3, 5 (`tr` is a row tag, so its start tag closes the open `colgroup`; `td` closes only `td`/`th`, none open here), 6 (`</td>`, `</tr>`, `</table>` close their nearest matching open elements), 9; after `colgroup` is closed, the `in table` mode inserts an implied `tbody` for the bare `<tr>`, so the row and its cell are nested under it rather than being direct children of `table`.
 
 ### section-tags-close-caption-and-colgroup
 

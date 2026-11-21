@@ -17,8 +17,12 @@
 //!   point — **Implemented and tested**.
 //! - Nested rule lists in `@media` / `@supports` / `@container` blocks —
 //!   **Implemented and tested**.
-//! - Structured [`MediaQueryList`] on `@media` at-rules (raw prelude retained
-//!   for serialization) — **Implemented and tested**.
+//! - Structured [`MediaQueryList`] on `@media` at-rules and
+//!   [`crate::supports::SupportsCondition`] on `@supports` at-rules (raw
+//!   prelude retained for serialization) — **Implemented and tested**.
+//! - Structured [`crate::math::MathExpr`] on declarations whose value starts
+//!   with `calc()`/`min()`/`max()`/`clamp()` (raw value retained for
+//!   serialization) — **Implemented and tested**.
 //! - `@import` / `@charset` / `@namespace` stored as at-rules with raw
 //!   preludes — **Implemented and tested** (preludes are not interpreted).
 //! - Custom property values preserved verbatim (raw source text) —
@@ -31,14 +35,17 @@
 //! - Inheritance — **Planned**.
 //! - Media-query condition *evaluation* happens in `gudea-engine`; the AST is
 //!   parsed here — **Implemented there**.
-//! - Supports / container condition evaluation — **Planned**.
+//! - Supports condition evaluation happens in `gudea-engine`; the AST is
+//!   parsed here — **Implemented there**. Container conditions — **Planned**.
 //! - Animations / transitions — **Planned**.
-//! - Flex / grid / any property *value semantics*: every declaration is
-//!   stored as raw text only; values are **Parsed as declarations only**.
+//! - Flex / grid / math / any property *value semantics*: declaration values
+//!   are stored as raw text only; [`crate::grid`] and [`crate::math`] parse
+//!   documented subsets into additive structured helpers only.
 //! - Selector matching against a DOM — **Planned**.
 
 use crate::media::MediaQueryList;
 use crate::selector::SelectorList;
+use crate::supports::SupportsCondition;
 use crate::token::{serialize_ident, Token};
 
 /// A parsed stylesheet: an ordered list of rules.
@@ -81,6 +88,12 @@ pub struct AtRule {
     /// treated as "matches all". Serialization always uses `prelude`, so
     /// adding this field does not affect the fixed point.
     pub media: Option<MediaQueryList>,
+    /// Structured `@supports` condition AST, present only for `@supports`
+    /// rules whose prelude parsed successfully. `None` for every other
+    /// at-rule and on a malformed prelude (a parse error is recorded); it is
+    /// never treated as "always true". Serialization always uses `prelude`,
+    /// so adding this field does not affect the fixed point.
+    pub supports: Option<SupportsCondition>,
     /// The block, if any.
     pub block: AtRuleBlock,
 }
@@ -109,6 +122,12 @@ pub struct Declaration {
     pub value_raw: String,
     /// The value as component-value tokens (whitespace tokens included).
     pub value: Vec<Token>,
+    /// Structured math expression when the value starts with `calc()`,
+    /// `min()`, `max()` or `clamp()` (see [`crate::math`]). `None` for all
+    /// other values, or when a math-function value is malformed (a parse
+    /// error is recorded in that case). Purely additive: serialization
+    /// always uses `value_raw`, never this field.
+    pub math: Option<crate::math::MathExpr>,
     /// `!important` flag.
     pub important: bool,
     /// True when the name starts with `--`.
@@ -225,6 +244,7 @@ mod tests {
             name: "color".into(),
             value_raw: "red".into(),
             value: vec![Token::Ident("red".into())],
+            math: None,
             important: true,
             is_custom_property: false,
         };
@@ -233,6 +253,7 @@ mod tests {
             name: "--x".into(),
             value_raw: "a/*keep*/b".into(),
             value: vec![],
+            math: None,
             important: false,
             is_custom_property: true,
         };

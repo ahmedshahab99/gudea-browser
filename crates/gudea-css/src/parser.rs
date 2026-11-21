@@ -17,8 +17,12 @@
 //!   `@container` blocks stored as nested rule lists; `@import` /
 //!   `@charset` / `@namespace` stored with raw preludes —
 //!   **Implemented and tested**.
-//! - `@media` preludes parsed into [`crate::media::MediaQueryList`] with
+//! - `@media` preludes parsed into [`crate::media::MediaQueryList`] and
+//!   `@supports` preludes into [`crate::supports::SupportsCondition`], with
 //!   recorded errors and recovery on malformed preludes —
+//!   **Implemented and tested**.
+//! - Declaration values starting with a math function parsed into
+//!   [`crate::math::MathExpr`] (additive; raw value still serialized) —
 //!   **Implemented and tested**.
 //! - Declaration parsing with `!important` detection; invalid declarations
 //!   dropped and recorded as errors — **Implemented and tested**.
@@ -37,16 +41,19 @@
 //!
 //! NOT in this milestone (documented, not faked):
 //! - Selector matching, cascade, computed values, inheritance — **Planned**.
-//! - Media/supports/container condition evaluation — **Planned**.
+//! - Media/supports condition evaluation (ASTs are parsed here, evaluated in
+//!   `gudea-engine`) and container condition parsing/evaluation — **Planned**.
 //! - `@keyframes` / animation semantics (`@keyframes` bodies are stored as
 //!   raw at-rule blocks only) — **Planned**.
 //! - Property value semantics of any kind (flex/grid/…) — values are
 //!   **Parsed as declarations only**.
 
 use crate::error::ParseError;
+use crate::math::parse_math_expr_from_tokens;
 use crate::media::parse_media_query_list;
 use crate::selector::parse_selector_list_from_tokens;
 use crate::stylesheet::{AtRule, AtRuleBlock, Declaration, QualifiedRule, Rule, Stylesheet};
+use crate::supports::parse_supports_condition;
 use crate::token::{SpannedToken, Token};
 use crate::tokenizer::Tokenizer;
 
@@ -237,10 +244,28 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
+        // Parse `@supports` preludes into a structured condition AST. As with
+        // `@media`, the raw prelude above is used for serialization and a
+        // malformed prelude records an error without dropping the rule.
+        let supports = if name.eq_ignore_ascii_case("supports") {
+            match parse_supports_condition(&self.tokens[prelude_start..prelude_end]) {
+                Ok(cond) => Some(cond),
+                Err(e) => {
+                    self.err(
+                        e.position,
+                        format!("invalid @supports prelude: {}", e.message),
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
         Some(AtRule {
             name,
             prelude,
             media,
+            supports,
             block,
         })
     }
@@ -344,10 +369,34 @@ impl<'a> Parser<'a> {
 
         let value: Vec<Token> = range[begin..end].iter().map(|t| t.token.clone()).collect();
         let value_raw = self.raw_text(val_start + begin, val_start + end);
+
+        // Attach a structured math AST when (and only when) the value starts
+        // with one of the four supported math functions. Other values (and
+        // custom properties) keep `math: None`: arbitrary CSS values are never
+        // guessed to be math. A malformed math-function value is recorded as
+        // an error but the declaration itself is still kept verbatim (CSS
+        // error recovery), exactly like a malformed @media prelude.
+        let math = match value.first() {
+            Some(Token::Function(fname)) if !name.starts_with("--") && is_math_function(fname) => {
+                match parse_math_expr_from_tokens(&range[begin..end]) {
+                    Ok(expr) => Some(expr),
+                    Err(e) => {
+                        self.err(
+                            e.position,
+                            format!("invalid math expression: {}", e.message),
+                        );
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
+
         Some(Declaration {
             name: name.clone(),
             value_raw,
             value,
+            math,
             important,
             is_custom_property: name.starts_with("--"),
         })
@@ -438,6 +487,14 @@ impl<'a> Parser<'a> {
         }
         self.input[self.tokens[from].start..self.tokens[to - 1].end].to_string()
     }
+}
+
+/// True when a function name is one of the four supported math functions.
+fn is_math_function(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "calc" | "min" | "max" | "clamp"
+    )
 }
 
 /// Strip a trailing `!important` from the value tokens.

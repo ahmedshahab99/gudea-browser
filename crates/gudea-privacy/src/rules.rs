@@ -13,6 +13,9 @@
 //! | `^` | separator: one character outside `[A-Za-z0-9_-.%]`, or end of URL |
 //! | `@@rule` | exception (allow) rule; any of the forms above |
 //! | `rule$options` | options (below) |
+//! | `/regex/flags` | regex rule (flags `i`/`u`; see [`crate::regex`]) |
+//! | `rule$removeparam=name` | strip a query parameter (data-only rewrite) |
+//! | `rule$replace=/re/repl/flags` | regex string rewrite (data-only) |
 //! | `domain##selector` | element-hiding rule (see [`crate::element`]) |
 //! | `domain#@#selector` | element-hiding exception rule |
 //!
@@ -38,24 +41,32 @@
 //!   exception rules (see the precedence table in [`crate::matcher`]).
 //!   `$important` on an exception rule is a parse error.
 //!
-//! Options are ASCII case-insensitive. Any *other* option (e.g. `match-case`,
-//! `popup`) is **unsupported**: the rule is dropped and a [`RuleParseError`]
-//! explains why. Malformed rules are never applied and never panic the
-//! parser — every dropped rule produces a per-rule error with its line
-//! number, source text, and reason.
+//! * **`removeparam=a|b`**: query-parameter names to remove from a matching
+//!   URL. Purely data-only; see [`crate::matcher::Decision::transformed_url`].
+//! * **`replace=/pattern/replacement/flags`**: regex rewrite of a matching
+//!   URL; `$0`–`$9` are capture references and `$$` a literal dollar sign.
+//!   Commas inside the value do not split the option list. A transform on an
+//!   exception rule is a parse error.
+//!
+//! Options are ASCII case-insensitive (values keep their case). Any *other*
+//! option (e.g. `match-case`, `popup`) is **unsupported**: the rule is dropped
+//! and a [`RuleParseError`] explains why. Malformed rules are never applied
+//! and never panic the parser — every dropped rule produces a per-rule error
+//! with its line number, source text, and reason.
 //!
 //! # Status / coverage
 //!
-//! The subset above plus `##` / `#@#` element-hiding rules with descendant /
-//! child combinators is **Implemented and tested** (see [`crate::element`]
-//! for the selector grammar). Full EasyList / uBlock Origin syntax
-//! (regular-expression rules, pseudo-classes and attribute selectors in
-//! cosmetic filters, scriptlet injection, `replace`/`removeparam` modifiers,
-//! redirects, …) is **Planned** — do not treat this parser as
-//! EasyList-compatible.
+//! The subset above, regex rules, data-only transforms, and `##` / `#@#`
+//! element-hiding rules with combinators and `:has-text`/`:has` are
+//! **Implemented and tested** (see [`crate::element`] and [`crate::regex`]).
+//! [`serialize_rules`] round-trips every supported form. Full EasyList /
+//! uBlock Origin syntax (scriptlet injection, attribute selectors, redirects,
+//! `$match-case`, `$` inside plain patterns, …) is **Planned** — do not treat
+//! this parser as EasyList-compatible.
 
 use crate::classify::ResourceType;
 use crate::element::{parse_element_selector, ElementSelector};
+use crate::regex::{self, Regex};
 use std::fmt;
 
 /// One token of a URL pattern.
@@ -68,6 +79,10 @@ pub enum Segment {
     /// `^` — matches one separator character (anything except ASCII
     /// alphanumerics and `_`, `-`, `.`, `%`) or the end of the URL.
     Separator,
+    /// A regex rule `/pattern/flags`. Such a rule is always the *only* segment
+    /// of its pattern and matches (searches) the whole URL; its own `^`/`$`
+    /// anchors therefore refer to the URL boundaries.
+    Regex(Regex),
 }
 
 /// A compiled URL pattern.
@@ -119,6 +134,31 @@ pub struct RuleOptions {
     pub domain_exclude: Vec<String>,
     /// `$important`: this blocking rule beats `@@` exceptions.
     pub important: bool,
+    /// `$removeparam=name` entries: query parameters to strip from a matching
+    /// request URL. This is a data-only rewrite; no network I/O is performed.
+    pub removeparam: Vec<String>,
+    /// `$replace=/pattern/replacement/flags`, a data-only regex rewrite of a
+    /// matching request URL.
+    pub replace: Option<Replace>,
+}
+
+impl RuleOptions {
+    /// Does this rule carry a data-only URL transform?
+    pub fn has_transform(&self) -> bool {
+        !self.removeparam.is_empty() || self.replace.is_some()
+    }
+}
+
+/// A parsed `$replace=/pattern/replacement/flags` modifier.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Replace {
+    /// Regex source text between the first pair of slashes.
+    pub source: String,
+    /// Regex flags after the final slash (e.g. `"i"`).
+    pub flags: String,
+    /// Replacement text between the second pair of slashes. `$0`–`$9` are
+    /// capture references and `$$` is a literal dollar sign.
+    pub replacement: String,
 }
 
 /// A parsed filter rule with its source text and assigned id.
@@ -141,6 +181,124 @@ impl Rule {
     pub fn is_important(&self) -> bool {
         self.options.important
     }
+
+    /// Render this rule as canonical filter text. Re-parsing the result is
+    /// guaranteed to yield an equivalent rule (`id`/`raw` are regenerated;
+    /// all semantic fields are preserved). See [`serialize_rules`].
+    pub fn to_text(&self) -> String {
+        let mut out = String::new();
+        match &self.element {
+            Some(element) => {
+                // Cosmetic exceptions use `#@#`, not a leading `@@`.
+                let text = element.to_text();
+                if self.exception {
+                    out.push_str(&text.replacen("##", "#@#", 1));
+                } else {
+                    out.push_str(&text);
+                }
+                if self.options.important {
+                    out.push_str("$important");
+                }
+            }
+            None => {
+                if self.exception {
+                    out.push_str("@@");
+                }
+                out.push_str(&self.pattern.to_text());
+                let options = self.options.to_text();
+                if !options.is_empty() {
+                    out.push('$');
+                    out.push_str(&options);
+                }
+            }
+        }
+        out
+    }
+}
+
+impl Pattern {
+    /// Canonical pattern text (without `@@` or `$options`).
+    pub fn to_text(&self) -> String {
+        let mut out = String::new();
+        if let Some(host) = &self.host {
+            out.push_str("||");
+            out.push_str(host);
+        }
+        if self.start_anchor {
+            out.push('|');
+        }
+        for seg in &self.segments {
+            match seg {
+                Segment::Literal(text) => out.push_str(text),
+                Segment::Any => out.push('*'),
+                Segment::Separator => out.push('^'),
+                Segment::Regex(re) => {
+                    out.push('/');
+                    out.push_str(re.source());
+                    out.push('/');
+                    out.push_str(re.flags());
+                }
+            }
+        }
+        if self.end_anchor {
+            out.push('|');
+        }
+        out
+    }
+}
+
+impl RuleOptions {
+    /// Canonical `$options` body (no leading `$`). Deterministic order.
+    pub fn to_text(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        for rt in &self.types {
+            parts.push(rt.keyword().to_string());
+        }
+        for rt in &self.excluded_types {
+            parts.push(format!("~{}", rt.keyword()));
+        }
+        if let Some(third_party) = self.third_party {
+            parts.push(if third_party {
+                "third-party".to_string()
+            } else {
+                "~third-party".to_string()
+            });
+        }
+        if !self.domain_include.is_empty() || !self.domain_exclude.is_empty() {
+            let mut domains = self.domain_include.clone();
+            domains.extend(self.domain_exclude.iter().map(|d| format!("~{}", d)));
+            parts.push(format!("domain={}", domains.join("|")));
+        }
+        if self.important {
+            parts.push("important".to_string());
+        }
+        for name in &self.removeparam {
+            parts.push(format!("removeparam={}", name));
+        }
+        if let Some(replace) = &self.replace {
+            parts.push(format!(
+                "replace=/{}/{}/{}",
+                replace.source, replace.replacement, replace.flags
+            ));
+        }
+        parts.join(",")
+    }
+}
+
+/// Serialize a rule list to canonical text. One rule per line, no comments.
+///
+/// This is the inverse of [`parse_rules`] for every supported syntax; use
+/// [`ParseOutput`] on the result to obtain a fresh, equivalent [`RuleSet`].
+pub fn serialize_rules(rules: &[Rule]) -> String {
+    let mut out = rules
+        .iter()
+        .map(Rule::to_text)
+        .collect::<Vec<_>>()
+        .join("\n");
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    out
 }
 
 /// Why a line was dropped. Every malformed rule produces exactly one of
@@ -220,12 +378,7 @@ pub fn parse_line(line: &str, id: u32, line_no: usize) -> Result<Option<Rule>, R
         rest = &rest[2..];
     }
 
-    let (pattern_src, options_src) = match rest.find('$') {
-        Some(i) => (&rest[..i], Some(&rest[i + 1..])),
-        None => (rest, None),
-    };
-
-    let pattern = parse_pattern(pattern_src).map_err(err)?;
+    let (pattern, options_src) = parse_network_rule(rest).map_err(|e| err(e))?;
     if pattern.host.is_none() && pattern.segments.is_empty() {
         return Err(err("rule has an empty pattern".to_string()));
     }
@@ -237,6 +390,11 @@ pub fn parse_line(line: &str, id: u32, line_no: usize) -> Result<Option<Rule>, R
     if exception && options.important {
         return Err(err(
             "'important' is not valid on exception (@@) rules".to_string()
+        ));
+    }
+    if exception && options.has_transform() {
+        return Err(err(
+            "URL-transform modifiers are not valid on exception (@@) rules".to_string(),
         ));
     }
 
@@ -283,7 +441,7 @@ fn parse_element_line(
 ) -> Result<Option<Rule>, RuleParseError> {
     // Only `$important` is meaningful for a cosmetic rule; other network
     // options are rejected rather than silently ignored.
-    let (selector_src, important) = match selector_src.find('$') {
+    let (selector_src, important) = match find_option_dollar(selector_src) {
         Some(i) => {
             let option = selector_src[i + 1..].trim();
             if !option.eq_ignore_ascii_case("important") {
@@ -317,6 +475,57 @@ fn parse_element_line(
         },
         element: Some(element),
     }))
+}
+
+/// Parse the network part of a rule (everything after a leading `@@`),
+/// returning the compiled pattern and the raw `$options` text, if any.
+///
+/// Regex rules need at least one flag so that a plain `/substring/` rule is
+/// never mistaken for a regex. After the closing `/` only flag letters and an
+/// optional `$options` suffix are accepted; anything else falls back to the
+/// ordinary substring parser.
+fn parse_network_rule(rest: &str) -> Result<(Pattern, Option<&str>), String> {
+    if let Some((source, flags, tail)) = regex::split_literal(rest) {
+        if !flags.is_empty() && (tail.is_empty() || tail.starts_with('$')) {
+            let compiled = Regex::parse(source, flags)?;
+            let pattern = Pattern {
+                host: None,
+                segments: vec![Segment::Regex(compiled)],
+                start_anchor: false,
+                end_anchor: false,
+            };
+            return Ok((pattern, tail.strip_prefix('$')));
+        }
+    }
+    let (pattern_src, options_src) = match rest.find('$') {
+        Some(i) => (&rest[..i], Some(&rest[i + 1..])),
+        None => (rest, None),
+    };
+    Ok((parse_pattern(pattern_src)?, options_src))
+}
+
+/// Find the `$` that starts cosmetic-rule options, skipping regex literals so
+/// that a `$` anchor inside `/foo$/i` is not mistaken for `$important`.
+fn find_option_dollar(src: &str) -> Option<usize> {
+    let bytes = src.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'/' {
+            if let Some(end) = regex::skip_literal_end(src, i) {
+                i = end;
+                continue;
+            }
+        }
+        if bytes[i] == b'$' {
+            return Some(i);
+        }
+        i += src[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+    }
+    None
 }
 
 /// Parse a pattern body (everything before `$`).
@@ -403,24 +612,40 @@ fn parse_pattern_body(src: &str) -> Result<(Vec<Segment>, bool, bool), String> {
 }
 
 /// Parse the option list (everything after the first `$`).
+///
+/// Option *names* are ASCII case-insensitive; option *values* (domain names,
+/// `$replace` regexes and replacements) keep their original case. Commas
+/// inside a `$replace=/…/…/` value do not split the list.
 fn parse_options(src: &str) -> Result<RuleOptions, String> {
     let mut opts = RuleOptions::default();
-    for raw in src.split(',') {
-        let item = raw.trim().to_ascii_lowercase();
+    for raw in split_option_items(src)? {
+        let item = raw.trim();
         if item.is_empty() {
             return Err("empty option in option list".to_string());
         }
-        if let Some(list) = item.strip_prefix("domain=") {
+        if let Some(value) = option_value(item, "removeparam") {
+            parse_removeparam(value, &mut opts)?;
+            continue;
+        }
+        if let Some(value) = option_value(item, "replace") {
+            if opts.replace.is_some() {
+                return Err("duplicate 'replace' option".to_string());
+            }
+            opts.replace = Some(parse_replace(value)?);
+            continue;
+        }
+        if let Some(list) = option_value(item, "domain") {
             parse_domain_entries(list, "domain=", false, &mut opts)?;
             continue;
         }
-        if let Some(list) = item.strip_prefix("~domain=") {
+        if let Some(list) = option_value(item, "~domain") {
             parse_domain_entries(list, "~domain=", true, &mut opts)?;
             continue;
         }
-        let (negated, name) = match item.strip_prefix('~') {
+        let lower = item.to_ascii_lowercase();
+        let (negated, name) = match lower.strip_prefix('~') {
             Some(n) => (true, n),
-            None => (false, item.as_str()),
+            None => (false, lower.as_str()),
         };
         if name == "important" {
             if negated {
@@ -451,6 +676,147 @@ fn parse_options(src: &str) -> Result<RuleOptions, String> {
     Ok(opts)
 }
 
+/// Return the value of a `name=value` option, matching `name` case-insensitively.
+fn option_value<'a>(item: &'a str, name: &str) -> Option<&'a str> {
+    let prefix_len = name.len() + 1; // name + '='
+    if item.len() >= prefix_len
+        && item.as_bytes()[name.len()] == b'='
+        && item[..name.len()].eq_ignore_ascii_case(name)
+    {
+        Some(&item[prefix_len..])
+    } else {
+        None
+    }
+}
+
+/// Split an option list on commas, ignoring commas inside a `$replace` value.
+fn split_option_items(src: &str) -> Result<Vec<&str>, String> {
+    let bytes = src.as_bytes();
+    let mut items = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if i == start {
+            let trimmed = src[i..].trim_start();
+            if let Some(value) = option_value(trimmed, "replace") {
+                let leading = src[i..].len() - trimmed.len();
+                let end_of_value = split_replace(value)?.3;
+                let mut end = leading + "replace=".len() + end_of_value;
+                while end < src.len() && src.as_bytes()[end].is_ascii_whitespace() {
+                    end += 1;
+                }
+                i += end;
+                if i < bytes.len() {
+                    if bytes[i] != b',' {
+                        return Err("unexpected text after '$replace' option".into());
+                    }
+                    items.push(&src[start..i]);
+                    i += 1;
+                    start = i;
+                } else {
+                    items.push(&src[start..i]);
+                    start = i;
+                }
+                continue;
+            }
+        }
+        if bytes[i] == b',' {
+            items.push(&src[start..i]);
+            i += 1;
+            start = i;
+        } else {
+            i += src[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+        }
+    }
+    if start < bytes.len() {
+        items.push(&src[start..]);
+    }
+    Ok(items)
+}
+
+/// Split `replace=/pattern/replacement/flags` into its three parts plus the
+/// byte length of the whole value. The three unescaped slashes are the
+/// delimiters; escaped `\/` and slashes inside `[…]` do not count.
+fn split_replace(value: &str) -> Result<(&str, &str, &str, usize), String> {
+    let bytes = value.as_bytes();
+    let mut slashes = Vec::new();
+    let mut i = 0usize;
+    let mut in_class = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                i += 2;
+                continue;
+            }
+            b'[' => in_class = true,
+            b']' => in_class = false,
+            b'/' if !in_class => {
+                slashes.push(i);
+                if slashes.len() == 3 {
+                    break;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if slashes.len() < 3 {
+        return Err("'$replace' must have the form /pattern/replacement/flags".into());
+    }
+    let [open, mid, close] = [slashes[0], slashes[1], slashes[2]];
+    let source = &value[open + 1..mid];
+    let replacement = &value[mid + 1..close];
+    // Flags stop at the first non-flag character (typically the comma that
+    // separates the next option). Anything other than a flag or a separator
+    // here is a malformed modifier.
+    let tail = &value[close + 1..];
+    let flags_len: usize = tail
+        .chars()
+        .take_while(|c| *c == 'i' || *c == 'u')
+        .map(char::len_utf8)
+        .sum();
+    let flags = &tail[..flags_len];
+    let remainder = &tail[flags_len..];
+    if !(remainder.is_empty() || remainder.starts_with(',') || remainder.trim().is_empty()) {
+        return Err(format!(
+            "unsupported regular-expression flag in '$replace': '{}'",
+            remainder.trim()
+        ));
+    }
+    let consumed = close + 1 + flags_len;
+    Ok((source, replacement, flags, consumed))
+}
+
+fn parse_replace(value: &str) -> Result<Replace, String> {
+    let (source, replacement, flags, _) = split_replace(value)?;
+    // Compile once now so malformed regexes are rejected at parse time.
+    Regex::parse_with_flags(source, flags)?;
+    Ok(Replace {
+        source: source.to_string(),
+        flags: flags.to_string(),
+        replacement: replacement.to_string(),
+    })
+}
+
+fn parse_removeparam(value: &str, opts: &mut RuleOptions) -> Result<(), String> {
+    for name in value.split('|') {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("'$removeparam' option has an empty parameter name".into());
+        }
+        if name.contains(['=', '&', '?', '#']) {
+            return Err(format!(
+                "invalid parameter name in '$removeparam': '{}'",
+                name
+            ));
+        }
+        if !opts.removeparam.iter().any(|existing| existing == name) {
+            opts.removeparam.push(name.to_string());
+        }
+    }
+    Ok(())
+}
+
 /// Parse the value of a `domain=` / `~domain=` option.
 ///
 /// For `domain=`, each entry may carry its own leading `~`; for `~domain=`
@@ -472,6 +838,7 @@ fn parse_domain_entries(
         let negated = negate_all || entry.starts_with('~');
         let host = entry.strip_prefix('~').unwrap_or(entry);
         check_domain_host(host)?;
+        let host = host.to_ascii_lowercase();
         if negated {
             opts.domain_exclude.push(host.to_string());
         } else {

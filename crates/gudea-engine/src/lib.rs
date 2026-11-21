@@ -24,13 +24,20 @@
 //! evaluation ([`media`], used by the
 //! cascade) and custom properties with `var()` ([`variables`]) are
 //! **Implemented and tested** — see each module's documented subset.
-//! **Planned**: animations/transitions, user/UA stylesheet origins, and the
-//! display-list builder that will connect style + layout to the renderer.
+//! Math functions `calc()`/`min()`/`max()`/`clamp()` are evaluated into
+//! computed [`style::SizeValue`]s with unit checks and deterministic errors
+//! ([`math`]). Transition/animation **property lists** and pure cubic-bezier
+//! timing math are implemented ([`animation`]); an animation clock, change
+//! detection and interpolation are **Planned** non-goals. User/UA stylesheet
+//! origins beyond the UA display table and the display-list builder that
+//! will connect style + layout to the renderer are also **Planned**.
 //! Unsupported areas are documented in each module and never faked.
 
 #![forbid(unsafe_code)]
 
+pub mod animation;
 pub mod matching;
+pub mod math;
 pub mod media;
 pub mod style;
 pub mod values;
@@ -39,6 +46,11 @@ pub(crate) mod cascade;
 pub(crate) mod compute;
 pub(crate) mod variables;
 
+pub use animation::{
+    AnimationList, AnimationSpec, CssName, Fixed, NameList, TimeList, TimingFunction, TimingList,
+    TransitionList, TransitionSpec, MAX_ANIMATIONS, MAX_LAYERS, MAX_TRANSITIONS, NAME_LEN,
+};
 pub use gudea_css::{GridLine, TrackBreadth, TrackList};
+pub use math::{eval_math, MathAxis, MathBasis, MathError, MathExpr, MathUnit, MAX_MATH_NODES};
 pub use media::Viewport;
 pub use style::{ComputedStyle, DisplayMode, StyleEngine};

@@ -5,13 +5,18 @@
 //!
 //! # Documented simplifications
 //!
-//! * No `Vary` handling, no partial-content (206) range merging, no disk
-//!   persistence, and no sharing between users (this is a private cache).
+//! * `Vary` variants are supported through [`HttpCache::insert_variant`] and
+//!   [`HttpCache::get_variant`] (see [`crate::cache::vary`]); `Vary: *` is
+//!   stored but never reused. No partial-content (206) range merging and no
+//!   sharing between users (this is a private cache). Persistence lives in
+//!   [`crate::cache::persistence`].
 //! * Cacheability is decided from a final-status allow-list plus
 //!   `no-store`; explicit freshness is not required for storage (a stored
 //!   entry without freshness is simply never served as a hit).
 
 use super::directives::{parse_age, parse_date, CacheDirectives};
+use super::persistence::PersistedEntry;
+use super::vary::{parse_vary, VariantKey, Vary};
 use crate::http::{reason_phrase, Headers, Method, Request, Response};
 use std::collections::HashMap;
 use std::time::SystemTime;
@@ -196,10 +201,28 @@ pub fn apply_revalidation(
     }
 }
 
+/// One stored representation of a resource, together with the `Vary`
+/// metadata needed to select it for a later request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VariantEntry {
+    /// The stored response body, headers and timing.
+    pub response: StoredResponse,
+    /// The response's parsed `Vary` declaration.
+    pub vary: Vary,
+    /// Values of the `Vary`-listed request fields that produced this variant.
+    pub key: VariantKey,
+}
+
 /// A small in-memory private cache keyed by [`CacheKey`].
+///
+/// A single key may hold several [`VariantEntry`] representations (one per
+/// `Vary` combination). Legacy methods ([`HttpCache::get`],
+/// [`HttpCache::insert`], [`HttpCache::revalidate`]) operate on the first
+/// variant and keep the original single-representation behavior; use the
+/// `*_variant` methods when `Vary` matters.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct HttpCache {
-    entries: HashMap<CacheKey, StoredResponse>,
+    entries: HashMap<CacheKey, Vec<VariantEntry>>,
 }
 
 impl HttpCache {
@@ -207,31 +230,114 @@ impl HttpCache {
         HttpCache::default()
     }
 
+    /// The first stored variant for `key` (legacy convenience accessor).
     pub fn get(&self, key: &CacheKey) -> Option<&StoredResponse> {
-        self.entries.get(key)
+        self.entries
+            .get(key)
+            .and_then(|v| v.first())
+            .map(|e| &e.response)
     }
 
-    /// Store `response`; returns `false` (and removes any existing entry)
-    /// when the response is not cacheable.
+    /// Select the variant of `key` usable for `request_headers`.
+    ///
+    /// `Vary: *` variants are skipped (never reused). `None` means a miss:
+    /// the caller must fetch from the network.
+    pub fn get_variant(
+        &self,
+        key: &CacheKey,
+        request_headers: &Headers,
+    ) -> Option<&StoredResponse> {
+        let index = self.find_variant_index(key, request_headers)?;
+        self.entries
+            .get(key)?
+            .get(index)
+            .map(|entry| &entry.response)
+    }
+
+    /// All stored variants of `key`, in insertion order.
+    pub fn variant_entries(&self, key: &CacheKey) -> &[VariantEntry] {
+        self.entries.get(key).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    /// Number of representations stored under `key` (0 for an unknown key).
+    pub fn variant_count(&self, key: &CacheKey) -> usize {
+        self.entries.get(key).map_or(0, Vec::len)
+    }
+
+    fn find_variant_index(&self, key: &CacheKey, request_headers: &Headers) -> Option<usize> {
+        self.entries.get(key)?.iter().position(|entry| {
+            entry.vary.is_reusable()
+                && entry.vary.variant_key(request_headers).as_ref() == Some(&entry.key)
+        })
+    }
+
+    /// Store `response` as the single (non-`Vary`) variant of `key`; returns
+    /// `false` (and removes any existing variants) when not cacheable.
     pub fn insert(&mut self, key: CacheKey, response: &Response, received_at: SystemTime) -> bool {
-        let entry = StoredResponse::from_response(response, received_at);
-        if entry.is_cacheable() {
-            self.entries.insert(key, entry);
-            true
-        } else {
-            self.entries.remove(&key);
-            false
-        }
+        self.insert_variant(key, response, &Headers::new(), received_at)
     }
 
+    /// Store `response` as a variant selected by the `Vary` fields in its
+    /// headers and the values of those fields in `request_headers`.
+    ///
+    /// Re-storing an identical variant replaces it. A `Vary: *` response is
+    /// stored for observability but can never be returned by
+    /// [`HttpCache::get_variant`]. Returns `false` (and removes all variants
+    /// of `key`) when the response is not cacheable.
+    pub fn insert_variant(
+        &mut self,
+        key: CacheKey,
+        response: &Response,
+        request_headers: &Headers,
+        received_at: SystemTime,
+    ) -> bool {
+        let stored = StoredResponse::from_response(response, received_at);
+        if !stored.is_cacheable() {
+            self.entries.remove(&key);
+            return false;
+        }
+        let vary = parse_vary(&stored.headers);
+        let variant_key = match &vary {
+            Vary::Any | Vary::Absent => VariantKey::default(),
+            Vary::Fields(_) => match vary.variant_key(request_headers) {
+                Some(key) => key,
+                None => {
+                    // Unreachable: Fields always yields a key. Kept explicit
+                    // so the invariant is visible rather than assumed.
+                    self.entries.remove(&key);
+                    return false;
+                }
+            },
+        };
+        let variant = VariantEntry {
+            response: stored,
+            vary,
+            key: variant_key,
+        };
+        let variants = self.entries.entry(key).or_default();
+        if let Some(existing) = variants
+            .iter_mut()
+            .find(|entry| entry.vary == variant.vary && entry.key == variant.key)
+        {
+            *existing = variant;
+        } else {
+            variants.push(variant);
+        }
+        true
+    }
+
+    /// Remove every variant of `key`, returning the first response.
     pub fn remove(&mut self, key: &CacheKey) -> Option<StoredResponse> {
-        self.entries.remove(key)
+        self.entries
+            .remove(key)
+            .and_then(|variants| variants.into_iter().next().map(|entry| entry.response))
     }
 
     pub fn clear(&mut self) {
         self.entries.clear();
     }
 
+    /// Number of distinct keys with at least one stored variant.
     pub fn len(&self) -> usize {
         self.entries.len()
     }
@@ -240,25 +346,127 @@ impl HttpCache {
         self.entries.is_empty()
     }
 
-    /// Revalidate an existing entry; `None` when there is no such entry.
-    /// The stored entry is updated or dropped according to the result.
+    /// Revalidate the first variant of `key`; `None` when there is no entry.
     pub fn revalidate(
         &mut self,
         key: &CacheKey,
         response: &Response,
         received_at: SystemTime,
     ) -> Option<RevalidationResult> {
-        let stored = self.entries.get(key)?.clone();
+        self.revalidate_at(key, 0, response, received_at, None)
+    }
+
+    /// Revalidate the variant of `key` selected by `request_headers`.
+    ///
+    /// When a revalidation response changes the `Vary` declaration, the new
+    /// key is recomputed from `request_headers` so the entry remains
+    /// selectable. `None` when no matching variant exists.
+    pub fn revalidate_variant(
+        &mut self,
+        key: &CacheKey,
+        request_headers: &Headers,
+        response: &Response,
+        received_at: SystemTime,
+    ) -> Option<RevalidationResult> {
+        let index = self.find_variant_index(key, request_headers)?;
+        self.revalidate_at(key, index, response, received_at, Some(request_headers))
+    }
+
+    fn revalidate_at(
+        &mut self,
+        key: &CacheKey,
+        index: usize,
+        response: &Response,
+        received_at: SystemTime,
+        request_headers: Option<&Headers>,
+    ) -> Option<RevalidationResult> {
+        let stored = self.entries.get(key)?.get(index)?.response.clone();
         let result = apply_revalidation(&stored, response, received_at);
-        match &result.stored {
+        let variants = self.entries.get_mut(key)?;
+        let drop_variant = match &result.stored {
             Some(entry) => {
-                self.entries.insert(key.clone(), entry.clone());
+                let vary = parse_vary(&entry.headers);
+                let variant_key = match &vary {
+                    // Stored, but `is_reusable()` is false => never selected.
+                    Vary::Any => Some(VariantKey::default()),
+                    Vary::Absent => Some(VariantKey::default()),
+                    Vary::Fields(_) => {
+                        request_headers.and_then(|headers| vary.variant_key(headers))
+                    }
+                };
+                match variant_key {
+                    Some(new_key) => {
+                        let variant = &mut variants[index];
+                        variant.response = entry.clone();
+                        variant.vary = vary;
+                        variant.key = new_key;
+                        false
+                    }
+                    // A new Vary with fields we cannot key (legacy revalidate
+                    // has no request headers): drop rather than serve a
+                    // possibly wrong representation.
+                    None => true,
+                }
             }
-            None => {
+            None => true,
+        };
+        if drop_variant {
+            variants.remove(index);
+            if variants.is_empty() {
                 self.entries.remove(key);
             }
         }
         Some(result)
+    }
+
+    /// Flatten all variants into version-independent snapshots for
+    /// [`super::persistence::CacheStore::save`]. Keys are sorted so the
+    /// encoding is deterministic.
+    pub fn to_persisted(&self) -> Vec<PersistedEntry> {
+        let mut keys: Vec<&CacheKey> = self.entries.keys().collect();
+        keys.sort_by(|a, b| a.method.cmp(&b.method).then_with(|| a.url.cmp(&b.url)));
+        let mut out = Vec::new();
+        for key in keys {
+            for variant in &self.entries[key] {
+                out.push(PersistedEntry {
+                    key: key.clone(),
+                    vary: variant.vary.clone(),
+                    key_fields: variant.key.clone(),
+                    response: variant.response.clone(),
+                });
+            }
+        }
+        out
+    }
+
+    /// Replace this cache's contents with persisted snapshots. Entries whose
+    /// response is no longer cacheable are skipped defensively.
+    pub fn replace_from_persisted(&mut self, entries: Vec<PersistedEntry>) {
+        self.entries.clear();
+        self.extend_persisted(entries);
+    }
+
+    /// Add persisted snapshots to this cache, replacing matching variants.
+    pub fn extend_persisted(&mut self, entries: Vec<PersistedEntry>) {
+        for persisted in entries {
+            if !persisted.response.is_cacheable() {
+                continue;
+            }
+            let variant = VariantEntry {
+                response: persisted.response,
+                vary: persisted.vary,
+                key: persisted.key_fields,
+            };
+            let variants = self.entries.entry(persisted.key).or_default();
+            if let Some(existing) = variants
+                .iter_mut()
+                .find(|entry| entry.vary == variant.vary && entry.key == variant.key)
+            {
+                *existing = variant;
+            } else {
+                variants.push(variant);
+            }
+        }
     }
 }
 
@@ -278,6 +486,14 @@ mod tests {
             r.headers.insert(*name, *value);
         }
         r
+    }
+
+    fn hs(pairs: &[(&str, &str)]) -> Headers {
+        let mut h = Headers::new();
+        for (name, value) in pairs {
+            h.append(*name, *value);
+        }
+        h
     }
 
     #[test]
@@ -487,6 +703,281 @@ mod tests {
             at(2),
         ));
         assert!(cache.get(&key).is_none());
+    }
+
+    #[test]
+    fn vary_selects_the_matching_stored_variant() {
+        let mut cache = HttpCache::new();
+        let key = CacheKey::new(&Method::Get, "https://example.test/vary");
+        let gzip = hs(&[("Accept-Encoding", "gzip")]);
+        let identity = hs(&[("Accept-Encoding", "identity")]);
+        let varied = response(
+            200,
+            &[("Vary", "Accept-Encoding"), ("Cache-Control", "max-age=9")],
+            b"",
+        );
+        assert!(cache.insert_variant(
+            key.clone(),
+            &response(
+                200,
+                &[("Cache-Control", "max-age=9"), ("Vary", "Accept-Encoding")],
+                b"gz"
+            ),
+            &gzip,
+            at(1)
+        ));
+        assert!(cache.insert_variant(
+            key.clone(),
+            &response(
+                200,
+                &[("Cache-Control", "max-age=9"), ("Vary", "Accept-Encoding")],
+                b"id"
+            ),
+            &identity,
+            at(1)
+        ));
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.variant_count(&key), 2);
+        assert_eq!(cache.get_variant(&key, &gzip).unwrap().body, b"gz");
+        assert_eq!(cache.get_variant(&key, &identity).unwrap().body, b"id");
+        let br = hs(&[("Accept-Encoding", "br")]);
+        assert!(cache.get_variant(&key, &br).is_none());
+        assert!(cache.get_variant(&key, &Headers::new()).is_none());
+        let _ = varied;
+    }
+
+    #[test]
+    fn vary_with_multiple_fields_selects_on_all_values() {
+        let mut cache = HttpCache::new();
+        let key = CacheKey::new(&Method::Get, "https://example.test/v");
+        let varied = response(
+            200,
+            &[
+                ("Vary", "Accept-Encoding, Accept-Language"),
+                ("Cache-Control", "max-age=9"),
+            ],
+            b"x",
+        );
+        let first = hs(&[("Accept-Encoding", "gzip"), ("Accept-Language", "en")]);
+        let second = hs(&[("Accept-Language", "fr"), ("accept-encoding", "gzip")]);
+        assert!(cache.insert_variant(key.clone(), &varied, &first, at(1)));
+        assert!(cache.insert_variant(key.clone(), &varied, &second, at(1)));
+        assert_eq!(cache.variant_count(&key), 2);
+        assert_eq!(cache.get_variant(&key, &first).unwrap().body, b"x");
+        assert_eq!(cache.get_variant(&key, &second).unwrap().body, b"x");
+        let different = hs(&[("Accept-Encoding", "gzip"), ("Accept-Language", "de")]);
+        assert!(cache.get_variant(&key, &different).is_none());
+    }
+
+    #[test]
+    fn vary_star_is_never_reused_and_does_not_accumulate() {
+        let mut cache = HttpCache::new();
+        let key = CacheKey::new(&Method::Get, "https://example.test/star");
+        let star = response(
+            200,
+            &[("Vary", "*"), ("Cache-Control", "max-age=99")],
+            b"secret",
+        );
+        let request = hs(&[("Accept-Encoding", "gzip")]);
+        assert!(cache.insert_variant(key.clone(), &star, &request, at(1)));
+        assert!(cache.insert_variant(key.clone(), &star, &request, at(2)));
+        assert_eq!(
+            cache.variant_count(&key),
+            1,
+            "Vary:* variants replace each other"
+        );
+        assert!(cache.get_variant(&key, &request).is_none());
+        assert!(cache.get_variant(&key, &Headers::new()).is_none());
+        assert_eq!(
+            freshness::lookup(cache.get_variant(&key, &request), at(1_001)),
+            freshness::Lookup::Miss
+        );
+    }
+
+    #[test]
+    fn reinserting_an_identical_variant_replaces_it() {
+        let mut cache = HttpCache::new();
+        let key = CacheKey::new(&Method::Get, "https://example.test/v");
+        let request = hs(&[("Accept-Encoding", "gzip")]);
+        let varied = response(
+            200,
+            &[("Vary", "Accept-Encoding"), ("Cache-Control", "max-age=9")],
+            b"",
+        );
+        assert!(cache.insert_variant(
+            key.clone(),
+            &response(
+                200,
+                &[("Vary", "Accept-Encoding"), ("Cache-Control", "max-age=9")],
+                b"old"
+            ),
+            &request,
+            at(1)
+        ));
+        assert!(cache.insert_variant(
+            key.clone(),
+            &response(
+                200,
+                &[("Vary", "Accept-Encoding"), ("Cache-Control", "max-age=9")],
+                b"new"
+            ),
+            &request,
+            at(2)
+        ));
+        assert_eq!(cache.variant_count(&key), 1);
+        assert_eq!(cache.get_variant(&key, &request).unwrap().body, b"new");
+        let _ = varied;
+    }
+
+    #[test]
+    fn no_store_response_removes_all_variants() {
+        let mut cache = HttpCache::new();
+        let key = CacheKey::new(&Method::Get, "https://example.test/v");
+        let a = hs(&[("Accept-Encoding", "gzip")]);
+        let b = hs(&[("Accept-Encoding", "identity")]);
+        let varied = response(200, &[("Vary", "Accept-Encoding")], b"");
+        assert!(cache.insert_variant(key.clone(), &varied, &a, at(1)));
+        assert!(cache.insert_variant(key.clone(), &varied, &b, at(1)));
+        assert!(!cache.insert_variant(
+            key.clone(),
+            &response(200, &[("Cache-Control", "no-store")], b""),
+            &a,
+            at(2)
+        ));
+        assert!(cache.is_empty());
+        assert!(cache.get_variant(&key, &a).is_none());
+        assert!(cache.get_variant(&key, &b).is_none());
+    }
+
+    #[test]
+    fn revalidate_variant_updates_only_the_selected_variant() {
+        let mut cache = HttpCache::new();
+        let key = CacheKey::new(&Method::Get, "https://example.test/v");
+        let gzip = hs(&[("Accept-Encoding", "gzip")]);
+        let identity = hs(&[("Accept-Encoding", "identity")]);
+        let varied = response(
+            200,
+            &[
+                ("Vary", "Accept-Encoding"),
+                ("Cache-Control", "max-age=1"),
+                ("ETag", "\"e\""),
+            ],
+            b"",
+        );
+        assert!(cache.insert_variant(
+            key.clone(),
+            &response(
+                200,
+                &[
+                    ("Vary", "Accept-Encoding"),
+                    ("Cache-Control", "max-age=1"),
+                    ("ETag", "\"e\"")
+                ],
+                b"gz"
+            ),
+            &gzip,
+            at(1)
+        ));
+        assert!(cache.insert_variant(
+            key.clone(),
+            &response(
+                200,
+                &[
+                    ("Vary", "Accept-Encoding"),
+                    ("Cache-Control", "max-age=1"),
+                    ("ETag", "\"e\"")
+                ],
+                b"id"
+            ),
+            &identity,
+            at(1)
+        ));
+        let result = cache
+            .revalidate_variant(
+                &key,
+                &gzip,
+                &response(304, &[("Cache-Control", "max-age=100")], b""),
+                at(3),
+            )
+            .unwrap();
+        assert_eq!(result.response.body, b"gz");
+        assert_eq!(cache.get_variant(&key, &gzip).unwrap().body, b"gz");
+        assert_eq!(cache.get_variant(&key, &identity).unwrap().body, b"id");
+        assert_eq!(
+            freshness::lookup(cache.get_variant(&key, &gzip), at(4)),
+            freshness::Lookup::Hit
+        );
+        assert_eq!(
+            freshness::lookup(cache.get_variant(&key, &identity), at(4)),
+            freshness::Lookup::StaleAllowed
+        );
+        let _ = varied;
+    }
+
+    #[test]
+    fn revalidation_with_new_vary_fields_is_dropped_without_request_headers() {
+        let mut cache = HttpCache::new();
+        let key = CacheKey::new(&Method::Get, "https://example.test/v");
+        assert!(cache.insert(key.clone(), &response(200, &[], b"body"), at(1)));
+        let result = cache
+            .revalidate(
+                &key,
+                &response(304, &[("Vary", "Accept-Encoding")], b""),
+                at(2),
+            )
+            .unwrap();
+        assert_eq!(result.response.body, b"body");
+        assert!(
+            cache.is_empty(),
+            "cannot key a new Vary without request headers"
+        );
+    }
+
+    #[test]
+    fn variant_entries_exposes_parsed_vary_metadata() {
+        let mut cache = HttpCache::new();
+        let key = CacheKey::new(&Method::Get, "https://example.test/v");
+        let request = hs(&[("Accept-Encoding", "gzip")]);
+        assert!(cache.insert_variant(
+            key.clone(),
+            &response(
+                200,
+                &[("Vary", "accept-encoding"), ("Cache-Control", "max-age=1")],
+                b"x"
+            ),
+            &request,
+            at(1)
+        ));
+        let entries = cache.variant_entries(&key);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0].vary,
+            parse_vary(&hs(&[("Vary", "Accept-Encoding")]))
+        );
+        assert_eq!(entries[0].key.fields()[0].1, vec!["gzip".to_string()]);
+    }
+
+    #[test]
+    fn legacy_get_returns_the_first_variant() {
+        let mut cache = HttpCache::new();
+        let key = CacheKey::new(&Method::Get, "https://example.test/v");
+        let a = hs(&[("Accept-Encoding", "gzip")]);
+        let b = hs(&[("Accept-Encoding", "identity")]);
+        let varied = response(200, &[("Vary", "Accept-Encoding")], b"");
+        assert!(cache.insert_variant(
+            key.clone(),
+            &response(200, &[("Vary", "Accept-Encoding")], b"first"),
+            &a,
+            at(1)
+        ));
+        assert!(cache.insert_variant(
+            key.clone(),
+            &response(200, &[("Vary", "Accept-Encoding")], b"second"),
+            &b,
+            at(1)
+        ));
+        assert_eq!(cache.get(&key).unwrap().body, b"first");
+        let _ = varied;
     }
 
     #[test]

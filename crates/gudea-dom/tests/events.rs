@@ -432,6 +432,7 @@ fn current_target_is_correct_in_every_phase() {
                 ListenerOptions {
                     capture,
                     once: false,
+                    passive: false,
                 },
                 move |ctx| {
                     l.borrow_mut().push((
@@ -614,6 +615,121 @@ fn event_metadata_is_reported() {
     // Event type matching is case-sensitive.
     let mut wrong_case = Event::new("myevent", EventInit::default());
     reg.dispatch(&doc, &mut wrong_case, c).unwrap();
+}
+
+#[test]
+fn passive_listener_cannot_prevent_default() {
+    let (doc, _root, _a, _b, c) = three_level();
+    let mut reg = EventRegistry::new();
+
+    reg.add_listener(c, "ping", ListenerOptions::passive(), |ctx| {
+        assert!(ctx.event().in_passive_listener());
+        // Even on a cancelable event, a passive listener cannot cancel.
+        ctx.event_mut().prevent_default();
+        assert!(!ctx.event().default_prevented());
+    });
+
+    let mut ev = bubbling_event(); // bubbles: true, cancelable: true
+    assert!(ev.cancelable());
+    reg.dispatch(&doc, &mut ev, c).unwrap();
+    assert!(!ev.default_prevented());
+}
+
+#[test]
+fn non_passive_listener_can_prevent_default() {
+    let (doc, _root, _a, _b, c) = three_level();
+    let mut reg = EventRegistry::new();
+
+    reg.add_listener(c, "ping", ListenerOptions::new(), |ctx| {
+        assert!(!ctx.event().in_passive_listener());
+        ctx.event_mut().prevent_default();
+        assert!(ctx.event().default_prevented());
+    });
+
+    let mut ev = bubbling_event();
+    reg.dispatch(&doc, &mut ev, c).unwrap();
+    assert!(ev.default_prevented());
+}
+
+#[test]
+fn passive_flag_is_scoped_to_a_single_callback() {
+    let (doc, _root, _a, _b, c) = three_level();
+    let log = new_log();
+    let mut reg = EventRegistry::new();
+
+    // The passive listener runs first and cannot cancel.
+    let l1 = log.clone();
+    reg.add_listener(c, "ping", ListenerOptions::passive(), move |ctx| {
+        l1.borrow_mut().push("passive".to_string());
+        assert!(ctx.event().in_passive_listener());
+        ctx.event_mut().prevent_default();
+        assert!(!ctx.event().default_prevented());
+    });
+    // The following non-passive listener is unaffected and can cancel.
+    let l2 = log.clone();
+    reg.add_listener(c, "ping", ListenerOptions::new(), move |ctx| {
+        l2.borrow_mut().push("normal".to_string());
+        assert!(!ctx.event().in_passive_listener());
+        ctx.event_mut().prevent_default();
+        assert!(ctx.event().default_prevented());
+    });
+    // A capture-phase passive listener also works and is scoped.
+    let l3 = log.clone();
+    reg.add_listener(
+        doc.root(),
+        "ping",
+        ListenerOptions::passive_capture(),
+        move |ctx| {
+            l3.borrow_mut().push("capture-passive".to_string());
+            assert!(ctx.event().in_passive_listener());
+            ctx.event_mut().prevent_default();
+        },
+    );
+
+    let mut ev = bubbling_event();
+    reg.dispatch(&doc, &mut ev, c).unwrap();
+    assert_eq!(*log.borrow(), vec!["capture-passive", "passive", "normal"]);
+    assert!(ev.default_prevented());
+    // Outside dispatch the suppression flag is cleared again.
+    assert!(!ev.in_passive_listener());
+}
+
+#[test]
+fn passive_listener_still_gets_event_and_can_stop_propagation() {
+    let (doc, _root, _a, b, c) = three_level();
+    let log = new_log();
+    let mut reg = EventRegistry::new();
+
+    let l1 = log.clone();
+    reg.add_listener(c, "ping", ListenerOptions::passive(), move |ctx| {
+        l1.borrow_mut().push(format!(
+            "target:{:?}:{}",
+            ctx.event().phase(),
+            ctx.event().event_type()
+        ));
+    });
+    let l2 = log.clone();
+    reg.add_listener(b, "ping", ListenerOptions::passive(), move |ctx| {
+        l2.borrow_mut().push("b".to_string());
+        // Passive only blocks preventDefault; propagation control still works.
+        ctx.event_mut().stop_propagation();
+    });
+    let l3 = log.clone();
+    reg.add_listener(doc.root(), "ping", ListenerOptions::new(), move |_| {
+        l3.borrow_mut().push("root".to_string());
+    });
+
+    let mut ev = bubbling_event();
+    reg.dispatch(&doc, &mut ev, c).unwrap();
+    assert_eq!(*log.borrow(), vec!["target:AtTarget:ping", "b"]);
+}
+
+#[test]
+fn as_passive_builder_preserves_other_options() {
+    let opts = ListenerOptions::once().as_passive();
+    assert!(opts.once);
+    assert!(opts.passive);
+    assert!(!opts.capture);
 }
 
 #[test]

@@ -48,6 +48,17 @@
 //!   explicit `inherit` works. Track percentages stay in
 //!   [`gudea_css::TrackBreadth`] for layout to resolve against the grid
 //!   container's content box — **Implemented and tested**.
+//! - Math functions (`calc`/`min`/`max`/`clamp`) are evaluated with the
+//!   basis built from the element's font-size, the root font-size and (where
+//!   definite) the parent's width. Pure percentages stay in [`SizeValue`];
+//!   mixed length-percentage expressions without a definite container basis
+//!   fail deterministically and fall through the cascade — **Documented**.
+//!   For padding/border the parent width is the percentage base (existing
+//!   documented limitation). Grid track math resolves against the inline
+//!   axis for columns and the block axis for rows.
+//! - Transition/animation lists are zipped from their shorthand and longhand
+//!   components with CSS list repetition; more than 8 layers are truncated
+//!   deterministically (the `Copy` contract). No animation clock exists.
 //! - Colors: see [`crate::values::parse_color`]; `currentcolor` resolves to
 //!   the element's computed `color` (for `color` itself: the inherited
 //!   color). Per-side border colors (`border-color`, `border-*-color`, the
@@ -64,18 +75,23 @@
 //! root element resolves against the initial font-size (there is no
 //! separate root font-size setting yet) — **Planned**.
 
-use gudea_css::Stylesheet;
+use gudea_css::{Stylesheet, TrackBreadth, TrackList};
 use gudea_dom::{Document, NodeData, NodeId};
 
+use crate::animation::{
+    AnimationList, AnimationSpec, NameList, TimeList, TimingList, TransitionList, TransitionSpec,
+    MAX_ANIMATIONS, MAX_TRANSITIONS,
+};
 use crate::cascade::{self, Candidates, Collected};
 use crate::matching;
+use crate::math::{MathAxis, MathBasis};
 use crate::media::Viewport;
 use crate::style::{
     BorderColors, Color, ComputedStyle, DisplayMode, EdgeF32, EdgeSizes, SizeValue,
 };
 use crate::values::{
     self, AbsFontSize, ColorSpec, FontSizeSpec, FontWeightSpec, GlobalKeyword, LineHeightSpec,
-    Property, SizeSpec, SpecValue, INITIAL_FONT_SIZE,
+    Property, SizeSpec, SpecTrack, SpecValue, INITIAL_FONT_SIZE,
 };
 use crate::variables::{self, CustomEnv};
 
@@ -137,26 +153,46 @@ struct Ctx {
 }
 
 impl Ctx {
+    /// The basis supplied to the math evaluator. `em`/`rem` always resolve;
+    /// percentages resolve only where a definite parent width is known —
+    /// otherwise a pure percentage stays a percentage and a mixed
+    /// length-percentage expression fails deterministically (falls through
+    /// the cascade). **Documented.**
+    fn math_basis(&self) -> MathBasis {
+        let w = self.parent_width.and_then(|s| match s {
+            SizeValue::Px(v) => Some(v),
+            _ => None,
+        });
+        MathBasis::new(self.font_size, self.root_font, w, w)
+    }
+
     /// Resolves a length spec to pixels for non-font-size properties.
-    fn length_px(&self, s: SizeSpec) -> f32 {
-        match s {
+    fn length_px(&self, s: SizeSpec) -> Option<f32> {
+        Some(match s {
             SizeSpec::Auto => 0.0,
             SizeSpec::Px(v) => v,
             SizeSpec::Em(v) => v * self.font_size,
             SizeSpec::Rem(v) => v * self.root_font,
             SizeSpec::Percent(v) => v / 100.0 * self.parent_width_px(),
-        }
+            SizeSpec::Math(e) => match e.evaluate(self.math_basis(), MathAxis::Inline).ok()? {
+                SizeValue::Px(v) => v,
+                SizeValue::Percent(p) => p / 100.0 * self.parent_width_px(),
+                SizeValue::Auto => 0.0,
+            },
+        })
     }
 
     /// Resolves a length spec to a [`SizeValue`] (percentages preserved).
-    fn size_value(&self, s: SizeSpec) -> SizeValue {
-        match s {
+    /// `None` means a math expression failed its unit/basis checks.
+    fn size_value(&self, s: SizeSpec, axis: MathAxis) -> Option<SizeValue> {
+        Some(match s {
             SizeSpec::Auto => SizeValue::Auto,
             SizeSpec::Px(v) => SizeValue::Px(v),
             SizeSpec::Em(v) => SizeValue::Px(v * self.font_size),
             SizeSpec::Rem(v) => SizeValue::Px(v * self.root_font),
             SizeSpec::Percent(v) => SizeValue::Percent(v),
-        }
+            SizeSpec::Math(e) => e.evaluate(self.math_basis(), axis).ok()?,
+        })
     }
 
     /// The definite parent width used as percentage base for padding and
@@ -306,19 +342,21 @@ fn compute_element(
     out.display = resolve_display(&cands, &tag, parent, init.display);
 
     // Sizes kept with percentages for layout (width/height/margins/insets).
-    out.width = resolve_size(
+    out.width = resolve_nonneg_size(
         &cands,
         Property::Width,
         pv(parent, |s| s.width, init.width),
         init.width,
         &ctx,
+        MathAxis::Inline,
     );
-    out.height = resolve_size(
+    out.height = resolve_nonneg_size(
         &cands,
         Property::Height,
         pv(parent, |s| s.height, init.height),
         init.height,
         &ctx,
+        MathAxis::Block,
     );
     out.margin = EdgeSizes {
         top: resolve_size(
@@ -327,6 +365,7 @@ fn compute_element(
             pv(parent, |s| s.margin.top, init.margin.top),
             init.margin.top,
             &ctx,
+            MathAxis::Block,
         ),
         right: resolve_size(
             &cands,
@@ -334,6 +373,7 @@ fn compute_element(
             pv(parent, |s| s.margin.right, init.margin.right),
             init.margin.right,
             &ctx,
+            MathAxis::Inline,
         ),
         bottom: resolve_size(
             &cands,
@@ -341,6 +381,7 @@ fn compute_element(
             pv(parent, |s| s.margin.bottom, init.margin.bottom),
             init.margin.bottom,
             &ctx,
+            MathAxis::Block,
         ),
         left: resolve_size(
             &cands,
@@ -348,6 +389,7 @@ fn compute_element(
             pv(parent, |s| s.margin.left, init.margin.left),
             init.margin.left,
             &ctx,
+            MathAxis::Inline,
         ),
     };
     out.top = resolve_size(
@@ -356,6 +398,7 @@ fn compute_element(
         pv(parent, |s| s.top, init.top),
         init.top,
         &ctx,
+        MathAxis::Block,
     );
     out.right = resolve_size(
         &cands,
@@ -363,6 +406,7 @@ fn compute_element(
         pv(parent, |s| s.right, init.right),
         init.right,
         &ctx,
+        MathAxis::Inline,
     );
     out.bottom = resolve_size(
         &cands,
@@ -370,6 +414,7 @@ fn compute_element(
         pv(parent, |s| s.bottom, init.bottom),
         init.bottom,
         &ctx,
+        MathAxis::Block,
     );
     out.left = resolve_size(
         &cands,
@@ -377,6 +422,7 @@ fn compute_element(
         pv(parent, |s| s.left, init.left),
         init.left,
         &ctx,
+        MathAxis::Inline,
     );
 
     // Resolved-pixel edges: padding and borders.
@@ -596,31 +642,34 @@ fn compute_element(
             _ => None,
         },
     );
-    out.flex_basis = resolve_size(
+    out.flex_basis = resolve_nonneg_size(
         &cands,
         Property::FlexBasis,
         pv(parent, |s| s.flex_basis, init.flex_basis),
         init.flex_basis,
         &ctx,
+        MathAxis::Inline,
     );
-    out.row_gap = resolve_size(
+    out.row_gap = resolve_nonneg_size(
         &cands,
         Property::RowGap,
         pv(parent, |s| s.row_gap, init.row_gap),
         init.row_gap,
         &ctx,
+        MathAxis::Block,
     );
-    out.column_gap = resolve_size(
+    out.column_gap = resolve_nonneg_size(
         &cands,
         Property::ColumnGap,
         pv(parent, |s| s.column_gap, init.column_gap),
         init.column_gap,
         &ctx,
+        MathAxis::Inline,
     );
 
     // Grid properties (all non-inherited; percentages stay in TrackBreadth
     // for layout to resolve against the grid container's content box).
-    out.grid_template_columns = resolve_with(
+    out.grid_template_columns = resolve_tracks(
         &cands,
         Property::GridTemplateColumns,
         pv(
@@ -629,20 +678,16 @@ fn compute_element(
             init.grid_template_columns,
         ),
         init.grid_template_columns,
-        |spec| match spec {
-            SpecValue::Tracks(v) => Some(v),
-            _ => None,
-        },
+        &ctx,
+        MathAxis::Inline,
     );
-    out.grid_template_rows = resolve_with(
+    out.grid_template_rows = resolve_tracks(
         &cands,
         Property::GridTemplateRows,
         pv(parent, |s| s.grid_template_rows, init.grid_template_rows),
         init.grid_template_rows,
-        |spec| match spec {
-            SpecValue::Tracks(v) => Some(v),
-            _ => None,
-        },
+        &ctx,
+        MathAxis::Block,
     );
     out.grid_column_start = resolve_with(
         &cands,
@@ -683,6 +728,16 @@ fn compute_element(
             SpecValue::GridLine(v) => Some(v),
             _ => None,
         },
+    );
+
+    // Transitions / animations (data model only; no clock or interpolation).
+    out.transitions = resolve_transitions(
+        &cands,
+        pv(parent, |s| s.transitions, TransitionList::default()),
+    );
+    out.animations = resolve_animations(
+        &cands,
+        pv(parent, |s| s.animations, AnimationList::default()),
     );
 
     // Fonts.
@@ -749,16 +804,53 @@ fn compute_element(
 // Property-specific resolution
 // ---------------------------------------------------------------------------
 
-/// `width`/`height`/margins/insets: percentages stay in [`SizeValue`].
+/// Negative sizes are clamped to zero for properties that cannot be
+/// negative (CSS behavior; relevant for math results).
+fn clamp_nonneg(v: SizeValue) -> SizeValue {
+    match v {
+        SizeValue::Px(x) if x < 0.0 => SizeValue::Px(0.0),
+        SizeValue::Percent(x) if x < 0.0 => SizeValue::Percent(0.0),
+        other => other,
+    }
+}
+
+/// Margins/insets: percentages stay in [`SizeValue`]; negatives allowed.
 fn resolve_size(
     cands: &ExpandedCandidates,
     prop: Property,
     parent_val: SizeValue,
     initial: SizeValue,
     ctx: &Ctx,
+    axis: MathAxis,
+) -> SizeValue {
+    resolve_size_impl(cands, prop, parent_val, initial, ctx, axis, false)
+}
+
+/// `width`/`height`/`flex-basis`/gaps: non-negative sizes.
+fn resolve_nonneg_size(
+    cands: &ExpandedCandidates,
+    prop: Property,
+    parent_val: SizeValue,
+    initial: SizeValue,
+    ctx: &Ctx,
+    axis: MathAxis,
+) -> SizeValue {
+    resolve_size_impl(cands, prop, parent_val, initial, ctx, axis, true)
+}
+
+fn resolve_size_impl(
+    cands: &ExpandedCandidates,
+    prop: Property,
+    parent_val: SizeValue,
+    initial: SizeValue,
+    ctx: &Ctx,
+    axis: MathAxis,
+    nonneg: bool,
 ) -> SizeValue {
     resolve_with(cands, prop, parent_val, initial, |spec| match spec {
-        SpecValue::Size(s) => Some(ctx.size_value(s)),
+        SpecValue::Size(s) => ctx
+            .size_value(s, axis)
+            .map(|v| if nonneg { clamp_nonneg(v) } else { v }),
         _ => None,
     })
 }
@@ -772,9 +864,227 @@ fn resolve_edge(
     ctx: &Ctx,
 ) -> f32 {
     resolve_with(cands, prop, parent_val, initial, |spec| match spec {
-        SpecValue::Size(s) => Some(ctx.length_px(s)),
+        SpecValue::Size(s) => ctx.length_px(s).map(|v| v.max(0.0)),
         _ => None,
     })
+}
+
+/// Grid track lists, evaluating any math breadths against `axis`.
+fn resolve_tracks(
+    cands: &ExpandedCandidates,
+    prop: Property,
+    parent_val: TrackList,
+    initial: TrackList,
+    ctx: &Ctx,
+    axis: MathAxis,
+) -> TrackList {
+    resolve_with(cands, prop, parent_val, initial, |spec| match spec {
+        SpecValue::Tracks(t) => Some(t),
+        SpecValue::SpecTracks(t) => {
+            let mut out = Vec::new();
+            for track in t.as_slice() {
+                let breadth = match *track {
+                    SpecTrack::Breadth(b) => b,
+                    SpecTrack::Math(e) => match e.evaluate(ctx.math_basis(), axis).ok()? {
+                        SizeValue::Px(v) => TrackBreadth::Px(v.max(0.0)),
+                        SizeValue::Percent(v) => TrackBreadth::Percent(v.max(0.0)),
+                        SizeValue::Auto => TrackBreadth::Auto,
+                    },
+                };
+                out.push(breadth);
+            }
+            TrackList::from_slice(&out)
+        }
+        _ => None,
+    })
+}
+
+/// Zips the `transition` shorthand and its longhands into computed layers.
+///
+/// CSS list repetition applies to each component list (`get_repeated`); a
+/// shorthand supplies defaults that the corresponding longhand overrides.
+/// A sole `transition-property: none` disables all transitions. When more
+/// than [`MAX_TRANSITIONS`] layers are requested the list is truncated
+/// deterministically (documented limitation of the `Copy` contract).
+fn resolve_transitions(cands: &ExpandedCandidates, parent_val: TransitionList) -> TransitionList {
+    let empty = TransitionList::default();
+    let short = resolve_with(
+        cands,
+        Property::Transition,
+        parent_val,
+        empty,
+        |s| match s {
+            SpecValue::TransitionList(v) => Some(v),
+            _ => None,
+        },
+    );
+    let no_name = NameList::default();
+    let props = resolve_with(
+        cands,
+        Property::TransitionProperty,
+        no_name,
+        no_name,
+        |s| match s {
+            SpecValue::NameList(v) => Some(v),
+            _ => None,
+        },
+    );
+    if props.len() == 1 && props.get(0).map(|n| n.is_none()) == Some(true) {
+        return empty;
+    }
+    let no_time = TimeList::default();
+    let durs = resolve_with(
+        cands,
+        Property::TransitionDuration,
+        no_time,
+        no_time,
+        |s| match s {
+            SpecValue::TimeList(v) => Some(v),
+            _ => None,
+        },
+    );
+    let delays = resolve_with(
+        cands,
+        Property::TransitionDelay,
+        no_time,
+        no_time,
+        |s| match s {
+            SpecValue::TimeList(v) => Some(v),
+            _ => None,
+        },
+    );
+    let no_timing = TimingList::default();
+    let timings = resolve_with(
+        cands,
+        Property::TransitionTimingFunction,
+        no_timing,
+        no_timing,
+        |s| match s {
+            SpecValue::TimingList(v) => Some(v),
+            _ => None,
+        },
+    );
+    let n = [
+        short.len(),
+        props.len(),
+        durs.len(),
+        delays.len(),
+        timings.len(),
+    ]
+    .into_iter()
+    .max()
+    .unwrap_or(0);
+    let mut out = TransitionList::default();
+    for i in 0..n.min(MAX_TRANSITIONS) {
+        let base = short.get_repeated(i);
+        out.push(TransitionSpec::with_property(
+            props
+                .get_repeated(i)
+                .or_else(|| base.map(|b| b.property))
+                .unwrap_or_default(),
+            durs.get_repeated(i)
+                .or_else(|| base.map(|b| b.duration))
+                .unwrap_or(0.0),
+            timings
+                .get_repeated(i)
+                .or_else(|| base.map(|b| b.timing))
+                .unwrap_or_default(),
+            delays
+                .get_repeated(i)
+                .or_else(|| base.map(|b| b.delay))
+                .unwrap_or(0.0),
+        ));
+    }
+    out
+}
+
+/// Zips the `animation` shorthand and its longhands into computed layers.
+/// `animation-name: none` disables all animations; lists are repeated and
+/// truncated exactly as for transitions.
+fn resolve_animations(cands: &ExpandedCandidates, parent_val: AnimationList) -> AnimationList {
+    let empty = AnimationList::default();
+    let short = resolve_with(cands, Property::Animation, parent_val, empty, |s| match s {
+        SpecValue::AnimationList(v) => Some(v),
+        _ => None,
+    });
+    let no_name = NameList::default();
+    let names = resolve_with(
+        cands,
+        Property::AnimationName,
+        no_name,
+        no_name,
+        |s| match s {
+            SpecValue::NameList(v) => Some(v),
+            _ => None,
+        },
+    );
+    if names.len() == 1 && names.get(0).map(|n| n.is_none()) == Some(true) {
+        return empty;
+    }
+    let no_time = TimeList::default();
+    let durs = resolve_with(
+        cands,
+        Property::AnimationDuration,
+        no_time,
+        no_time,
+        |s| match s {
+            SpecValue::TimeList(v) => Some(v),
+            _ => None,
+        },
+    );
+    let delays = resolve_with(
+        cands,
+        Property::AnimationDelay,
+        no_time,
+        no_time,
+        |s| match s {
+            SpecValue::TimeList(v) => Some(v),
+            _ => None,
+        },
+    );
+    let no_timing = TimingList::default();
+    let timings = resolve_with(
+        cands,
+        Property::AnimationTimingFunction,
+        no_timing,
+        no_timing,
+        |s| match s {
+            SpecValue::TimingList(v) => Some(v),
+            _ => None,
+        },
+    );
+    let n = [
+        short.len(),
+        names.len(),
+        durs.len(),
+        delays.len(),
+        timings.len(),
+    ]
+    .into_iter()
+    .max()
+    .unwrap_or(0);
+    let mut out = AnimationList::default();
+    for i in 0..n.min(MAX_ANIMATIONS) {
+        let base = short.get_repeated(i);
+        out.push(AnimationSpec::new(
+            names
+                .get_repeated(i)
+                .or_else(|| base.map(|b| b.name))
+                .unwrap_or_default(),
+            durs.get_repeated(i)
+                .or_else(|| base.map(|b| b.duration))
+                .unwrap_or(0.0),
+            timings
+                .get_repeated(i)
+                .or_else(|| base.map(|b| b.timing))
+                .unwrap_or_default(),
+            delays
+                .get_repeated(i)
+                .or_else(|| base.map(|b| b.delay))
+                .unwrap_or(0.0),
+        ));
+    }
+    out
 }
 
 /// `color`/`background-color`, with `currentcolor` resolution.

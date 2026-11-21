@@ -1,6 +1,9 @@
 //! The DOM document: node arena plus tree mutation.
 
 use crate::error::DomError;
+use crate::mutation::{
+    MutationObserverOptions, MutationRecord, ObserverEntry, ObserverId, ObserverRegistry,
+};
 use crate::node::{Attribute, Node, NodeData, NodeId};
 use crate::walk::DomWalk;
 
@@ -12,6 +15,8 @@ use crate::walk::DomWalk;
 pub struct Document {
     pub(crate) nodes: Vec<Node>,
     pub(crate) root: NodeId,
+    /// Mutation observers and their shared, explicitly drained record queue.
+    pub(crate) observers: ObserverRegistry,
 }
 
 impl Document {
@@ -28,6 +33,7 @@ impl Document {
         Document {
             nodes: vec![root_node],
             root: NodeId(0),
+            observers: ObserverRegistry::default(),
         }
     }
 
@@ -163,6 +169,7 @@ impl Document {
         };
         self.nodes[parent.index()].children.insert(index, child);
         self.nodes[child.index()].parent = Some(parent);
+        self.record_child_list(parent, &[child], &[]);
         Ok(())
     }
 
@@ -197,6 +204,7 @@ impl Document {
                 siblings.remove(pos);
             }
             self.nodes[id.index()].parent = None;
+            self.record_child_list(parent, &[], &[id]);
         }
         Ok(())
     }
@@ -234,42 +242,61 @@ impl Document {
     /// (matched ASCII case-insensitively).
     pub fn set_attribute(&mut self, id: NodeId, name: &str, value: &str) -> Result<(), DomError> {
         validate_attribute_name(name)?;
-        let node = self
-            .nodes
-            .get_mut(id.index())
-            .ok_or(DomError::UnknownNode(id))?;
-        match &mut node.data {
-            NodeData::Element { attributes, .. } => {
-                if let Some(existing) = attributes
-                    .iter_mut()
-                    .find(|a| a.name.eq_ignore_ascii_case(name))
-                {
-                    existing.value = value.to_string();
-                } else {
-                    attributes.push(Attribute {
-                        name: name.to_string(),
-                        value: value.to_string(),
-                    });
+        let old_value = match self.data(id) {
+            Some(NodeData::Element { .. }) => self.attribute(id, name).map(str::to_string),
+            Some(_) => return Err(DomError::NotAnElement(id)),
+            None => return Err(DomError::UnknownNode(id)),
+        };
+        {
+            let node = self
+                .nodes
+                .get_mut(id.index())
+                .ok_or(DomError::UnknownNode(id))?;
+            match &mut node.data {
+                NodeData::Element { attributes, .. } => {
+                    if let Some(existing) = attributes
+                        .iter_mut()
+                        .find(|a| a.name.eq_ignore_ascii_case(name))
+                    {
+                        existing.value = value.to_string();
+                    } else {
+                        attributes.push(Attribute {
+                            name: name.to_string(),
+                            value: value.to_string(),
+                        });
+                    }
                 }
-                Ok(())
+                _ => return Err(DomError::NotAnElement(id)),
             }
-            _ => Err(DomError::NotAnElement(id)),
         }
+        self.record_attribute(id, name, old_value);
+        Ok(())
     }
 
     /// Removes an attribute (matched ASCII case-insensitively).
     pub fn remove_attribute(&mut self, id: NodeId, name: &str) -> Result<(), DomError> {
-        let node = self
-            .nodes
-            .get_mut(id.index())
-            .ok_or(DomError::UnknownNode(id))?;
-        match &mut node.data {
-            NodeData::Element { attributes, .. } => {
-                attributes.retain(|a| !a.name.eq_ignore_ascii_case(name));
-                Ok(())
+        let old_value = match self.data(id) {
+            Some(NodeData::Element { .. }) => self.attribute(id, name).map(str::to_string),
+            Some(_) => return Err(DomError::NotAnElement(id)),
+            None => return Err(DomError::UnknownNode(id)),
+        };
+        {
+            let node = self
+                .nodes
+                .get_mut(id.index())
+                .ok_or(DomError::UnknownNode(id))?;
+            match &mut node.data {
+                NodeData::Element { attributes, .. } => {
+                    attributes.retain(|a| !a.name.eq_ignore_ascii_case(name));
+                }
+                _ => return Err(DomError::NotAnElement(id)),
             }
-            _ => Err(DomError::NotAnElement(id)),
         }
+        // The DOM queues no record when the attribute did not exist.
+        if let Some(old) = old_value {
+            self.record_attribute(id, name, Some(old));
+        }
+        Ok(())
     }
 
     /// Returns `true` if the element's `class` attribute contains `class`.
@@ -289,11 +316,9 @@ impl Document {
         }
         let last_child = self.nodes[parent.index()].children.last().copied();
         if let Some(last) = last_child {
-            if let Some(NodeData::Text(existing)) =
-                self.nodes.get_mut(last.index()).map(|n| &mut n.data)
-            {
-                existing.push_str(text);
-                return Ok(());
+            if let Some(NodeData::Text(existing)) = self.data(last) {
+                let merged = format!("{existing}{text}");
+                return self.set_text_data(last, &merged);
             }
         }
         let text_node = self.create_text(text);
@@ -340,6 +365,196 @@ impl Document {
         let mut out = String::new();
         crate::serialize::serialize_node(self, id, &mut out, None, true, 0);
         out
+    }
+
+    // --- Character data -------------------------------------------------
+
+    /// Returns the character data of a text or comment node, if any.
+    pub fn text_data(&self, id: NodeId) -> Option<&str> {
+        match self.data(id) {
+            Some(NodeData::Text(s)) | Some(NodeData::Comment(s)) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Replaces the character data of a text or comment node.
+    ///
+    /// Queues a `CharacterData` mutation record for every observer that
+    /// matches. The previous data is included when the observer requested
+    /// `character_data_old_value`.
+    pub fn set_text_data(&mut self, id: NodeId, data: &str) -> Result<(), DomError> {
+        let old = match self.data(id) {
+            Some(NodeData::Text(s)) | Some(NodeData::Comment(s)) => s.clone(),
+            Some(_) => return Err(DomError::NotCharacterData(id)),
+            None => return Err(DomError::UnknownNode(id)),
+        };
+        match &mut self.nodes[id.index()].data {
+            NodeData::Text(s) | NodeData::Comment(s) => *s = data.to_string(),
+            _ => return Err(DomError::NotCharacterData(id)),
+        }
+        self.record_character_data(id, old);
+        Ok(())
+    }
+
+    // --- Mutation observers ---------------------------------------------
+
+    /// Registers a mutation observer on `target`.
+    ///
+    /// Returns an [`ObserverId`] used by [`Document::disconnect_observer`]
+    /// and carried by every queued [`MutationRecord`]. Fails if `target` does
+    /// not exist.
+    pub fn observe(
+        &mut self,
+        target: NodeId,
+        options: MutationObserverOptions,
+    ) -> Result<ObserverId, DomError> {
+        if !self.contains(target) {
+            return Err(DomError::UnknownNode(target));
+        }
+        let id = ObserverId(self.observers.next_id);
+        self.observers.next_id += 1;
+        self.observers.observers.push(ObserverEntry {
+            id,
+            target,
+            options,
+        });
+        Ok(id)
+    }
+
+    /// Removes an observer registration. Returns `true` if it existed.
+    ///
+    /// Records already queued by that observer remain in the queue until the
+    /// next [`Document::take_records`] / [`Document::deliver`]; this mirrors
+    /// the DOM, where `disconnect()` does not retroactively drop records.
+    pub fn disconnect_observer(&mut self, id: ObserverId) -> bool {
+        match self.observers.observers.iter().position(|o| o.id == id) {
+            Some(pos) => {
+                self.observers.observers.remove(pos);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Number of currently registered observers.
+    pub fn observer_count(&self) -> usize {
+        self.observers.observers.len()
+    }
+
+    /// Number of records currently waiting in the queue.
+    pub fn pending_record_count(&self) -> usize {
+        self.observers.queue.len()
+    }
+
+    /// Drains and returns all queued records in mutation order.
+    ///
+    /// This is the explicit "microtask checkpoint": nothing is delivered
+    /// until the host calls this (or [`Document::deliver`]).
+    pub fn take_records(&mut self) -> Vec<MutationRecord> {
+        core::mem::take(&mut self.observers.queue)
+    }
+
+    /// Alias of [`Document::take_records`] with microtask-checkpoint wording.
+    ///
+    /// Both methods drain the queue; calling either yields the same records.
+    pub fn deliver(&mut self) -> Vec<MutationRecord> {
+        self.take_records()
+    }
+
+    /// Discards queued records without delivering them.
+    pub fn clear_records(&mut self) {
+        self.observers.queue.clear();
+    }
+
+    // --- Record production (internal) -----------------------------------
+
+    /// Whether `node` is `ancestor` or lies below it in the tree.
+    fn is_descendant_or_self(&self, ancestor: NodeId, node: NodeId) -> bool {
+        let mut cursor = Some(node);
+        while let Some(id) = cursor {
+            if id == ancestor {
+                return true;
+            }
+            cursor = self.parent(id);
+        }
+        false
+    }
+
+    /// Whether an observer targeting `observer_target` observes `node`.
+    fn is_observed(&self, observer_target: NodeId, node: NodeId, subtree: bool) -> bool {
+        if subtree {
+            self.is_descendant_or_self(observer_target, node)
+        } else {
+            observer_target == node
+        }
+    }
+
+    fn record_child_list(&mut self, target: NodeId, added: &[NodeId], removed: &[NodeId]) {
+        let ids: Vec<ObserverId> = self
+            .observers
+            .observers
+            .iter()
+            .filter(|o| {
+                o.options.child_list && self.is_observed(o.target, target, o.options.subtree)
+            })
+            .map(|o| o.id)
+            .collect();
+        for id in ids {
+            self.observers
+                .queue
+                .push(MutationRecord::child_list(id, target, added, removed));
+        }
+    }
+
+    fn record_attribute(&mut self, target: NodeId, name: &str, old_value: Option<String>) {
+        let matches: Vec<(ObserverId, bool)> = self
+            .observers
+            .observers
+            .iter()
+            .filter(|o| {
+                if !o.options.attributes {
+                    return false;
+                }
+                if let Some(filter) = &o.options.attribute_filter {
+                    if !filter.iter().any(|f| f.eq_ignore_ascii_case(name)) {
+                        return false;
+                    }
+                }
+                self.is_observed(o.target, target, o.options.subtree)
+            })
+            .map(|o| (o.id, o.options.attribute_old_value))
+            .collect();
+        for (id, include_old) in matches {
+            self.observers.queue.push(MutationRecord::attributes(
+                id,
+                target,
+                name,
+                if include_old { old_value.clone() } else { None },
+            ));
+        }
+    }
+
+    fn record_character_data(&mut self, target: NodeId, old_value: String) {
+        let matches: Vec<(ObserverId, bool)> = self
+            .observers
+            .observers
+            .iter()
+            .filter(|o| {
+                o.options.character_data && self.is_observed(o.target, target, o.options.subtree)
+            })
+            .map(|o| (o.id, o.options.character_data_old_value))
+            .collect();
+        for (id, include_old) in matches {
+            self.observers.queue.push(MutationRecord::character_data(
+                id,
+                target,
+                if include_old {
+                    Some(old_value.clone())
+                } else {
+                    None
+                },
+            ));
+        }
     }
 
     fn alloc(&mut self, data: NodeData) -> NodeId {

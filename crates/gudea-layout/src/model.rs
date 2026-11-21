@@ -9,6 +9,7 @@
 use gudea_dom::NodeId;
 use gudea_engine::style::{ComputedStyle, DisplayMode};
 
+use crate::constraints::LayoutExtras;
 use crate::geometry::Rect;
 use crate::image::ImageBox;
 
@@ -111,6 +112,11 @@ pub struct LayoutBox {
     pub node: Option<NodeId>,
     /// The computed style driving this box (inherited for text boxes).
     pub style: ComputedStyle,
+    /// Layout-only style inputs not carried by the frozen [`ComputedStyle`]:
+    /// min/max size constraints, flex `order`, `align-content` and the
+    /// `space-evenly` `justify-content` value (see [`crate::constraints`]).
+    /// Supplied by the style source; defaults to "no constraints".
+    pub extras: LayoutExtras,
     /// The text of [`BoxKind::Text`] / [`BoxKind::Marker`] boxes.
     pub text: Option<String>,
     /// Absolute border-box rectangle.
@@ -140,6 +146,7 @@ impl LayoutBox {
             kind,
             node,
             style,
+            extras: LayoutExtras::default(),
             text: None,
             border_box: Rect::ZERO,
             padding_box: Rect::ZERO,

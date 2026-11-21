@@ -15,6 +15,15 @@ pub enum DomError {
     WouldCreateCycle { parent: NodeId, child: NodeId },
     /// The attribute name is not a valid attribute name.
     InvalidAttributeName(String),
+    /// The node is neither a text nor a comment node, so it has no character
+    /// data to read or replace.
+    NotCharacterData(NodeId),
+    /// A range boundary offset is beyond the node's valid offset range.
+    InvalidOffset {
+        node: NodeId,
+        offset: usize,
+        max: usize,
+    },
 }
 
 impl core::fmt::Display for DomError {
@@ -33,6 +42,15 @@ impl core::fmt::Display for DomError {
             }
             DomError::InvalidAttributeName(name) => {
                 write!(f, "invalid attribute name {name:?}")
+            }
+            DomError::NotCharacterData(id) => {
+                write!(f, "node {id} has no character data")
+            }
+            DomError::InvalidOffset { node, offset, max } => {
+                write!(
+                    f,
+                    "offset {offset} is out of range for node {node} (max {max})"
+                )
             }
         }
     }

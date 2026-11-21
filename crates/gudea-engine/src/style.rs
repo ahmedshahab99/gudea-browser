@@ -59,12 +59,23 @@
 //! - Custom properties (`--x`) with `var()` substitution, fallbacks, cycle
 //!   detection and inheritance ([`crate::variables`]) — **Implemented and
 //!   tested**.
-//! - Animations/transitions, style invalidation caching — **Planned**.
+//! - Transition/animation **property data model** (`transition-*`,
+//!   `animation-*`, `transition`/`animation` shorthands) parsed into fixed,
+//!   `Copy` structured lists ([`TransitionList`], [`AnimationList`]) and
+//!   pure cubic-bezier timing math ([`crate::animation`]) — **Implemented and
+//!   tested**. There is deliberately **no animation clock, change detection,
+//!   interpolation or frame rendering** — those are **Planned** non-goals.
+//!   Style invalidation caching — **Planned**.
 
 use gudea_css::{GridLine, Stylesheet, TrackList};
 use gudea_dom::{Document, NodeId};
 
+use crate::animation::{AnimationList, TransitionList};
 use crate::media::Viewport;
+
+pub use crate::animation::{
+    Fixed, NameList, TimeList, TimingList, MAX_ANIMATIONS, MAX_LAYERS, MAX_TRANSITIONS, NAME_LEN,
+};
 
 /// CSS `display` values relevant to layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -333,6 +344,14 @@ pub struct ComputedStyle {
     pub grid_row_start: GridLine,
     /// `grid-row-end` (initial `auto`).
     pub grid_row_end: GridLine,
+    // --- Transitions / animations (additive extension; data model only) ---
+    ///
+    /// Computed `transition-*` layers. **No clock or interpolation exists** —
+    /// see [`crate::animation`].
+    pub transitions: TransitionList,
+    /// Computed `animation-*` layers. **No clock or interpolation exists** —
+    /// see [`crate::animation`].
+    pub animations: AnimationList,
 }
 
 impl Default for ComputedStyle {
@@ -394,6 +413,8 @@ impl Default for ComputedStyle {
             grid_column_end: GridLine::Auto,
             grid_row_start: GridLine::Auto,
             grid_row_end: GridLine::Auto,
+            transitions: TransitionList::default(),
+            animations: AnimationList::default(),
         }
     }
 }

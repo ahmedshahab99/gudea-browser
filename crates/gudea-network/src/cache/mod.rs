@@ -6,34 +6,56 @@
 //!
 //! # Modules
 //!
-//! * [`directives`] — `Cache-Control` (`max-age`, `no-store`, `no-cache`,
-//!   `must-revalidate`), `Age`, `Expires`, `Date` parsing.
-//! * [`freshness`] — current-age and freshness calculation, plus the
-//!   [`freshness::Lookup`] decision table.
+//! * [`directives`] — `Cache-Control` parsing, including the shared-cache
+//!   directives (`s-maxage`, `private`, `no-transform`, `must-understand`) as
+//!   data, plus `Age`, `Expires`, `Date` and `Last-Modified` parsing.
+//! * [`freshness`] — current-age and freshness calculation with an explicit
+//!   [`freshness::CacheRole`] and opt-in [`freshness::HeuristicFreshness`],
+//!   plus the [`freshness::Lookup`] decision table.
+//! * [`vary`] — `Vary` field-list parsing and variant-key selection (`*`
+//!   responses are never reused).
 //! * [`store`] — stored responses, ETag/`Last-Modified` validators,
-//!   conditional request headers, 304 revalidation and [`store::HttpCache`].
+//!   conditional request headers, 304 revalidation and [`store::HttpCache`],
+//!   including `Vary` variants.
+//! * [`persistence`] — the [`persistence::CacheStore`] trait with in-memory
+//!   and file-backed, versioned, corruption-tolerant first-party encodings.
 //!
 //! # Documented simplifications
 //!
-//! * No heuristic freshness, `Vary`, range/206 merging, shared-cache
-//!   directives (`s-maxage`, `private`, `public`), or persistence.
+//! * No range/206 merging and no shared-cache *sharing* (this remains a
+//!   private cache by default; shared directives are opt-in data/policy).
 //! * No request-side `Cache-Control`; no stale-if-error with a measured
 //!   network-failure signal ([`freshness::Lookup::StaleAllowed`] only says a
 //!   stale copy *may* be served).
-//! * `no-cache="field"` is treated as full `no-cache`.
+//! * `no-cache="field"` and `private="field"` are treated as their plain
+//!   forms. `must-understand` is recorded as data with documented semantics;
+//!   we do not claim full compliance for arbitrary future directives.
+//! * Persistence is explicit (never automatic on drop) and does not persist
+//!   the cookie jar.
 
 pub mod directives;
 pub mod freshness;
+pub mod persistence;
 pub mod store;
+pub mod vary;
 
 pub use directives::{
-    delta_seconds, parse_age, parse_cache_control, parse_date, parse_expires, CacheDirectives,
+    delta_seconds, parse_age, parse_cache_control, parse_date, parse_expires, parse_last_modified,
+    CacheDirectives,
 };
-pub use freshness::{current_age, freshness_lifetime, is_fresh, lookup, Lookup};
+pub use freshness::{
+    current_age, freshness_lifetime, freshness_lifetime_with, is_fresh, is_fresh_with, lookup,
+    lookup_with, CacheRole, HeuristicFreshness, Lookup,
+};
+pub use persistence::{
+    decode, encode, CacheStore, CacheStoreError, FileCacheStore, LoadedCache, MemoryCacheStore,
+    PersistedEntry, CACHE_FORMAT_MAGIC, CACHE_FORMAT_VERSION,
+};
 pub use store::{
     apply_conditional_headers, apply_revalidation, conditional_headers, validators_from_headers,
-    CacheKey, HttpCache, RevalidationResult, StoredResponse, Validators,
+    CacheKey, HttpCache, RevalidationResult, StoredResponse, Validators, VariantEntry,
 };
+pub use vary::{parse_vary, VariantKey, Vary};
 
 #[cfg(test)]
 mod tests {

@@ -38,6 +38,7 @@ use crate::regexp::{RegExpData, RegExpRef};
 use crate::span::Span;
 use crate::value::{find_property_raw, JsObject, NativeFn, ObjectKind, ObjectRef, Property, Value};
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 // ---------------------------------------------------------------------------
@@ -47,6 +48,15 @@ use std::rc::Rc;
 type NativeResult = Result<Value, JsError>;
 
 fn native(name: &str, f: impl Fn(Option<Value>, &[Value]) -> NativeResult + 'static) -> Value {
+    native_named(name, f)
+}
+
+/// Like [`native`], but visible to sibling modules (`json`) that need to
+/// create native callables for their installed globals.
+pub(crate) fn native_named(
+    name: &str,
+    f: impl Fn(Option<Value>, &[Value]) -> NativeResult + 'static,
+) -> Value {
     Value::Object(JsObject::new(
         None,
         ObjectKind::Native(Rc::new(NativeFn {
@@ -65,7 +75,7 @@ fn range_error(msg: impl Into<String>) -> JsError {
 }
 
 /// Set an own data property directly (used to decorate static namespaces).
-fn set_prop(obj: &Value, key: &str, value: Value) {
+pub(crate) fn set_prop(obj: &Value, key: &str, value: Value) {
     if let Value::Object(o) = obj {
         let mut b = o.borrow_mut();
         if !b.props.contains_key(key) {
@@ -467,6 +477,9 @@ pub(crate) fn lookup_string_method(key: &str, _source: &str) -> Option<Value> {
             Ok(Value::str(this_string(this, "trim")?.trim().to_string()))
         }),
         "repeat" => native("repeat", move |this, args| string_repeat(this, args)),
+        "match" => native("match", move |this, args| string_match(this, args)),
+        "search" => native("search", move |this, args| string_search(this, args)),
+        "replace" => native("replace", move |this, args| string_replace(this, args)),
         _ => return None,
     };
     Some(f)
@@ -619,6 +632,186 @@ fn string_repeat(this: Option<Value>, args: &[Value]) -> NativeResult {
     }
     let n = count.trunc() as usize;
     Ok(Value::str(s.repeat(n)))
+}
+
+// ---------------------------------------------------------------------------
+// String.prototype.match / search / replace (backed by the RegExp engine)
+// ---------------------------------------------------------------------------
+
+/// Build a fresh matcher from a `match`/`search`/`replace` argument. A RegExp
+/// object supplies its own source + flags; any other value is converted to a
+/// string and used as an unflagged pattern (per ECMA-262).
+fn regexp_from_arg(v: Option<&Value>, method: &str) -> Result<RegExpData, JsError> {
+    let (pattern, flags) = match v {
+        Some(Value::Object(o)) if matches!(o.borrow().kind, ObjectKind::RegExp(_)) => {
+            let re = match &o.borrow().kind {
+                ObjectKind::RegExp(re) => re.clone(),
+                _ => unreachable!("checked above"),
+            };
+            let b = re.borrow();
+            (b.source_text().to_string(), b.flags_string())
+        }
+        Some(v) if !v.is_undefined() => (v.to_js_string()?, String::new()),
+        _ => ("undefined".to_string(), String::new()),
+    };
+    RegExpData::new(&pattern, &flags)
+        .map_err(|msg| JsError::new(JsErrorKind::SyntaxError, msg, Span::default()))
+        .map_err(|e| {
+            let mut e = e;
+            e.message = format!("String.prototype.{method}: {}", e.message);
+            e
+        })
+}
+
+fn char_slice(chars: &[char], range: Option<(usize, usize)>) -> Value {
+    match range {
+        Some((a, z)) if a <= z && z <= chars.len() => {
+            Value::str(chars[a..z].iter().collect::<String>())
+        }
+        _ => Value::Undefined,
+    }
+}
+
+/// Build the array returned by `RegExp.prototype.exec` and non-global `match`.
+fn regexp_match_array(input: &str, m: &crate::regexp::MatchResult) -> Value {
+    let chars: Vec<char> = input.chars().collect();
+    let arr = JsObject::array();
+    {
+        let mut b = arr.borrow_mut();
+        for range in &m.captures {
+            b.elements.push(Some(char_slice(&chars, *range)));
+        }
+        for (key, value) in [
+            ("index", Value::Number(m.start as f64)),
+            ("input", Value::str(input.to_string())),
+            ("groups", Value::Undefined),
+        ] {
+            b.prop_order.push(key.to_string());
+            b.props.insert(key.to_string(), Property::Data(value));
+        }
+    }
+    Value::Object(arr)
+}
+
+fn string_match(this: Option<Value>, args: &[Value]) -> NativeResult {
+    let s = this_string(this, "match")?;
+    let mut re = regexp_from_arg(args.first(), "match")?;
+    if re.flags().global {
+        re.set_last_index(0);
+        let mut matches = Vec::new();
+        while let Some(m) = re.exec(&s) {
+            matches.push(Value::str(
+                s.chars()
+                    .skip(m.start)
+                    .take(m.end - m.start)
+                    .collect::<String>(),
+            ));
+        }
+        if matches.is_empty() {
+            Ok(Value::Null)
+        } else {
+            Ok(make_array(&matches))
+        }
+    } else {
+        match re.exec(&s) {
+            Some(m) => Ok(regexp_match_array(&s, &m)),
+            None => Ok(Value::Null),
+        }
+    }
+}
+
+fn string_search(this: Option<Value>, args: &[Value]) -> NativeResult {
+    let s = this_string(this, "search")?;
+    let mut re = regexp_from_arg(args.first(), "search")?;
+    // `search` ignores `lastIndex` and the global flag.
+    re.set_last_index(0);
+    match re.exec(&s) {
+        Some(m) => Ok(Value::Number(m.start as f64)),
+        None => Ok(Value::Number(-1.0)),
+    }
+}
+
+fn string_replace(this: Option<Value>, args: &[Value]) -> NativeResult {
+    let s = this_string(this, "replace")?;
+    let mut re = regexp_from_arg(args.first(), "replace")?;
+    let global = re.flags().global;
+    let replacement = match args.get(1) {
+        Some(v) => v.to_js_string()?,
+        None => "undefined".to_string(),
+    };
+    re.set_last_index(0);
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = String::new();
+    let mut last_end = 0usize;
+    loop {
+        let m = match re.exec(&s) {
+            Some(m) => m,
+            None => break,
+        };
+        if m.start < last_end {
+            break;
+        }
+        out.extend(chars[last_end..m.start].iter());
+        out.push_str(&expand_replacement(&replacement, &chars, &m));
+        if m.start == m.end {
+            // Zero-length match: emit one character so a global replace makes
+            // progress (documented in RegExpData::exec too).
+            if m.end >= chars.len() {
+                last_end = m.end;
+                break;
+            }
+            out.push(chars[m.end]);
+            last_end = m.end + 1;
+        } else {
+            last_end = m.end;
+        }
+        if !global {
+            break;
+        }
+    }
+    out.extend(chars[last_end.min(chars.len())..].iter());
+    Ok(Value::str(out))
+}
+
+/// Expand `$&`, `` $` ``, `$'`, `$$` and `$1`..`$9` in a replacement string.
+fn expand_replacement(rep: &str, input: &[char], m: &crate::regexp::MatchResult) -> String {
+    let whole: String = input[m.start.min(input.len())..m.end.min(input.len())]
+        .iter()
+        .collect();
+    let before: String = input[..m.start.min(input.len())].iter().collect();
+    let after: String = input[m.end.min(input.len())..].iter().collect();
+    let bytes = rep.as_bytes();
+    let mut out = String::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'$' && i + 1 < bytes.len() {
+            match bytes[i + 1] {
+                b'$' => out.push('$'),
+                b'&' => out.push_str(&whole),
+                b'`' => out.push_str(&before),
+                b'\'' => out.push_str(&after),
+                b'1'..=b'9' => {
+                    let idx = (bytes[i + 1] - b'0') as usize;
+                    if let Some(range) = m.captures.get(idx).copied().flatten() {
+                        out.extend(input[range.0..range.1.min(input.len())].iter());
+                    } else {
+                        out.push('$');
+                        out.push(bytes[i + 1] as char);
+                    }
+                }
+                other => {
+                    out.push('$');
+                    out.push(other as char);
+                }
+            }
+            i += 2;
+        } else {
+            let c = rep[i..].chars().next().unwrap();
+            out.push(c);
+            i += c.len_utf8();
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -903,8 +1096,9 @@ fn arg_string(args: &[Value], index: usize) -> Result<String, JsError> {
 // Installation
 // ---------------------------------------------------------------------------
 
-/// Install all builtin globals into `global`.
-pub(crate) fn install(global: &EnvRef) {
+/// Install all builtin globals into `global`. `source` is captured by the
+/// prototype methods so callback errors keep their original line/column.
+pub(crate) fn install(global: &EnvRef, source: &str) {
     // ---- Object + statics -------------------------------------------------
     let object_fn = native("Object", |_this, args| {
         Ok(match args.first() {
@@ -967,6 +1161,30 @@ pub(crate) fn install(global: &EnvRef) {
     });
     Env::declare(global, "Number", number, BindingKind::Builtin);
     Env::declare(global, "Boolean", boolean, BindingKind::Builtin);
+    // A real `String.prototype` (own methods) so extracted methods such as
+    // `String.prototype.charAt.call("abc", 1)` work. Primitive strings still
+    // resolve methods by name in `get_property`.
+    let string_proto = Value::Object(JsObject::ordinary(None));
+    for key in [
+        "charAt",
+        "indexOf",
+        "slice",
+        "substring",
+        "split",
+        "toUpperCase",
+        "toLowerCase",
+        "trim",
+        "repeat",
+        "match",
+        "search",
+        "replace",
+    ] {
+        if let Some(f) = lookup_string_method(key, source) {
+            set_prop(&string_proto, key, f);
+        }
+    }
+    set_prop(&string_proto, "constructor", string.clone());
+    set_prop(&string, "prototype", string_proto);
     Env::declare(global, "String", string, BindingKind::Builtin);
 
     // ---- Array constructor + isArray ------------------------------------
@@ -985,6 +1203,19 @@ pub(crate) fn install(global: &EnvRef) {
             )))
         }),
     );
+    // A real `Array.prototype` with the method set, extracted methods (e.g.
+    // `Array.prototype.map.call([1,2], f)`) work. Arrays themselves still
+    // resolve methods by name in `get_property`.
+    let array_proto = Value::Object(JsObject::ordinary(None));
+    for key in [
+        "map", "filter", "reduce", "forEach", "push", "pop", "join", "slice", "indexOf", "includes",
+    ] {
+        if let Some(f) = lookup_array_method(key, source) {
+            set_prop(&array_proto, key, f);
+        }
+    }
+    set_prop(&array_proto, "constructor", array_fn.clone());
+    set_prop(&array_fn, "prototype", array_proto);
     Env::declare(global, "Array", array_fn, BindingKind::Builtin);
 
     // ---- RegExp constructor + prototype ---------------------------------
@@ -1020,4 +1251,182 @@ pub(crate) fn install(global: &EnvRef) {
     }
     set_prop(&regexp_ctor, "prototype", proto_val);
     Env::declare(global, "RegExp", regexp_ctor, BindingKind::Builtin);
+}
+
+// ---------------------------------------------------------------------------
+// Error family with real prototype objects
+// ---------------------------------------------------------------------------
+
+/// Build a fresh error object with `name`/`message` own data properties and
+/// `proto` as its prototype link. Used by the error constructors and by
+/// `catch` when materializing a runtime `JsError` as a JS value.
+pub(crate) fn make_error_value(name: &str, args: &[Value], proto: Option<ObjectRef>) -> Value {
+    let value = Value::Object(JsObject::ordinary(proto));
+    let message = args
+        .first()
+        .and_then(|v| v.to_js_string().ok())
+        .unwrap_or_default();
+    set_prop(&value, "name", Value::str(name));
+    set_prop(&value, "message", Value::str(message));
+    value
+}
+
+/// Install `Error`, `TypeError`, `ReferenceError`, `RangeError` and
+/// `SyntaxError` with real `.prototype` objects (each subtype's prototype
+/// inherits from `Error.prototype`). Returns `constructor name -> prototype`
+/// so the interpreter can give caught engine errors the right `instanceof`
+/// identity.
+pub(crate) fn install_error_constructors(global: &EnvRef) -> HashMap<String, ObjectRef> {
+    let mut protos = HashMap::new();
+
+    let error_proto = JsObject::ordinary(None);
+    let error_proto_val = Value::Object(error_proto.clone());
+    set_prop(&error_proto_val, "name", Value::str("Error"));
+    set_prop(&error_proto_val, "message", Value::str(""));
+    let error_proto_for_ctor = error_proto.clone();
+    let error_ctor = native("Error", move |_this, args| {
+        Ok(make_error_value(
+            "Error",
+            args,
+            Some(error_proto_for_ctor.clone()),
+        ))
+    });
+    set_prop(&error_ctor, "prototype", Value::Object(error_proto.clone()));
+    set_prop(&error_proto_val, "constructor", error_ctor.clone());
+    Env::declare(global, "Error", error_ctor, BindingKind::Builtin);
+    protos.insert("Error".to_string(), error_proto.clone());
+
+    for name in ["TypeError", "ReferenceError", "RangeError", "SyntaxError"] {
+        let proto = JsObject::ordinary(Some(error_proto.clone()));
+        let proto_val = Value::Object(proto.clone());
+        set_prop(&proto_val, "name", Value::str(name));
+        set_prop(&proto_val, "message", Value::str(""));
+        let proto_for_ctor = proto.clone();
+        let ctor_name = name.to_string();
+        let ctor = native(name, move |_this, args| {
+            Ok(make_error_value(
+                &ctor_name,
+                args,
+                Some(proto_for_ctor.clone()),
+            ))
+        });
+        set_prop(&ctor, "prototype", Value::Object(proto.clone()));
+        set_prop(&proto_val, "constructor", ctor.clone());
+        Env::declare(global, name, ctor, BindingKind::Builtin);
+        protos.insert(name.to_string(), proto);
+    }
+    protos
+}
+
+// ---------------------------------------------------------------------------
+// Function.prototype.call / apply
+// ---------------------------------------------------------------------------
+
+fn collect_arg_list(v: Option<&Value>) -> Vec<Value> {
+    match v {
+        Some(Value::Object(o)) if matches!(o.borrow().kind, ObjectKind::Array) => o
+            .borrow()
+            .elements
+            .iter()
+            .map(|slot| slot.clone().unwrap_or(Value::Undefined))
+            .collect(),
+        Some(Value::String(s)) => s.chars().map(|c| Value::str(c.to_string())).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Call a function value through the engine so user functions keep their
+/// captured environment and both JS and native functions receive `this`.
+fn invoke(target: &Value, this_arg: Value, args: Vec<Value>, source: &str) -> NativeResult {
+    call_raw_with_source(target, this_arg, args, source, Span::default())
+}
+
+/// `fn.call(thisArg, ...args)` with the target already resolved (`f.call`).
+pub(crate) fn call_method_for(target: Value, source: &str) -> Value {
+    let src = source.to_string();
+    native_named("call", move |_this, args| {
+        let this_arg = args.first().cloned().unwrap_or(Value::Undefined);
+        invoke(&target, this_arg, args[1..].to_vec(), &src)
+    })
+}
+
+/// `fn.apply(thisArg, argsArray)` with the target already resolved.
+pub(crate) fn apply_method_for(target: Value, source: &str) -> Value {
+    let src = source.to_string();
+    native_named("apply", move |_this, args| {
+        let this_arg = args.first().cloned().unwrap_or(Value::Undefined);
+        let list = collect_arg_list(args.get(1));
+        invoke(&target, this_arg, list, &src)
+    })
+}
+
+/// Generic `Function.prototype.call` (no baked target): when invoked as a
+/// method the receiver is the target; when invoked directly
+/// (`Function.prototype.call(f, thisArg, ...)`) the target is the first arg.
+fn function_call_generic(this: Option<Value>, args: &[Value], source: &str) -> NativeResult {
+    let (target, this_arg, rest) = match this {
+        Some(v) if v.is_callable() => (
+            v,
+            args.first().cloned().unwrap_or(Value::Undefined),
+            &args[1..],
+        ),
+        _ => (
+            args.first().cloned().unwrap_or(Value::Undefined),
+            args.get(1).cloned().unwrap_or(Value::Undefined),
+            &args[2..],
+        ),
+    };
+    invoke(&target, this_arg, rest.to_vec(), source)
+}
+
+fn function_apply_generic(this: Option<Value>, args: &[Value], source: &str) -> NativeResult {
+    let (target, this_arg, list_arg) = match this {
+        Some(v) if v.is_callable() => (
+            v,
+            args.first().cloned().unwrap_or(Value::Undefined),
+            args.get(1),
+        ),
+        _ => (
+            args.first().cloned().unwrap_or(Value::Undefined),
+            args.get(1).cloned().unwrap_or(Value::Undefined),
+            args.get(2),
+        ),
+    };
+    let list = collect_arg_list(list_arg);
+    invoke(&target, this_arg, list, source)
+}
+
+/// Install the `Function` global with a `prototype` carrying generic `call`
+/// and `apply`. Returns that prototype object.
+pub(crate) fn install_function_global(global: &EnvRef, source: &str) -> ObjectRef {
+    let proto = JsObject::ordinary(None);
+    let proto_val = Value::Object(proto.clone());
+    let call_src = source.to_string();
+    let apply_src = source.to_string();
+    set_prop(
+        &proto_val,
+        "call",
+        native_named("call", move |this, args| {
+            function_call_generic(this, args, &call_src)
+        }),
+    );
+    set_prop(
+        &proto_val,
+        "apply",
+        native_named("apply", move |this, args| {
+            function_apply_generic(this, args, &apply_src)
+        }),
+    );
+
+    // `Function(...)` construction is **Planned**; the constructor exists so
+    // `typeof Function === "function"` and `Function.prototype` are real.
+    let ctor = native("Function", |_this, _args| {
+        Err(JsError::internal(
+            "`Function(...)` is not supported (Planned)",
+            Span::default(),
+        ))
+    });
+    set_prop(&ctor, "prototype", Value::Object(proto.clone()));
+    Env::declare(global, "Function", ctor, BindingKind::Builtin);
+    proto
 }

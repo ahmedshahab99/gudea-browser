@@ -39,8 +39,15 @@
 //! # Scope / honest limitations
 //!
 //! * No HSTS state, no HTTP/2 or HTTP/3, no proxy/CONNECT support, no custom
-//!   resolver. No `Vary` support, no shared-cache directives, no cache or
-//!   cookie persistence to disk, and no cookie encryption.
+//!   resolver, no cookie persistence and no cookie encryption.
+//! * `Vary` selects among stored variants using the request headers of each
+//!   hop ([`crate::cache::vary`]); `Vary: *` responses are never reused.
+//!   Shared-cache directives are parsed as data but this session remains a
+//!   private cache ([`crate::cache::freshness::CacheRole::Private`]).
+//! * Cache persistence is optional and explicit: attach a
+//!   [`crate::cache::CacheStore`] with [`FetchSession::with_store`] and call
+//!   [`FetchSession::load_cache`] / [`FetchSession::save_cache`]. Nothing is
+//!   persisted automatically.
 //! * Redirects are followed for GET only (the only method issued here) with a
 //!   configurable limit (default 10); `Location` values are resolved against
 //!   the current URL.
@@ -61,7 +68,8 @@ use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, StreamOwned};
 
 use crate::cache::{
-    apply_conditional_headers, lookup, CacheKey, HttpCache, Lookup, StoredResponse,
+    apply_conditional_headers, lookup, CacheKey, CacheStore, CacheStoreError, HttpCache, Lookup,
+    StoredResponse,
 };
 use crate::connection::{self, ConnectionError};
 use crate::cookies::CookieJar;
@@ -175,6 +183,12 @@ pub struct PrivacyDecision {
     pub matched_rule: Option<u32>,
     /// Source text of the winning rule, if any.
     pub matched_rule_text: Option<String>,
+    /// Data-only URL rewrite from a matching `$removeparam`/`$replace`
+    /// rule, if any. Recorded as data; this session never applies it to a
+    /// request (that policy belongs to a caller).
+    pub transformed_url: Option<String>,
+    /// Source text of the rule that supplied the rewrite, if any.
+    pub transform_rule_text: Option<String>,
 }
 
 impl PrivacyDecision {
@@ -198,6 +212,8 @@ impl PrivacyDecision {
             reason: decision.reason,
             matched_rule: decision.matched_rule,
             matched_rule_text: decision.matched_rule_text,
+            transformed_url: decision.transformed_url,
+            transform_rule_text: decision.transform_rule_text,
         }
     }
 }
@@ -546,7 +562,8 @@ pub type FetchTransport = dyn FnMut(&ParsedUrl, &Request) -> Result<Response, Fe
 /// * an injected [`SessionClock`] so all time decisions are deterministic;
 /// * an optional Privacy Shield [`RuleSet`], consulted before *every*
 ///   network hop (initial URL and redirects), plus the page host used for
-///   third-party/domain rule options and a log of all decisions.
+///   third-party/domain rule options and a log of all decisions;
+/// * an optional [`CacheStore`] for explicit cache persistence.
 pub struct FetchSession {
     cache: HttpCache,
     cookies: CookieJar,
@@ -557,6 +574,8 @@ pub struct FetchSession {
     privacy: Option<RuleSet>,
     page_host: Option<String>,
     privacy_decisions: Vec<PrivacyDecision>,
+    store: Option<Box<dyn CacheStore>>,
+    last_load_corrupted: usize,
 }
 
 impl std::fmt::Debug for FetchSession {
@@ -574,6 +593,8 @@ impl std::fmt::Debug for FetchSession {
             )
             .field("page_host", &self.page_host)
             .field("privacy_decisions", &self.privacy_decisions.len())
+            .field("store", &self.store.as_ref().map(|_| "<cache store>"))
+            .field("last_load_corrupted", &self.last_load_corrupted)
             .finish()
     }
 }
@@ -603,6 +624,8 @@ impl FetchSession {
             privacy: None,
             page_host: None,
             privacy_decisions: Vec::new(),
+            store: None,
+            last_load_corrupted: 0,
         }
     }
 
@@ -674,6 +697,65 @@ impl FetchSession {
     /// Mutable access to the session's cookie jar (for test setup).
     pub fn cookie_jar_mut(&mut self) -> &mut CookieJar {
         &mut self.cookies
+    }
+
+    // -----------------------------------------------------------------------
+    // Optional cache persistence
+    // -----------------------------------------------------------------------
+
+    /// Attach a cache store. Persistence is explicit: this only records the
+    /// backend; call [`FetchSession::load_cache`] and
+    /// [`FetchSession::save_cache`] when desired.
+    pub fn with_store(mut self, store: Box<dyn CacheStore>) -> Self {
+        self.store = Some(store);
+        self
+    }
+
+    /// Replace this session's cache store (see [`FetchSession::with_store`]).
+    pub fn set_store(&mut self, store: Box<dyn CacheStore>) -> &mut Self {
+        self.store = Some(store);
+        self
+    }
+
+    /// The attached cache store, if any.
+    pub fn store(&self) -> Option<&dyn CacheStore> {
+        self.store.as_deref()
+    }
+
+    /// Load all persisted variants into this session's cache, replacing its
+    /// current contents. Returns the number of entries loaded. With no
+    /// attached store this is a no-op returning `0`.
+    ///
+    /// Individual damaged records are skipped by the backend; the count is
+    /// available through [`FetchSession::last_load_corrupted`].
+    pub fn load_cache(&mut self) -> Result<usize, CacheStoreError> {
+        let Some(store) = self.store.as_ref() else {
+            return Ok(0);
+        };
+        let loaded = store.load()?;
+        self.last_load_corrupted = loaded.corrupted_records;
+        let count = loaded.entries.len();
+        self.cache.replace_from_persisted(loaded.entries);
+        Ok(count)
+    }
+
+    /// Save this session's cache variants to the attached store. Returns the
+    /// number of entries written. With no attached store this is a no-op
+    /// returning `0`.
+    pub fn save_cache(&self) -> Result<usize, CacheStoreError> {
+        let Some(store) = self.store.as_ref() else {
+            return Ok(0);
+        };
+        let entries = self.cache.to_persisted();
+        let count = entries.len();
+        store.save(&entries)?;
+        Ok(count)
+    }
+
+    /// Number of damaged records skipped by the most recent
+    /// [`FetchSession::load_cache`].
+    pub fn last_load_corrupted(&self) -> usize {
+        self.last_load_corrupted
     }
 
     // -----------------------------------------------------------------------
@@ -750,6 +832,8 @@ impl FetchSession {
                 reason: DecisionReason::AllowedNoMatch,
                 matched_rule: None,
                 matched_rule_text: None,
+                transformed_url: None,
+                transform_rule_text: None,
             },
         };
         PrivacyDecision::from_shield(url, resource_type, decision)
@@ -832,25 +916,27 @@ impl FetchSession {
             let parsed = parse_url(&current)?;
             let now = self.clock.now();
             let key = cache_key(&current);
-            let decision = lookup(self.cache.get(&key), now);
+            // Build the request first: `Vary` variant selection needs the
+            // exact header set this hop would send.
+            let mut request = build_request(&parsed)?;
+            if let Some(cookie) = self.cookie_header_for(&parsed, now) {
+                request.headers.insert("Cookie", cookie);
+            }
+            let decision = lookup(self.cache.get_variant(&key, &request.headers), now);
 
             let response = match decision {
                 Lookup::Hit => {
                     let stored = self
                         .cache
-                        .get(&key)
+                        .get_variant(&key, &request.headers)
                         .expect("a cache hit always has a stored entry");
                     stored_to_response(stored)
                 }
                 Lookup::Miss | Lookup::Revalidate | Lookup::StaleAllowed => {
-                    let mut request = build_request(&parsed)?;
                     if decision != Lookup::Miss {
-                        if let Some(stored) = self.cache.get(&key) {
+                        if let Some(stored) = self.cache.get_variant(&key, &request.headers) {
                             apply_conditional_headers(&mut request, &stored.validators());
                         }
-                    }
-                    if let Some(cookie) = self.cookie_header_for(&parsed, now) {
-                        request.headers.insert("Cookie", cookie);
                     }
 
                     let network = match self.send(&parsed, &request) {
@@ -876,16 +962,27 @@ impl FetchSession {
                     self.store_cookies(&parsed, &network, now);
                     match decision {
                         Lookup::Miss => {
-                            self.cache.insert(key.clone(), &network, now);
+                            self.cache
+                                .insert_variant(key.clone(), &network, &request.headers, now);
                             network
                         }
-                        _ => match self.cache.revalidate(&key, &network, now) {
+                        _ => match self.cache.revalidate_variant(
+                            &key,
+                            &request.headers,
+                            &network,
+                            now,
+                        ) {
                             Some(result) => result.response,
                             None => {
                                 // Defensive: the entry vanished between lookup
                                 // and revalidation. Treat this as a plain miss
                                 // instead of dropping the response.
-                                self.cache.insert(key.clone(), &network, now);
+                                self.cache.insert_variant(
+                                    key.clone(),
+                                    &network,
+                                    &request.headers,
+                                    now,
+                                );
                                 network
                             }
                         },
@@ -1097,6 +1194,9 @@ mod session_tests;
 
 #[cfg(test)]
 mod privacy_tests;
+
+#[cfg(test)]
+mod cache_integration_tests;
 
 #[cfg(test)]
 mod tests {

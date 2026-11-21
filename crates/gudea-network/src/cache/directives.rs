@@ -3,11 +3,35 @@
 //!
 //! **Status: Implemented and tested** for the documented subset.
 //!
-//! The subset covers the `max-age`, `no-store`, `no-cache` and
-//! `must-revalidate` cache directives. Unrecognised directives are ignored,
-//! as RFC 9111 requires for extensions. `no-cache="field"` (the qualified
-//! form) is treated as plain `no-cache`; the more conservative behaviour is
-//! acceptable for a blocker-oriented cache.
+//! The subset covers the `max-age`, `no-store`, `no-cache`,
+//! `must-revalidate`, `s-maxage`, `private`, `no-transform` and
+//! `must-understand` cache directives. Unrecognised directives are ignored,
+//! as RFC 9111 requires for extensions. `no-cache="field"` and
+//! `private="field"` (the qualified forms) are treated as plain `no-cache` /
+//! `private`; the more conservative behaviour is acceptable for a
+//! blocker-oriented cache.
+//!
+//! # Shared-cache directive semantics (as data)
+//!
+//! These fields are *parsed and exposed as data*. [`CacheDirectives`] is the
+//! single source of truth; [`crate::cache::freshness`] applies the ones that
+//! change freshness when a caller opts into shared-cache mode.
+//!
+//! * `s-maxage=<delta-seconds>` — overrides `max-age` for **shared** caches
+//!   (RFC 9111 §5.2.2.10). It is ignored by private caches.
+//! * `private` — the response is intended for a single user and **must not**
+//!   be stored by a shared cache (§5.2.2.7). A private cache may still store
+//!   it. We do not distinguish qualified `private="field"` here.
+//! * `no-transform` — an intermediary must not transform the payload
+//!   (§5.2.2.5). GUDEA never transforms cached bodies, so this is recorded
+//!   as data and is naturally honored. We make no claim about other
+//!   intermediaries.
+//! * `must-understand` — a cache that does not understand the response's
+//!   cache directives must not store it (§5.2.2.3). We parse the directives
+//!   listed above; a response carrying this directive is only meaningful to
+//!   caches that understand *all* of its `Cache-Control` directives. We
+//!   expose it as data and document the requirement rather than silently
+//!   claiming full compliance (see the module non-goals).
 //!
 //! `Expires` and `Date` are HTTP-dates. Rust's standard library has no HTTP
 //! date parser, so this module reuses the first-party RFC 6265 cookie-date
@@ -29,6 +53,17 @@ pub struct CacheDirectives {
     pub no_cache: bool,
     /// `must-revalidate`: once stale, a stale copy may not be served.
     pub must_revalidate: bool,
+    /// `s-maxage=<delta-seconds>`: shared-cache lifetime override. An
+    /// invalid delta is ignored. See the module docs for semantics.
+    pub s_maxage: Option<u64>,
+    /// `private`: must not be stored by a shared cache (§5.2.2.7).
+    pub private: bool,
+    /// `no-transform`: intermediaries must not transform the payload
+    /// (§5.2.2.5). GUDEA never transforms cached bodies.
+    pub no_transform: bool,
+    /// `must-understand`: only caches understanding all directives may store
+    /// the response (§5.2.2.3). Exposed as data; see module docs.
+    pub must_understand: bool,
 }
 
 impl CacheDirectives {
@@ -62,6 +97,17 @@ impl CacheDirectives {
                 self.no_cache = true;
             } else if name.eq_ignore_ascii_case("must-revalidate") {
                 self.must_revalidate = true;
+            } else if name.eq_ignore_ascii_case("s-maxage") {
+                // RFC 9111 §5.2.2.10: an invalid delta-seconds is ignored.
+                if let Some(secs) = value.and_then(delta_seconds) {
+                    self.s_maxage = Some(secs);
+                }
+            } else if name.eq_ignore_ascii_case("private") {
+                self.private = true;
+            } else if name.eq_ignore_ascii_case("no-transform") {
+                self.no_transform = true;
+            } else if name.eq_ignore_ascii_case("must-understand") {
+                self.must_understand = true;
             }
             // All other directives are reserved for future support.
         }
@@ -139,6 +185,15 @@ pub fn parse_date(headers: &Headers) -> Option<SystemTime> {
         .and_then(|value| crate::cookies::date::parse_cookie_date(value.trim()))
 }
 
+/// The `Last-Modified` header as an absolute time; `None` when absent or
+/// invalid. Used only by the explicit heuristic-freshness policy in
+/// [`crate::cache::freshness`]; the default cache never guesses freshness.
+pub fn parse_last_modified(headers: &Headers) -> Option<SystemTime> {
+    headers
+        .get("last-modified")
+        .and_then(|value| crate::cookies::date::parse_cookie_date(value.trim()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -169,11 +224,48 @@ mod tests {
 
     #[test]
     fn unknown_and_invalid_directives_are_ignored() {
-        let d = parse_cache_control("s-maxage=99, max-age=-5, max-ages=7, private");
+        let d = parse_cache_control("x-future=99, max-age=-5, max-ages=7, immutable");
         assert_eq!(d, CacheDirectives::default());
         // A later valid max-age still wins over an earlier invalid one.
         let d2 = parse_cache_control("max-age=nope, max-age=30");
         assert_eq!(d2.max_age, Some(30));
+    }
+
+    #[test]
+    fn parses_shared_cache_directives_as_data() {
+        let d =
+            parse_cache_control("s-maxage=120, private, no-transform, must-understand, max-age=60");
+        assert_eq!(d.s_maxage, Some(120));
+        assert!(d.private && d.no_transform && d.must_understand);
+        assert_eq!(d.max_age, Some(60));
+        assert!(!d.no_store && !d.no_cache && !d.must_revalidate);
+    }
+
+    #[test]
+    fn shared_directive_names_are_case_insensitive_and_invalid_deltas_ignored() {
+        let d = parse_cache_control(
+            "S-MAXAGE=bad, PRIVATE, No-Transform, MUST-UNDERSTAND, s-maxage=45",
+        );
+        assert_eq!(d.s_maxage, Some(45));
+        assert!(d.private && d.no_transform && d.must_understand);
+    }
+
+    #[test]
+    fn qualified_private_is_stored_as_plain_private() {
+        let d = parse_cache_control("private=\"Set-Cookie, Authorization\"");
+        assert!(d.private);
+    }
+
+    #[test]
+    fn last_modified_is_parsed_with_the_first_party_date_parser() {
+        let h = headers(&[("Last-Modified", "Wed, 21 Oct 2015 07:28:00 GMT")]);
+        let expected = parse_date(&headers(&[("Date", "Wed, 21 Oct 2015 07:28:00 GMT")]));
+        assert_eq!(parse_last_modified(&h), expected);
+        assert_eq!(
+            parse_last_modified(&headers(&[("Last-Modified", "bogus")])),
+            None
+        );
+        assert_eq!(parse_last_modified(&Headers::new()), None);
     }
 
     #[test]

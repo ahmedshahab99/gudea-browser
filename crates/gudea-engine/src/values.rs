@@ -57,6 +57,16 @@
 //!   capped at `gudea_css::grid::MAX_TRACKS` because the frozen computed
 //!   style is `Copy`; longer lists are invalid declarations (documented).
 //!
+//! - `calc()` / `min()` / `max()` / `clamp()` on box sizes (width, height,
+//!   margins, insets, padding, border widths, flex-basis, gaps and grid track
+//!   breadths) — **Implemented and tested** via [`crate::math`]. Expressions
+//!   are parsed into a `Copy` AST and evaluated at compute time against the
+//!   available unit basis. `font-size: calc(...)` is a documented non-goal.
+//! - `transition` / `animation` properties (shorthands and duration,
+//!   timing-function, delay, property/name longhands) parsed into fixed,
+//!   `Copy` structured lists — **Implemented and tested** (see
+//!   [`crate::animation`]). No clock/interpolation: documented non-goal.
+//!
 //! NOT supported in this milestone (documented, never faked; such
 //! declarations are *invalid* and fall through the cascade):
 //! - Length units other than `px`/`em`/`rem` (`pt`, `in`, `vw`, `ch`, …) —
@@ -93,8 +103,13 @@
 //!   that still cannot be parsed (e.g. an unresolvable `var()`) is invalid
 //!   and falls through the cascade, as documented there.
 
-use gudea_css::{GridLine, Token, Tokenizer, TrackList};
+use gudea_css::{GridLine, Token, Tokenizer, TrackBreadth, TrackList};
 
+use crate::animation::{
+    AnimationList, AnimationSpec, CssName, NameList, TimeList, TimingFunction, TimingList,
+    TransitionList, TransitionSpec, MAX_LAYERS, NAME_LEN,
+};
+use crate::math::MathExpr;
 use crate::style::{
     AlignItems, AlignSelf, BoxSizing, Clear, Color, DisplayMode, FlexDirection, FlexWrap, Float,
     JustifyContent, OverflowMode, PositionMode, TextAlign, WhiteSpaceMode,
@@ -158,11 +173,24 @@ pub(crate) enum Property {
     GridRowEnd,
     Float,
     Clear,
+    // --- Transition / animation data model (additive, non-inherited) ---
+    /// The `transition` shorthand (resolved directly; see module docs).
+    Transition,
+    TransitionProperty,
+    TransitionDuration,
+    TransitionTimingFunction,
+    TransitionDelay,
+    /// The `animation` shorthand (resolved directly; see module docs).
+    Animation,
+    AnimationName,
+    AnimationDuration,
+    AnimationTimingFunction,
+    AnimationDelay,
 }
 
 impl Property {
     /// Number of longhand properties (for array indexing).
-    pub(crate) const COUNT: usize = 52;
+    pub(crate) const COUNT: usize = 62;
 
     /// Index of this property in cascade candidate arrays.
     pub(crate) fn index(self) -> usize {
@@ -276,6 +304,18 @@ pub(crate) fn target_for(name: &str) -> Option<Target> {
         "grid-column-end" => Long(GridColumnEnd),
         "grid-row-start" => Long(GridRowStart),
         "grid-row-end" => Long(GridRowEnd),
+        // `transition` / `animation` are stored as whole structured lists;
+        // longhands feed per-component lists that compute() zips into layers.
+        "transition" => Long(Transition),
+        "transition-property" => Long(TransitionProperty),
+        "transition-duration" => Long(TransitionDuration),
+        "transition-timing-function" => Long(TransitionTimingFunction),
+        "transition-delay" => Long(TransitionDelay),
+        "animation" => Long(Animation),
+        "animation-name" => Long(AnimationName),
+        "animation-duration" => Long(AnimationDuration),
+        "animation-timing-function" => Long(AnimationTimingFunction),
+        "animation-delay" => Long(AnimationDelay),
         _ => return None,
     })
 }
@@ -296,6 +336,46 @@ pub(crate) enum SizeSpec {
     Em(f32),
     Rem(f32),
     Percent(f32),
+    /// A `calc()` / `min()` / `max()` / `clamp()` expression, evaluated at
+    /// compute time when the unit-resolution basis is known.
+    Math(MathExpr),
+}
+
+/// One grid track breadth prior to basis resolution: a plain breadth or a
+/// math expression to evaluate against the container axis at compute time.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum SpecTrack {
+    Breadth(TrackBreadth),
+    Math(MathExpr),
+}
+
+/// A fixed-capacity list of track breadths with optional math expressions.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct SpecTrackList {
+    items: [SpecTrack; gudea_css::grid::MAX_TRACKS],
+    len: usize,
+}
+
+impl SpecTrackList {
+    fn empty() -> Self {
+        SpecTrackList {
+            items: [SpecTrack::Breadth(TrackBreadth::Auto); gudea_css::grid::MAX_TRACKS],
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, t: SpecTrack) -> bool {
+        if self.len >= self.items.len() {
+            return false;
+        }
+        self.items[self.len] = t;
+        self.len += 1;
+        true
+    }
+
+    pub(crate) fn as_slice(&self) -> &[SpecTrack] {
+        &self.items[..self.len]
+    }
 }
 
 /// Absolute `font-size` keywords.
@@ -380,8 +460,19 @@ pub(crate) enum SpecValue {
     Number(f32),
     /// `grid-template-columns` / `grid-template-rows`: expanded track list.
     Tracks(TrackList),
+    /// Track list whose breadths may contain math expressions.
+    SpecTracks(SpecTrackList),
     /// `grid-{column,row}-{start,end}`.
     GridLine(GridLine),
+    /// The `transition` / `animation` shorthands.
+    TransitionList(TransitionList),
+    AnimationList(AnimationList),
+    /// `transition-property` / `animation-name` lists.
+    NameList(NameList),
+    /// `transition-duration` / `transition-delay` / their animation counterparts.
+    TimeList(TimeList),
+    /// `transition-timing-function` / `animation-timing-function` lists.
+    TimingList(TimingList),
 }
 
 // ---------------------------------------------------------------------------
@@ -405,7 +496,19 @@ fn significant_tokens(raw: &str) -> Option<Vec<Token>> {
 }
 
 /// Parses a `<length>` / `<percentage>` / `auto` for box sizes.
+///
+/// A single top-level math function (`calc`/`min`/`max`/`clamp`, possibly
+/// nested) is parsed into a `Copy` [`MathExpr`] and evaluated later at compute
+/// time, when the unit-resolution basis is available.
 fn parse_size(toks: &[Token], allow_auto: bool) -> Option<SizeSpec> {
+    if let Some(Token::Function(name)) = toks.first() {
+        if matches!(
+            name.to_ascii_lowercase().as_str(),
+            "calc" | "min" | "max" | "clamp"
+        ) {
+            return MathExpr::parse_all(toks).ok().map(SizeSpec::Math);
+        }
+    }
     if toks.len() != 1 {
         return None;
     }
@@ -442,7 +545,8 @@ fn parse_edge(toks: &[Token]) -> Option<SizeSpec> {
 fn non_negative(s: SizeSpec) -> Option<SizeSpec> {
     let v = match s {
         SizeSpec::Px(v) | SizeSpec::Em(v) | SizeSpec::Rem(v) | SizeSpec::Percent(v) => v,
-        SizeSpec::Auto => return Some(s),
+        // Math is evaluated (and clamped where required) at compute time.
+        SizeSpec::Auto | SizeSpec::Math(_) => return Some(s),
     };
     if v >= 0.0 {
         Some(s)
@@ -494,7 +598,9 @@ fn parse_font_size(toks: &[Token]) -> Option<SpecValue> {
         SizeSpec::Em(v) => FontSizeSpec::Em(v),
         SizeSpec::Rem(v) => FontSizeSpec::Rem(v),
         SizeSpec::Percent(v) => FontSizeSpec::Percent(v),
-        SizeSpec::Auto => return None,
+        // `font-size: calc(...)` needs an evaluated basis before em/rem can
+        // be resolved; it is a documented non-goal in this milestone.
+        SizeSpec::Auto | SizeSpec::Math(_) => return None,
     }))
 }
 
@@ -757,13 +863,309 @@ fn parse_gap(toks: &[Token]) -> Option<SpecValue> {
 
 /// `grid-template-columns` / `grid-template-rows`: the documented subset of
 /// track breadths, including `repeat(n, …)`, parsed by `gudea_css::grid`.
+/// When a breadth is a math function it is kept for basis-aware evaluation.
 fn parse_tracks(toks: &[Token]) -> Option<SpecValue> {
-    gudea_css::parse_track_list_tokens(toks).map(SpecValue::Tracks)
+    let has_math = toks.iter().any(|t| {
+        matches!(t, Token::Function(n) if matches!(
+            n.to_ascii_lowercase().as_str(),
+            "calc" | "min" | "max" | "clamp"
+        ))
+    });
+    if has_math {
+        parse_spec_tracks(toks)
+    } else {
+        gudea_css::parse_track_list_tokens(toks).map(SpecValue::Tracks)
+    }
+}
+
+fn parse_one_track(toks: &[Token]) -> Option<(SpecTrack, usize)> {
+    match toks.first()? {
+        Token::Dimension { value, unit, .. } => match unit.to_ascii_lowercase().as_str() {
+            "px" if *value >= 0.0 => Some((SpecTrack::Breadth(TrackBreadth::Px(*value as f32)), 1)),
+            "fr" if *value > 0.0 => Some((SpecTrack::Breadth(TrackBreadth::Fr(*value as f32)), 1)),
+            _ => None,
+        },
+        Token::Percentage { value, .. } if *value >= 0.0 => {
+            Some((SpecTrack::Breadth(TrackBreadth::Percent(*value as f32)), 1))
+        }
+        // Unitless zero is a valid length; `0fr` is explicitly not.
+        Token::Number { value, .. } if *value == 0.0 => {
+            Some((SpecTrack::Breadth(TrackBreadth::Px(0.0)), 1))
+        }
+        Token::Function(name)
+            if matches!(
+                name.to_ascii_lowercase().as_str(),
+                "calc" | "min" | "max" | "clamp"
+            ) =>
+        {
+            let (expr, used) = MathExpr::parse_tokens(toks).ok()?;
+            Some((SpecTrack::Math(expr), used))
+        }
+        _ => None,
+    }
+}
+
+/// Track list with per-breadth math, including `repeat(n, <breadth>)`.
+fn parse_spec_tracks(toks: &[Token]) -> Option<SpecValue> {
+    if toks.is_empty() {
+        return None;
+    }
+    let mut out = SpecTrackList::empty();
+    let mut i = 0usize;
+    while i < toks.len() {
+        if let Token::Function(name) = &toks[i] {
+            if name.eq_ignore_ascii_case("repeat") {
+                let count = match toks.get(i + 1) {
+                    Some(Token::Number {
+                        value,
+                        integer: true,
+                        ..
+                    }) if *value >= 1.0 && *value <= gudea_css::grid::MAX_TRACKS as f64 => {
+                        *value as usize
+                    }
+                    _ => return None,
+                };
+                if !matches!(toks.get(i + 2), Some(Token::Comma)) {
+                    return None;
+                }
+                let start = i + 3;
+                let (track, used) = parse_one_track(&toks[start..])?;
+                if !matches!(toks.get(start + used), Some(Token::RParen)) {
+                    return None;
+                }
+                for _ in 0..count {
+                    if !out.push(track) {
+                        return None;
+                    }
+                }
+                i = start + used + 1;
+                continue;
+            }
+        }
+        let (track, used) = parse_one_track(&toks[i..])?;
+        if !out.push(track) {
+            return None;
+        }
+        i += used;
+    }
+    Some(SpecValue::SpecTracks(out))
 }
 
 /// `grid-{column,row}-{start,end}`: `auto`, an integer line, or `span N`.
 fn parse_grid_line_value(toks: &[Token]) -> Option<SpecValue> {
     gudea_css::parse_grid_line_tokens(toks).map(SpecValue::GridLine)
+}
+
+// ---------------------------------------------------------------------------
+// Transition / animation structured lists
+// ---------------------------------------------------------------------------
+
+/// Splits a token slice on top-level commas. Function parentheses (including
+/// the `(` of a `Function` token) are tracked so commas nested inside
+/// `min()`/`cubic-bezier()` do not split layers.
+fn split_commas<'a>(toks: &'a [Token]) -> Option<Vec<&'a [Token]>> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    for (i, t) in toks.iter().enumerate() {
+        match t {
+            Token::Function(_) | Token::LParen => depth += 1,
+            Token::RParen => {
+                depth -= 1;
+                if depth < 0 {
+                    return None;
+                }
+            }
+            Token::Comma if depth == 0 => {
+                out.push(&toks[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+    out.push(&toks[start..]);
+    if out.iter().any(|g| g.is_empty()) {
+        return None;
+    }
+    Some(out)
+}
+
+/// One time component in seconds (`s` / `ms` / unitless zero).
+fn time_seconds(t: &Token, allow_negative: bool) -> Option<f32> {
+    match t {
+        Token::Dimension { value, unit, .. } => {
+            let v = *value as f32;
+            if !allow_negative && v < 0.0 {
+                return None;
+            }
+            match unit.to_ascii_lowercase().as_str() {
+                "s" => Some(v),
+                "ms" => Some(v / 1000.0),
+                _ => None,
+            }
+        }
+        Token::Number { value, .. } if *value == 0.0 => Some(0.0),
+        _ => None,
+    }
+}
+
+/// `transition-duration`/`-delay` and their animation counterparts:
+/// a comma-separated list of times.
+fn parse_time_list(toks: &[Token], allow_negative: bool) -> Option<SpecValue> {
+    let mut out = TimeList::default();
+    for group in split_commas(toks)? {
+        if group.len() != 1 {
+            return None;
+        }
+        if !out.push(time_seconds(&group[0], allow_negative)?) {
+            return None;
+        }
+    }
+    Some(SpecValue::TimeList(out))
+}
+
+/// `transition-timing-function` / `animation-timing-function`.
+fn parse_timing_list(toks: &[Token]) -> Option<SpecValue> {
+    let mut out = TimingList::default();
+    for group in split_commas(toks)? {
+        match group {
+            [Token::Ident(name)] => out.push(TimingFunction::parse(name)?),
+            _ => return None,
+        };
+    }
+    Some(SpecValue::TimingList(out))
+}
+
+/// `transition-property` / `animation-name`: a comma-separated identifier
+/// list (the CSS keyword `none` is stored as the name `"none"`).
+fn parse_name_list(toks: &[Token]) -> Option<SpecValue> {
+    let mut out = NameList::default();
+    for group in split_commas(toks)? {
+        match group {
+            [Token::Ident(name)] => {
+                if name.len() > NAME_LEN {
+                    return None;
+                }
+                out.push(CssName::from_str(name)?)
+            }
+            _ => return None,
+        };
+    }
+    Some(SpecValue::NameList(out))
+}
+
+/// The `transition` shorthand: a comma-separated list of layers, each with
+/// an optional property name, up to two times (duration then delay), and a
+/// timing keyword. Missing components use CSS initial values.
+fn parse_transition_shorthand(toks: &[Token]) -> Option<SpecValue> {
+    let mut out = TransitionList::default();
+    for group in split_commas(toks)? {
+        let mut prop: Option<&str> = None;
+        let mut timing = TimingFunction::Ease;
+        let mut times: [Option<f32>; 2] = [None, None];
+        for t in group {
+            match t {
+                Token::Ident(name) => {
+                    if let Some(tf) = TimingFunction::parse(name) {
+                        timing = tf;
+                    } else if prop.is_none() {
+                        prop = Some(name.as_str());
+                    } else {
+                        return None;
+                    }
+                }
+                Token::Dimension { .. } | Token::Number { .. } => {
+                    let v = time_seconds(t, true)?;
+                    let slot = if times[0].is_none() {
+                        &mut times[0]
+                    } else if times[1].is_none() {
+                        &mut times[1]
+                    } else {
+                        return None;
+                    };
+                    *slot = Some(v);
+                }
+                _ => return None,
+            }
+        }
+        let duration = times[0].unwrap_or(0.0);
+        if duration < 0.0 {
+            return None;
+        }
+        let property = match prop {
+            Some(s) => CssName::from_str(s)?,
+            None => CssName::empty(), // the initial value `all`
+        };
+        if !out.push(TransitionSpec::with_property(
+            property,
+            duration,
+            timing,
+            times[1].unwrap_or(0.0),
+        )) {
+            return None;
+        }
+    }
+    if out.len() > MAX_LAYERS {
+        return None;
+    }
+    Some(SpecValue::TransitionList(out))
+}
+
+/// The `animation` shorthand: like `transition` but the leading identifier
+/// is the animation name. `steps()` / `cubic-bezier()` are invalid here.
+fn parse_animation_shorthand(toks: &[Token]) -> Option<SpecValue> {
+    let mut out = AnimationList::default();
+    for group in split_commas(toks)? {
+        let mut name = CssName::empty();
+        let mut has_name = false;
+        let mut timing = TimingFunction::Ease;
+        let mut times: [Option<f32>; 2] = [None, None];
+        for t in group {
+            match t {
+                Token::Ident(s) => {
+                    if let Some(tf) = TimingFunction::parse(s) {
+                        timing = tf;
+                    } else if !has_name {
+                        name = CssName::from_str(s)?;
+                        has_name = true;
+                    } else {
+                        return None;
+                    }
+                }
+                Token::Dimension { .. } | Token::Number { .. } => {
+                    let v = time_seconds(t, true)?;
+                    let slot = if times[0].is_none() {
+                        &mut times[0]
+                    } else if times[1].is_none() {
+                        &mut times[1]
+                    } else {
+                        return None;
+                    };
+                    *slot = Some(v);
+                }
+                _ => return None,
+            }
+        }
+        let duration = times[0].unwrap_or(0.0);
+        if duration < 0.0 {
+            return None;
+        }
+        if !out.push(AnimationSpec::new(
+            name,
+            duration,
+            timing,
+            times[1].unwrap_or(0.0),
+        )) {
+            return None;
+        }
+    }
+    if out.len() > MAX_LAYERS {
+        return None;
+    }
+    Some(SpecValue::AnimationList(out))
 }
 
 /// Parses one longhand declaration value for `prop` from raw value text.
@@ -829,6 +1231,16 @@ fn parse_value_inner(prop: Property, toks: &[Token]) -> Option<SpecValue> {
         RowGap | ColumnGap => parse_gap(toks),
         GridTemplateColumns | GridTemplateRows => parse_tracks(toks),
         GridColumnStart | GridColumnEnd | GridRowStart | GridRowEnd => parse_grid_line_value(toks),
+        Transition => parse_transition_shorthand(toks),
+        TransitionProperty => parse_name_list(toks),
+        TransitionDuration => parse_time_list(toks, false),
+        TransitionTimingFunction => parse_timing_list(toks),
+        TransitionDelay => parse_time_list(toks, true),
+        Animation => parse_animation_shorthand(toks),
+        AnimationName => parse_name_list(toks),
+        AnimationDuration => parse_time_list(toks, false),
+        AnimationTimingFunction => parse_timing_list(toks),
+        AnimationDelay => parse_time_list(toks, true),
     }
 }
 
@@ -1455,6 +1867,16 @@ impl Property {
             49 => GridRowEnd,
             50 => Float,
             51 => Clear,
+            52 => Transition,
+            53 => TransitionProperty,
+            54 => TransitionDuration,
+            55 => TransitionTimingFunction,
+            56 => TransitionDelay,
+            57 => Animation,
+            58 => AnimationName,
+            59 => AnimationDuration,
+            60 => AnimationTimingFunction,
+            61 => AnimationDelay,
             _ => panic!("property index out of range"),
         }
     }

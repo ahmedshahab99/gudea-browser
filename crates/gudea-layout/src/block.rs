@@ -8,6 +8,7 @@
 
 use gudea_engine::style::{BoxSizing, SizeValue};
 
+use crate::constraints::clamp_axis;
 use crate::geometry::{
     resolve_or_zero, shrink_to_fit, specified_content_height, specified_content_width, Rect,
 };
@@ -115,6 +116,20 @@ pub(crate) fn layout_block(
             if let Some((Some(w), _)) = image_size {
                 specified = Some(w);
             }
+            // Clamp the specified content width *before* auto margins are
+            // solved, so `min/max-width` participates with its used value in
+            // the over-constraint equation (CSS 2.1 §10.3.3). Margins are not
+            // part of the constraint.
+            if let Some(cw) = specified {
+                specified = Some(clamp_axis(
+                    &style,
+                    b.extras.constraints,
+                    cw,
+                    Some(cb.width),
+                    border_pad_h,
+                    true,
+                ));
+            }
             let ml_spec = resolve_or_zero(style.margin.left, cb.width);
             let mr_spec = resolve_or_zero(style.margin.right, cb.width);
             let ml_auto = matches!(style.margin.left, SizeValue::Auto);
@@ -157,6 +172,25 @@ pub(crate) fn layout_block(
             }
         }
     };
+    // Min/max width clamps the computed *content* size after `box-sizing`.
+    // For `border-box`, `clamp_axis` subtracts `border_pad_h` from the limit.
+    // Callers of `WidthMode::Explicit` (flex, grid, absolute positioning)
+    // clamp against their own containing block; re-clamping here would apply
+    // the wrong percentage basis (e.g. the container width instead of a grid
+    // item's area width), so they are trusted to have done it already.
+    let content_width = if explicit.is_some() {
+        content_width
+    } else {
+        clamp_axis(
+            &style,
+            b.extras.constraints,
+            content_width,
+            Some(cb.width),
+            border_pad_h,
+            true,
+        )
+    };
+
     // ---- vertical geometry ----
     let content_h_spec = forced_content_height.or_else(|| {
         image_size
@@ -321,6 +355,29 @@ pub(crate) fn layout_block(
         (content_bottom - content_top).max(0.0)
     };
     let content_height = content_h_spec.unwrap_or(content_height);
+    // Applies min/max height to both a definite (specified/forced) height and
+    // an auto height. A percentage basis is `None` for an auto-height
+    // containing block, so such a percentage constraint computes to `auto`
+    // and is ignored (documented rule). `cb.height` is the containing block's
+    // content height, matching percentage-height resolution elsewhere.
+    let content_height = clamp_axis(
+        &style,
+        b.extras.constraints,
+        content_height,
+        cb.height,
+        border_pad_v,
+        false,
+    );
+    // A `min-height` that forces a positive height makes an otherwise
+    // collapsible (empty, margin-only) box a real box: its margins no longer
+    // collapse through it, so restore the specified margins.
+    let forced_visible = collapsible && content_height > 0.0;
+    let collapsible = collapsible && content_height <= 0.0;
+    let (used_margin_top, used_margin_bottom) = if forced_visible {
+        (spec_margin_top, spec_margin_bottom)
+    } else {
+        (margin_top, margin_bottom)
+    };
     let border_box_height = if collapsible {
         0.0
     } else {
@@ -331,8 +388,8 @@ pub(crate) fn layout_block(
     b.content_box.height = content_height;
 
     BlockMetrics {
-        margin_top,
-        margin_bottom,
+        margin_top: used_margin_top,
+        margin_bottom: used_margin_bottom,
         border_box_height,
         collapsible,
         float_bottom_left,

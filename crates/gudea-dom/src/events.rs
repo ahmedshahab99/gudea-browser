@@ -17,10 +17,13 @@
 //! - [`CustomEvent`] with an [`EventDetail`] payload (see the simplification
 //!   note below).
 //! - Listener registry keyed by (`NodeId`, event type) with
-//!   [`ListenerOptions`] `{ capture, once }`; listeners are boxed closures
-//!   ([`ListenerCallback`]) invoked with an [`EventContext`] that exposes the
-//!   event, read access to the [`Document`], and registry mutation
-//!   (add/remove listener).
+//!   [`ListenerOptions`] `{ capture, once, passive }`; listeners are boxed
+//!   closures ([`ListenerCallback`]) invoked with an [`EventContext`] that
+//!   exposes the event, read access to the [`Document`], and registry
+//!   mutation (add/remove listener).
+//! - Passive listeners ([`ListenerOptions::passive`]): while a passive
+//!   listener runs, [`Event::prevent_default`] is a no-op. The suppression is
+//!   scoped to that single callback and restored afterwards.
 //! - Full capture / at-target / bubble dispatch over the arena tree,
 //!   including non-bubbling events, detached targets, and
 //!   `stop_propagation` / `stop_immediate_propagation` semantics.
@@ -37,11 +40,13 @@
 //! - Default actions (e.g. link navigation, form submission) —
 //!   `prevent_default` only sets the flag here; the engine performs (or
 //!   skips) default actions later.
-//! - Passive listeners (`passive`, `signal` options), `once` listener
-//!   snapshots per the exact DOM spec wording.
+//! - The `signal` (AbortSignal) listener option and `once` listener snapshots
+//!   per the exact DOM spec wording. (`passive` is implemented; see above.)
 //! - Trusted / untrusted flag (`isTrusted`) for synthetic events.
 //! - `relatedTarget`, retargeting across shadow trees (no shadow DOM yet).
-//! - Mutation observers and DOM ranges (see `documentation/status.md`).
+//! - Window/document special mutation/animation event hooks (see
+//!   `documentation/status.md`). Mutation observers and ranges now live in
+//!   their own modules (`mutation`, `range`), re-exported from the crate root.
 //!
 //! # Documented simplifications
 //!
@@ -119,6 +124,9 @@ pub struct Event {
     default_prevented: bool,
     propagation_stopped: bool,
     immediate_stopped: bool,
+    /// Set only while a passive listener's callback is running; makes
+    /// `prevent_default` a no-op for the duration of that callback.
+    suppress_prevent_default: bool,
     time_stamp: u64,
     dispatching: bool,
 }
@@ -138,6 +146,7 @@ impl Event {
             default_prevented: false,
             propagation_stopped: false,
             immediate_stopped: false,
+            suppress_prevent_default: false,
             time_stamp: now_millis(),
             dispatching: false,
         }
@@ -212,12 +221,19 @@ impl Event {
 
     /// Requests cancellation of the event's default action.
     ///
-    /// Sets [`Event::default_prevented`] only when the event is cancelable.
-    /// The default action itself is engine-side and **Planned**.
+    /// Sets [`Event::default_prevented`] only when the event is cancelable
+    /// **and** no passive listener callback is currently running. The default
+    /// action itself is engine-side and **Planned**.
     pub fn prevent_default(&mut self) {
-        if self.cancelable {
+        if self.cancelable && !self.suppress_prevent_default {
             self.default_prevented = true;
         }
+    }
+
+    /// Whether `prevent_default` is currently suppressed because a passive
+    /// listener is running. Useful for tests and diagnostics.
+    pub fn in_passive_listener(&self) -> bool {
+        self.suppress_prevent_default
     }
 }
 
@@ -312,7 +328,7 @@ impl core::fmt::Display for ListenerId {
 
 /// Per-listener registration options (DOM `AddEventListenerOptions` subset).
 ///
-/// **Planned:** `passive` and `signal` (see module docs).
+/// **Planned:** `signal` (AbortSignal); see module docs.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ListenerOptions {
     /// `true` registers for the capture phase, `false` for the bubble phase.
@@ -321,10 +337,13 @@ pub struct ListenerOptions {
     pub capture: bool,
     /// `true` removes the listener automatically after its first invocation.
     pub once: bool,
+    /// `true` makes [`Event::prevent_default`] a no-op while this listener
+    /// runs. The flag is scoped to the callback and restored afterwards.
+    pub passive: bool,
 }
 
 impl ListenerOptions {
-    /// Creates default options: bubble phase, not `once`.
+    /// Creates default options: bubble phase, not `once`, not passive.
     pub fn new() -> Self {
         Self::default()
     }
@@ -334,6 +353,7 @@ impl ListenerOptions {
         ListenerOptions {
             capture: true,
             once: false,
+            passive: false,
         }
     }
 
@@ -342,7 +362,32 @@ impl ListenerOptions {
         ListenerOptions {
             capture: false,
             once: true,
+            passive: false,
         }
+    }
+
+    /// Creates bubble-phase passive options.
+    pub fn passive() -> Self {
+        ListenerOptions {
+            capture: false,
+            once: false,
+            passive: true,
+        }
+    }
+
+    /// Creates capture-phase passive options.
+    pub fn passive_capture() -> Self {
+        ListenerOptions {
+            capture: true,
+            once: false,
+            passive: true,
+        }
+    }
+
+    /// Returns these options with `passive` set to `true`.
+    pub fn as_passive(mut self) -> Self {
+        self.passive = true;
+        self
     }
 }
 
@@ -590,11 +635,12 @@ impl EventRegistry {
         // Snapshot the candidate listeners in registration order. Listeners
         // added later during this dispatch are not part of it (snapshot
         // semantics); listeners removed later are skipped at invocation.
-        let snapshot: Vec<(ListenerId, NodeId, bool)> = self
+        // (listener id, node, capture, passive)
+        let snapshot: Vec<(ListenerId, NodeId, bool, bool)> = self
             .listeners
             .iter()
             .filter(|e| e.event_type == event.event_type)
-            .map(|e| (e.id, e.node, e.options.capture))
+            .map(|e| (e.id, e.node, e.options.capture, e.options.passive))
             .collect();
 
         event.target = Some(target);
@@ -671,11 +717,11 @@ impl EventRegistry {
         node: NodeId,
         phase: EventPhase,
         capture_filter: Option<bool>,
-        snapshot: &[(ListenerId, NodeId, bool)],
+        snapshot: &[(ListenerId, NodeId, bool, bool)],
     ) {
         event.current_target = Some(node);
         event.phase = phase;
-        for &(id, listener_node, capture) in snapshot {
+        for &(id, listener_node, capture, passive) in snapshot {
             if listener_node != node {
                 continue;
             }
@@ -700,7 +746,13 @@ impl EventRegistry {
                     document,
                     registry: self,
                 };
+                // Suppress `prevent_default` only for the duration of a
+                // passive listener's callback, then restore the previous
+                // state (e.g. a nested dispatch on the same event).
+                let previous = ctx.event.suppress_prevent_default;
+                ctx.event.suppress_prevent_default = passive;
                 callback(&mut ctx);
+                ctx.event.suppress_prevent_default = previous;
             }
             if once {
                 // Auto-remove `once` listeners after invocation (safe even

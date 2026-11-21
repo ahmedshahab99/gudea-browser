@@ -19,10 +19,13 @@
 //! borrow-checker hazards that plague `Rc<RefCell<Node>>` designs, and safe to
 //! serialize while iterating.
 
+mod collections;
 mod document;
 mod error;
 pub mod events;
+mod mutation;
 mod node;
+pub mod range;
 mod serialize;
 mod walk;
 
@@ -32,5 +35,7 @@ pub use events::{
     CustomEvent, DispatchError, Event, EventContext, EventDetail, EventInit, EventPhase,
     EventRegistry, ListenerCallback, ListenerId, ListenerOptions,
 };
+pub use mutation::{MutationObserverOptions, MutationRecord, MutationRecordType, ObserverId};
 pub use node::{Attribute, Node, NodeData, NodeId};
+pub use range::{compare_boundary_points, BoundaryPoint, Range};
 pub use walk::DomWalk;

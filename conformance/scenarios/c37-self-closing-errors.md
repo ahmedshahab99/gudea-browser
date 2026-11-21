@@ -13,7 +13,7 @@ serialization (rule 2: creating `body` creates an empty `head` first).
 | div-self-close-attribute | error fires; attributes kept; attribute name lowercased |
 | p-self-close-block-follows | "self-closed" p still holds its text; a block start tag closes it |
 | script-self-close-rawtext | slash neither closes script nor terminates RAWTEXT |
-| table-self-close-row-structure | slash does not close table; no implicit tbody |
+| table-self-close-row-structure | slash does not close table; implied `tbody` wraps the row |
 | li-self-close-implied-end-tag | slash does not make li empty; a later li start closes the first |
 
 ### div-self-close-attribute
@@ -123,16 +123,17 @@ Expected DOM outline (indented, one node per line, text in double quotes, attrib
     head
     body
       table
-        tr
-          td
-            "x"
+        tbody
+          tr
+            td
+              "x"
 ```
 Expected serialization (the fixed point):
 ```html
-<!DOCTYPE html><html><head></head><body><table><tr><td>x</td></tr></table></body></html>
+<!DOCTYPE html><html><head></head><body><table><tbody><tr><td>x</td></tr></tbody></table></body></html>
 ```
 Expected parse errors: self-closing slash on non-void element (table)
-Rules applied: 1, 2, 6, 8, 9
+Rules applied: 1, 2, 6, 8, 9 — the slash on `<table/>` is a parse error (rule 8) but the table opens normally; the following `<tr>` is a bare row, so the `in table` insertion mode inserts an implied `tbody` around it, and `td` attaches to that row. The serialization writes the implied `tbody` explicitly.
 
 ### li-self-close-implied-end-tag
 Input (HTML):

@@ -298,8 +298,9 @@ fn table_basic_nesting() {
         child(doc, child(doc, doc.root(), "html"), "body"),
         "table",
     );
-    // No implicit tbody: tr is a direct child of table (documented subset).
-    let tr = child(doc, table, "tr");
+    // The "in table" mode inserts an implied tbody for a bare <tr>.
+    let tbody = child(doc, table, "tbody");
+    let tr = child(doc, tbody, "tr");
     let td = child(doc, tr, "td");
     assert_eq!(doc.text_content(td), "x");
 
@@ -311,7 +312,9 @@ fn table_basic_nesting() {
         child(doc, child(doc, doc.root(), "html"), "body"),
         "table",
     );
-    let rows = element_children(doc, table);
+    let tbodies = element_children(doc, table);
+    assert_eq!(tbodies.len(), 1, "one implied tbody for both rows");
+    let rows = element_children(doc, tbodies[0]);
     assert_eq!(rows.len(), 2, "second <tr> closes the first row");
     assert_eq!(
         element_children(doc, rows[0]).len(),

@@ -29,10 +29,24 @@
 //!   parsing algorithm.
 //! - `console.log` (and `info`/`warn`/`error` aliases) captured into a
 //!   Rust-retrievable `Vec<String>`.
-//! - Deterministic `setTimeout`/`clearTimeout`: callbacks fire **only** when
-//!   [`Runtime::pump_timers`] is called with an explicit time value.
+//! - Deterministic `setTimeout`/`clearTimeout` **and**
+//!   `setInterval`/`clearInterval`: callbacks fire **only** when
+//!   [`Runtime::pump_timers`] is called with an explicit time value. Intervals
+//!   are re-armed at `due + period` with a fresh sequence number, so they are
+//!   ordered against timeouts by (due time, insertion order); `clearInterval`
+//!   from a callback cancels the already-re-armed next firing by id.
 //! - `window` exposing the installed host globals; `dispatchEvent` bridging
 //!   to [`gudea_dom::EventRegistry`] (capture/bubble ordering, `once`).
+//! - `Event` / `CustomEvent` global constructors. `CustomEvent.detail` holds
+//!   any JS value. `element.dispatchEvent(event)` (and the legacy global
+//!   `dispatchEvent(target, event)`) return `true`, or `false` if
+//!   `preventDefault()` was called on a cancelable event. Listener event
+//!   objects and the original object share the cancel/detail state.
+//! - `document.querySelectorAll`, `getElementsByClassName` and
+//!   `getElementsByTagName` return snapshot NodeList-like objects with
+//!   `length`, indexed access, `item(i)` and `forEach(cb, thisArg)`.
+//! - `element.remove()`, `element.children` (element children only) and
+//!   `element.parentElement`.
 //! - Deterministic synchronous network bindings: `fetchText(url)`,
 //!   `fetchStatus(url)` over [`gudea_network::fetch::FetchSession`], plus
 //!   first-party `encodeURIComponent`/`decodeURIComponent`.
@@ -53,20 +67,31 @@
 //!   context-aware `<table>`/`<tr>` foster parenting, no `<template>` content
 //!   handling and no inert-document script flag. Content containing an
 //!   unescaped `</div>` closes the wrapper early.
-//! - No full DOM binding coverage: no `style`, `NodeList`, `Event`
-//!   constructor, `CustomEvent.detail`, `createTextNode`, `attributes`, or
-//!   mutation observers. Events passed to listeners expose `type`, `target`,
-//!   `currentTarget`, `bubbles` and `phase`; listener `capture`/`once`
-//!   options are not exposed to JavaScript (`removeEventListener` matches on
-//!   node, type and callback identity only).
+//! - No full DOM binding coverage: no `style`, `createTextNode`, `attributes`,
+//!   `children` as a live collection, or mutation observers. The query
+//!   results are NodeList-*like* snapshots, not live `HTMLCollection`s;
+//!   `Array.isArray` is false and there is no `Symbol.iterator`, although
+//!   `for (var i = 0; i < list.length; i++)` and `list.forEach` work.
+//!   Listener `capture`/`once` options are not exposed to JavaScript
+//!   (`removeEventListener` matches on node, type and callback identity only).
 //! - `window` mirrors the host globals installed at construction; top-level
 //!   `var`/`function` declarations from a script are not retroactively added
 //!   to it (the engine's globals live in an environment, not an object).
-//! - DOM mutations performed *directly from inside a listener callback during
-//!   dispatch* are supported because JS callbacks replay after the arena
-//!   borrow is released; however a JS listener calling
-//!   `stopPropagation`/`preventDefault` cannot influence the already-finished
-//!   dispatch (documented simplification).
+//! - **Event replay semantics (precise).** `gudea-dom` selects listeners and
+//!   finishes the arena dispatch before JS callbacks are replayed. Each
+//!   listener therefore receives its *own* event snapshot with correct
+//!   `type`, `target`, `currentTarget`, `bubbles` and `phase` (`e === original`
+//!   is false); `cancelable`, `defaultPrevented`, `detail` and
+//!   `preventDefault()` are backed by one shared state. **What works:**
+//!   `preventDefault()` from a listener (or on the original object) makes
+//!   `dispatchEvent` return `false` and makes `defaultPrevented` observable
+//!   on both the snapshot and the original; `CustomEvent.detail` reaches
+//!   every listener. **What does not:** a JS `stopPropagation()` /
+//!   `stopImmediatePropagation()` is a no-op for propagation (all listeners
+//!   already selected still run), `preventDefault()` does not cancel any
+//!   engine-side default action, and there is no `eventPhase` numeric enum or
+//!   `timeStamp`. `defaultPrevented` persists across dispatches of the same
+//!   event object, matching the DOM.
 //! - Reference cycles between host objects and listener closures are not
 //!   collected (the engine's GC milestone is Planned).
 

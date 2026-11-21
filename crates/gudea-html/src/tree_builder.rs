@@ -41,14 +41,21 @@
 //!   `textarea`, `title` (RCDATA, decoding) switches the tokenizer into
 //!   special-text mode, so the element's content comes back as a single
 //!   Character token followed by its EndTag.
+//! * **Table-family insertion modes** — the WHATWG `in table`, `in table
+//!   text`, `in caption`, `in column group`, `in table body`, `in row` and
+//!   `in cell` modes are implemented as a stack of modes. A bare `<tr>` (or
+//!   `<td>`/`<th>`) in a table gets an implied `tbody` (and an implied `tr` for
+//!   a bare cell); explicit sections, captions and column groups stay direct
+//!   children of the table and are closed by the following structural token.
+//! * **Foster parenting** — in the table-family modes, misplaced character
+//!   data and start tags are inserted before the innermost table (in the
+//!   table's parent) instead of at the current node. Whitespace-only text in
+//!   `in table`/`in table text` stays in the table, and content inside a cell
+//!   or caption follows the ordinary in-body rules and is not foster-parented.
 //! * **Implied end tags** — a block-level start tag closes an open `p`, `dt`
 //!   or `dd`; `li` closes `li`; `option` closes `option`; `optgroup` closes
-//!   `option` and `optgroup`; `tr` closes `tr`; `td`/`th` close `td`/`th`;
-//!   `thead`/`tbody`/`tfoot` close each other; `caption`/`colgroup` close each
-//!   other and are closed by table-row and table-section start tags. The
-//!   table-context closes (`tr`, `td`/`th`, table sections, `caption`,
-//!   `colgroup`) are scoped to the current `table`, so a nested table never
-//!   closes the outer table's rows or cells. `</body>` and `</html>` switch
+//!   `option` and `optgroup`. Within tables the insertion modes above apply
+//!   the corresponding implied closes. `</body>` and `</html>` switch
 //!   to the "after body"/"after after body" modes without popping the stack:
 //!   active formatting elements stay active and trailing character data is
 //!   inserted at the current node (a non-whitespace character there is a
@@ -111,14 +118,17 @@
 //!   behaviour described above.
 //! * The adoption agency algorithm omits the sanitizer, fragment-abort and
 //!   insertion-target-redirection branches of the modern specification; no
-//!   sanitizer, fragment API or foster parenting exists in this builder. The
-//!   "in scope" check uses the default scope-boundary set only.
-//! * Text, comments and elements are inserted at the current open element;
-//!   there is no "appropriate place for inserting a node" override (the
-//!   common ancestor used by the adoption agency is the element immediately
-//!   below the formatting element, with no foster-parenting detour).
-//! * No implicit `tbody` insertion: `<tr>` and `<td>` may be direct children
-//!   of `table`/`tr` as written in the source.
+//!   sanitizer or fragment API exists in this builder. The "in scope" check
+//!   uses the default scope-boundary set only, except for the table-family
+//!   modes' dedicated "in table scope" check.
+//! * Foster parenting uses the table's parent when the table has one; the
+//!   fallback "insert into the element below the table on the stack" branch
+//!   is only relevant to fragment parsing, which is not exposed here. The
+//!   adoption agency itself still uses the element immediately below the
+//!   formatting element as its common ancestor.
+//! * Table sub-elements placed by the table-family modes follow the standard
+//!   implied `tbody`/`tr` rules; foreign content, template and frameset are
+//!   still outside this builder's subset.
 //! * `script` is treated as a body-level element (it is not in the
 //!   milestone's head-only list), so a leading `<script>` goes into `body`.
 //! * The "after body"/"after after body" modes do not pop the open-element
@@ -126,17 +136,17 @@
 //!   `</body>`. Only comments are redirected to `html`. Character tokens and
 //!   start tags in those modes are reprocessed using the "in body" rules with
 //!   a parse error, rather than going through a separate insertion location.
-//! * End-tag matching (outside `select`) does not use scope boundaries: an end
-//!   tag closes the nearest matching element even across `table`/`body`
-//!   boundaries. The start-tag implied end tags for table contexts *are*
-//!   scoped to the current `table`, so nested tables keep their own rows and
-//!   cells. "In select" end tags use their own direct rules instead.
+//! * End-tag matching outside `select` and the table-family modes does not
+//!   use scope boundaries: an end tag closes the nearest matching element
+//!   even across `table`/`body` boundaries. Inside tables the dedicated
+//!   insertion-mode rules use "in table scope", so nested tables keep their
+//!   own rows and cells. "In select" end tags use their own direct rules.
 //! * A doctype token is always placed as the first child of the document,
 //!   even when it appears mid-stream; `force_quirks` has no DOM
 //!   representation and is ignored (quirks mode is not modelled).
-//! * Table sub-element placement is not validated: elements attach to the
-//!   current insertion point (e.g. a `<td>` without `<tr>` becomes a child of
-//!   `table`).
+//! * Table sub-element placement follows the insertion modes rather than the
+//!   literal source nesting; only the documented subset of each mode's token
+//!   dispatch is implemented (see "Explicitly unsupported" below).
 //! * The block-level set used to close `p`/`dt`/`dd` is the milestone list
 //!   (`address article aside blockquote details div dl dt dd fieldset
 //!   figcaption figure footer form h1-h6 header hgroup hr main menu nav ol p
@@ -150,8 +160,9 @@
 //! tested**, **Partially implemented**, **Planned**, **Blocked**.
 //!
 //! *Testing status (honest snapshot):* `cargo test -p gudea-html` passes all
-//! 93 tests: 3 unit tests, 32 tests in `tests/parsing.rs`, 29 tests in
-//! `tests/tokenizer.rs`, 28 tests in `tests/adoption_agency.rs` and 1 doc test.
+//! 135 tests: 3 unit tests, 42 tests in `tests/table_modes.rs`, 32 tests in
+//! `tests/parsing.rs`, 29 tests in `tests/tokenizer.rs`, 28 tests in
+//! `tests/adoption_agency.rs` and 1 doc test.
 //! The earlier note that the tokenizer panicked with `unimplemented!()` was
 //! true only when the first parsing suite was written; it is no longer the
 //! case. Labels below describe what is actually exercised by those tests.
@@ -182,9 +193,13 @@
 //!   **Implemented and tested**.
 //! * Implied end tags: `p` closed by block-level start tags; `li` by `li`;
 //!   `dt`/`dd` by `dt`/`dd` and block-level tags; `option` by
-//!   `option`/`optgroup`; `optgroup` by `optgroup`; `tr` by `tr`; `td`/`th` by
-//!   `td`/`th`; `thead`/`tbody`/`tfoot` mutually; `caption`/`colgroup`
-//!   mutually — **Implemented but not fully tested**.
+//!   `option`/`optgroup`; `optgroup` by `optgroup` — **Implemented and tested**.
+//! * Table-family insertion modes with implied `tbody`/`tr`, caption, column
+//!   group and row/cell implied closes — **Implemented and tested** in
+//!   `tests/table_modes.rs`, `tests/parsing.rs` and `tests/adoption_agency.rs`.
+//! * Foster parenting of misplaced text/formatting before a table, with
+//!   whitespace-only text retained by `in table text` — **Implemented and
+//!   tested** in `tests/table_modes.rs`.
 //! * "In select" subtree: formatting and other non-option tags are ignored
 //!   with a parse error; `option`/`optgroup` implied closes insert directly —
 //!   **Implemented and tested** in `tests/parsing.rs`.
@@ -219,8 +234,11 @@
 //! * **Foreign content (SVG/MathML)** — **Planned**. No integration-breakout,
 //!   adjustment, or foreign-element insertion rules; SVG/MathML markup is
 //!   parsed as ordinary (unknown) HTML elements.
-//! * **Foster parenting** — **Planned**. Misnested table content stays where
-//!   it appears instead of being moved before/after the table.
+//! * **Full foster-parenting coverage** — **Partially implemented**. Text,
+//!   comments (at the current node, as specified) and misplaced start/end tags
+//!   are handled by the table-family modes; the template-specific foster
+//!   target and the fragment-only "insert into the element below the table"
+//!   fallback are out of scope.
 //! * **Frameset** — **Planned**. `<frameset>`/`<frame>` are ordinary
 //!   elements; the frameset insertion modes are not implemented.
 //! * **Template element** — **Planned**. `<template>` is an ordinary element;
@@ -483,6 +501,32 @@ fn reconstructs_on_start(name: &str) -> bool {
     !NO_AF_RECONSTRUCTION_START.contains(&name)
 }
 
+/// The WHATWG table-family insertion modes.
+///
+/// The modes form a stack because a table can be nested inside a cell of an
+/// outer table. Each `<table>` pushes `InTable`; a table section pushes
+/// `InTableBody`, a row pushes `InRow`, and a cell pushes `InCell`. Closing the
+/// corresponding element pops back to the enclosing mode. `InTableText` is a
+/// transient state used while character tokens in `InTable` are collected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TableMode {
+    InTable,
+    InTableText,
+    InCaption,
+    InColumnGroup,
+    InTableBody,
+    InRow,
+    InCell,
+}
+
+/// Elements that end a table-context when a structural token is reprocessed.
+const TABLE_CONTEXT_ELEMENTS: &[&str] = &["table", "tbody", "thead", "tfoot", "tr"];
+
+/// End tags the "in table" mode ignores with a parse error.
+const IN_TABLE_IGNORED_END: &[&str] = &[
+    "body", "caption", "col", "colgroup", "html", "tbody", "td", "tfoot", "th", "thead", "tr",
+];
+
 /// Elements in the formatting category, tracked in the list of active
 /// formatting elements. This is the WHATWG set (the task's list plus `nobr`,
 /// which the standard includes both here and in the adoption-agency trigger
@@ -641,6 +685,13 @@ fn is_table_section(name: &str) -> bool {
     TABLE_SECTION_ELEMENTS.contains(&name)
 }
 
+/// Whether an `<input>` token has `type=hidden` (ASCII case-insensitive).
+fn is_hidden_input(attributes: &[Attribute]) -> bool {
+    attributes
+        .iter()
+        .any(|a| a.name.eq_ignore_ascii_case("type") && a.value.eq_ignore_ascii_case("hidden"))
+}
+
 /// Special-text mode for an element: `Some(true)` = RCDATA (decode character
 /// references), `Some(false)` = RAWTEXT, `None` = normal element.
 fn special_text_decode(name: &str) -> Option<bool> {
@@ -675,6 +726,17 @@ struct TreeBuilder {
     /// by a `<select>` start tag and cleared by `</select>` (or whenever the
     /// `select` element leaves the open-element stack).
     in_select: bool,
+    /// Stack of active table-family insertion modes. Empty means the parser is
+    /// in "in body" (or one of the after-body modes) with no table open.
+    table_modes: Vec<TableMode>,
+    /// Character data collected while in the transient "in table text" mode.
+    /// Flushed on the next non-character token: whitespace is inserted into
+    /// the table, non-whitespace is foster-parented before the table.
+    pending_table_text: String,
+    /// Set while a token is processed with foster parenting enabled. Nodes are
+    /// inserted before the table (in the table's parent) instead of at the
+    /// current node, while still being pushed on the open-element stack.
+    foster_parenting: bool,
     /// The list of active formatting elements, in insertion order. `Marker`
     /// entries are inserted on entering `td`/`th`/`caption` (and
     /// `applet`/`marquee`/`object`) and stop reconstruction/rewind at cell and
@@ -694,6 +756,9 @@ impl TreeBuilder {
             doctype_seen: false,
             after_body: false,
             in_select: false,
+            table_modes: Vec::new(),
+            pending_table_text: String::new(),
+            foster_parenting: false,
             afe: Vec::new(),
         }
     }
@@ -714,6 +779,11 @@ impl TreeBuilder {
     // ---- token dispatch ---------------------------------------------------
 
     fn process(&mut self, token: &Token, tokenizer: &mut Tokenizer) {
+        // "In table text" is transient: the next non-character token flushes
+        // the buffered characters and is then reprocessed in the restored mode.
+        if !matches!(token, Token::Character(_)) && !self.pending_table_text.is_empty() {
+            self.flush_table_text();
+        }
         match token {
             Token::Doctype {
                 name,
@@ -783,6 +853,15 @@ impl TreeBuilder {
             self.handle_start_in_select(&name, attributes);
             return;
         }
+        // Table-family insertion modes dispatch here. They return `true` when
+        // the token was fully handled, `false` when it should fall through to
+        // the legacy "in body" rules (used by "in caption"/"in cell" for
+        // ordinary flow content).
+        if let Some(mode) = self.table_mode() {
+            if self.handle_start_in_table_mode(mode, &name, attributes, tokenizer) {
+                return;
+            }
+        }
         match name.as_str() {
             "html" => {
                 // An explicit tag that repeats an already-created element is
@@ -822,57 +901,65 @@ impl TreeBuilder {
                 let head = self.ensure_head();
                 self.insert_element(head, &name, attributes, tokenizer);
             }
-            _ => {
-                self.apply_implied_end_tags(&name);
-                self.ensure_body();
-                // An `<a>` start tag implicitly closes an earlier active `<a>`
-                // (the standard's special rule for nested links).
-                if name == "a" {
-                    if let Some(existing) = self.last_formatting_element("a") {
-                        self.error("nested <a> start tag: previous <a> closed by adoption agency");
-                        self.adoption_agency("a");
-                        if let Some(pos) = self.afe_position(existing) {
-                            self.afe.remove(pos);
-                        }
-                        if let Some(pos) = self.open.iter().position(|&id| id == existing) {
-                            self.open.remove(pos);
-                        }
-                    }
+            _ => self.insert_start_in_body(&name, attributes, tokenizer),
+        }
+    }
+
+    /// The legacy "in body" start-tag insertion. Extracted so the table modes
+    /// can reuse it with foster parenting enabled, and so "in caption"/"in
+    /// cell" flow content follows exactly the same rules as outside tables.
+    fn insert_start_in_body(
+        &mut self,
+        name: &str,
+        attributes: &[Attribute],
+        tokenizer: &mut Tokenizer,
+    ) {
+        self.apply_implied_end_tags(name);
+        self.ensure_body();
+        // An `<a>` start tag implicitly closes an earlier active `<a>` (the
+        // standard's special rule for nested links).
+        if name == "a" {
+            if let Some(existing) = self.last_formatting_element("a") {
+                self.error("nested <a> start tag: previous <a> closed by adoption agency");
+                self.adoption_agency("a");
+                if let Some(pos) = self.afe_position(existing) {
+                    self.afe.remove(pos);
                 }
-                if name == "nobr" && self.in_scope_named("nobr") {
-                    self.error(
-                        "nested <nobr> start tag: previous <nobr> closed by adoption agency",
-                    );
-                    self.adoption_agency("nobr");
-                }
-                // "Reconstruct the active formatting elements, if any" is a
-                // step of only the start-tag rules that the standard lists
-                // (formatting elements, `a`, `nobr`, `button`, `select`,
-                // `applet`/`object`/`marquee`, void replacements, `xmp`, the
-                // "any other start tag" fallback, …). Headings, `li`/`dd`/`dt`,
-                // `option`/`optgroup`, block containers and table tags insert
-                // directly; formatting is reconstructed on the character token
-                // that follows instead.
-                if reconstructs_on_start(&name) {
-                    self.reconstruct_afe();
-                }
-                let parent = self.current_node();
-                let el = self.insert_element(parent, &name, attributes, tokenizer);
-                if name == "select" {
-                    self.in_select = true;
-                }
-                if is_formatting(&name) {
-                    self.push_afe(el, &name, attributes);
-                }
-                // Markers stop formatting from leaking across cell/caption and
-                // applet/marquee/object boundaries.
-                if matches!(
-                    name.as_str(),
-                    "td" | "th" | "caption" | "applet" | "marquee" | "object"
-                ) {
-                    self.afe.push(FormattingEntry::Marker);
+                if let Some(pos) = self.open.iter().position(|&id| id == existing) {
+                    self.open.remove(pos);
                 }
             }
+        }
+        if name == "nobr" && self.in_scope_named("nobr") {
+            self.error("nested <nobr> start tag: previous <nobr> closed by adoption agency");
+            self.adoption_agency("nobr");
+        }
+        // "Reconstruct the active formatting elements, if any" is a step of
+        // only the start-tag rules that the standard lists. Structural tags
+        // insert directly; formatting is reconstructed on the following
+        // character token instead.
+        if reconstructs_on_start(name) {
+            self.reconstruct_afe();
+        }
+        let parent = self.current_node();
+        let el = self.insert_element(parent, name, attributes, tokenizer);
+        if name == "select" {
+            self.in_select = true;
+        }
+        if is_formatting(name) {
+            self.push_afe(el, name, attributes);
+        }
+        // Markers stop formatting from leaking across cell/caption and
+        // applet/marquee/object boundaries.
+        if matches!(
+            name,
+            "td" | "th" | "caption" | "applet" | "marquee" | "object"
+        ) {
+            self.afe.push(FormattingEntry::Marker);
+        }
+        // Enter the table-family insertion modes as soon as a table opens.
+        if name == "table" {
+            self.push_table_mode(TableMode::InTable);
         }
     }
 
@@ -1067,6 +1154,14 @@ impl TreeBuilder {
             self.handle_end_in_select(&name);
             return;
         }
+        // Table-family end-tag rules take precedence over the legacy stack
+        // rule. `InCell`/`InCaption` return `false` for ordinary end tags so
+        // they fall through to the normal in-body/adoption-agency handling.
+        if let Some(mode) = self.table_mode() {
+            if self.handle_end_in_table_mode(mode, &name, tokenizer) {
+                return;
+            }
+        }
         // Formatting end tags are handled by the adoption agency algorithm,
         // not by the simple nearest-match stack rule.
         if is_formatting(&name) {
@@ -1172,6 +1267,60 @@ impl TreeBuilder {
         if text.is_empty() {
             return;
         }
+        // Table-family modes shape character data before the generic in-body
+        // rules get to see it.
+        match self.table_mode() {
+            Some(TableMode::InTable)
+                if matches!(
+                    self.current_tag(),
+                    Some("table" | "tbody" | "tfoot" | "thead" | "tr")
+                ) =>
+            {
+                // Enter the transient "in table text" state; the buffered run
+                // is flushed by the next non-character token (or at EOF).
+                self.set_table_mode(TableMode::InTableText);
+                self.pending_table_text.push_str(text);
+                return;
+            }
+            Some(TableMode::InTable) => {
+                // The current node was foster-parented out of the table (e.g.
+                // a `<b>`); text inside it follows the ordinary in-body rules.
+                self.insert_text_in_body(text);
+                return;
+            }
+            Some(TableMode::InTableText) => {
+                self.pending_table_text.push_str(text);
+                return;
+            }
+            Some(TableMode::InColumnGroup) => {
+                if text.chars().all(is_html_whitespace) {
+                    let parent = self.current_node();
+                    self.append_text(parent, text);
+                } else {
+                    // Non-whitespace closes the colgroup and is reprocessed
+                    // in "in table" (therefore foster-parented).
+                    self.close_colgroup();
+                    self.insert_text(text);
+                }
+                return;
+            }
+            Some(TableMode::InTableBody) | Some(TableMode::InRow) => {
+                if text.chars().all(is_html_whitespace) {
+                    let parent = self.current_node();
+                    self.append_text(parent, text);
+                } else {
+                    // "In table body"/"in row" route other tokens through the
+                    // "in table" character rule -> foster parenting.
+                    self.foster_text(text);
+                }
+                return;
+            }
+            Some(TableMode::InCaption) | Some(TableMode::InCell) | None => {}
+        }
+        self.insert_text_in_body(text);
+    }
+
+    fn insert_text_in_body(&mut self, text: &str) {
         // A character token processed in "in body" reconstructs the active
         // formatting elements before the text is inserted. In the "after
         // body"/"after after body" modes, however, whitespace is inserted
@@ -1224,6 +1373,571 @@ impl TreeBuilder {
         };
         let comment = self.document.create_comment(data);
         self.append(parent, comment);
+    }
+
+    // ---- table-family insertion modes --------------------------------------
+
+    fn table_mode(&self) -> Option<TableMode> {
+        self.table_modes.last().copied()
+    }
+
+    fn set_table_mode(&mut self, mode: TableMode) {
+        if let Some(last) = self.table_modes.last_mut() {
+            *last = mode;
+        }
+    }
+
+    fn push_table_mode(&mut self, mode: TableMode) {
+        self.table_modes.push(mode);
+    }
+
+    fn pop_table_mode(&mut self) {
+        self.table_modes.pop();
+    }
+
+    /// Flushes the character data collected in the transient "in table text"
+    /// mode. Whitespace-only runs stay in the table; anything else is moved
+    /// before the table (foster parenting).
+    fn flush_table_text(&mut self) {
+        if self.table_mode() == Some(TableMode::InTableText) {
+            self.set_table_mode(TableMode::InTable);
+        }
+        let text = std::mem::take(&mut self.pending_table_text);
+        if text.is_empty() {
+            return;
+        }
+        let in_table_node = matches!(
+            self.current_tag(),
+            Some("table" | "tbody" | "tfoot" | "thead" | "tr")
+        );
+        if text.chars().all(is_html_whitespace) || !in_table_node {
+            let parent = self.current_node();
+            self.append_text(parent, &text);
+        } else {
+            self.foster_text(&text);
+        }
+    }
+
+    fn foster_text(&mut self, text: &str) {
+        self.foster_parenting = true;
+        let parent = self.current_node();
+        self.append_text(parent, text);
+        self.foster_parenting = false;
+    }
+
+    /// The "appropriate place for inserting a node" with foster parenting
+    /// enabled: before the innermost table in its parent, or (when the table
+    /// has no parent) inside the element just below it on the open stack.
+    fn foster_target(&self) -> Option<(NodeId, Option<NodeId>)> {
+        let table_pos = self
+            .open
+            .iter()
+            .rposition(|&id| self.document.tag_name(id) == Some("table"))?;
+        let table = self.open[table_pos];
+        if let Some(parent) = self.document.parent(table) {
+            Some((parent, Some(table)))
+        } else {
+            table_pos.checked_sub(1).map(|i| (self.open[i], None))
+        }
+    }
+
+    /// The WHATWG "in table scope" check: `html` and `template` are boundaries.
+    fn in_table_scope(&self, name: &str) -> bool {
+        for &id in self.open.iter().rev() {
+            let tag = self.document.tag_name(id).unwrap_or("");
+            if tag == name {
+                return true;
+            }
+            if matches!(tag, "html" | "template") {
+                return false;
+            }
+        }
+        false
+    }
+
+    /// Pops everything above the nearest table/row/section context.
+    fn clear_back_to_table_context(&mut self) {
+        loop {
+            let stop = self
+                .open
+                .last()
+                .and_then(|&id| self.document.tag_name(id))
+                .map_or(true, |t| TABLE_CONTEXT_ELEMENTS.contains(&t) || t == "html");
+            if stop {
+                break;
+            }
+            self.open.pop();
+        }
+    }
+
+    fn clear_back_to_table_body_context(&mut self) {
+        loop {
+            let stop = self
+                .open
+                .last()
+                .and_then(|&id| self.document.tag_name(id))
+                .map_or(true, |t| {
+                    matches!(t, "tbody" | "thead" | "tfoot" | "table" | "html")
+                });
+            if stop {
+                break;
+            }
+            self.open.pop();
+        }
+    }
+
+    fn clear_back_to_row_context(&mut self) {
+        loop {
+            let stop = self
+                .open
+                .last()
+                .and_then(|&id| self.document.tag_name(id))
+                .map_or(true, |t| matches!(t, "tr" | "table" | "html"));
+            if stop {
+                break;
+            }
+            self.open.pop();
+        }
+    }
+
+    fn close_colgroup(&mut self) {
+        while let Some(&id) = self.open.last() {
+            let is_colgroup = self.document.tag_name(id) == Some("colgroup");
+            self.open.pop();
+            if is_colgroup {
+                break;
+            }
+        }
+        self.pop_table_mode();
+    }
+
+    fn close_caption(&mut self) {
+        self.clear_back_to_table_context();
+        self.clear_afe_to_marker();
+        self.pop_table_mode();
+    }
+
+    fn close_table_section(&mut self) {
+        self.clear_back_to_table_body_context();
+        if matches!(self.current_tag(), Some("tbody" | "thead" | "tfoot")) {
+            self.open.pop();
+        }
+        self.pop_table_mode();
+    }
+
+    fn close_row(&mut self) {
+        self.clear_back_to_row_context();
+        if self.current_tag() == Some("tr") {
+            self.open.pop();
+        }
+        self.pop_table_mode();
+    }
+
+    fn close_cell(&mut self) {
+        self.clear_back_to_row_context();
+        if matches!(self.current_tag(), Some("td" | "th")) {
+            self.open.pop();
+        }
+        self.clear_afe_to_marker();
+        self.pop_table_mode();
+    }
+
+    /// Inserts a table-family element at the current node (never foster
+    /// parented) and records the active-formatting marker for cells/captions.
+    fn insert_table_element(
+        &mut self,
+        name: &str,
+        attributes: &[Attribute],
+        tokenizer: &mut Tokenizer,
+    ) -> NodeId {
+        let parent = self.current_node();
+        let el = self.insert_element(parent, name, attributes, tokenizer);
+        if matches!(name, "td" | "th" | "caption") {
+            self.afe.push(FormattingEntry::Marker);
+        }
+        el
+    }
+
+    fn insert_implied_tbody(&mut self, tokenizer: &mut Tokenizer) {
+        self.clear_back_to_table_context();
+        self.insert_table_element("tbody", &[], tokenizer);
+        self.push_table_mode(TableMode::InTableBody);
+    }
+
+    fn insert_implied_tr(&mut self, tokenizer: &mut Tokenizer) {
+        self.clear_back_to_table_body_context();
+        self.insert_table_element("tr", &[], tokenizer);
+        self.push_table_mode(TableMode::InRow);
+    }
+
+    fn process_start_with_foster(
+        &mut self,
+        name: &str,
+        attributes: &[Attribute],
+        tokenizer: &mut Tokenizer,
+    ) {
+        self.foster_parenting = true;
+        self.insert_start_in_body(name, attributes, tokenizer);
+        self.foster_parenting = false;
+    }
+
+    fn process_end_with_foster(&mut self, name: &str) {
+        self.foster_parenting = true;
+        if is_formatting(name) {
+            self.adoption_agency(name);
+        } else {
+            self.generic_end_tag(name);
+        }
+        self.foster_parenting = false;
+    }
+
+    /// Start-tag rules for the table-family modes. `true` means the token was
+    /// consumed; `false` means "in caption"/"in cell" flow content should fall
+    /// through to the ordinary "in body" rules.
+    fn handle_start_in_table_mode(
+        &mut self,
+        mode: TableMode,
+        name: &str,
+        attributes: &[Attribute],
+        tokenizer: &mut Tokenizer,
+    ) -> bool {
+        match mode {
+            TableMode::InTable => match name {
+                "caption" => {
+                    self.clear_back_to_table_context();
+                    self.insert_table_element(name, attributes, tokenizer);
+                    self.push_table_mode(TableMode::InCaption);
+                    true
+                }
+                "colgroup" => {
+                    self.clear_back_to_table_context();
+                    self.insert_table_element(name, attributes, tokenizer);
+                    self.push_table_mode(TableMode::InColumnGroup);
+                    true
+                }
+                "tbody" | "tfoot" | "thead" => {
+                    self.clear_back_to_table_context();
+                    self.insert_table_element(name, attributes, tokenizer);
+                    self.push_table_mode(TableMode::InTableBody);
+                    true
+                }
+                "tr" | "td" | "th" => {
+                    self.insert_implied_tbody(tokenizer);
+                    self.handle_start_in_table_mode(
+                        TableMode::InTableBody,
+                        name,
+                        attributes,
+                        tokenizer,
+                    );
+                    true
+                }
+                "table" => {
+                    self.error("nested <table> start tag closed the previous table (parse error)");
+                    // Pop through the innermost table and its mode entry, then
+                    // reprocess the token as a fresh table.
+                    if let Some(pos) = self
+                        .open
+                        .iter()
+                        .rposition(|&id| self.document.tag_name(id) == Some("table"))
+                    {
+                        self.open.truncate(pos);
+                    }
+                    while let Some(m) = self.table_mode() {
+                        self.pop_table_mode();
+                        if m == TableMode::InTable {
+                            break;
+                        }
+                    }
+                    self.handle_start_tag(name, attributes, false, tokenizer);
+                    true
+                }
+                "input" if is_hidden_input(attributes) => {
+                    // `input type=hidden` is inserted at the table itself.
+                    let parent = self.current_node();
+                    self.insert_element(parent, name, attributes, tokenizer);
+                    true
+                }
+                _ => {
+                    // Every other start tag (including formatting elements)
+                    // uses the in-body rules with foster parenting enabled.
+                    self.process_start_with_foster(name, attributes, tokenizer);
+                    true
+                }
+            },
+            TableMode::InTableText => {
+                // Non-character tokens flush the pending text before reaching
+                // this dispatch; treat anything else as "in table".
+                self.handle_start_in_table_mode(TableMode::InTable, name, attributes, tokenizer)
+            }
+            TableMode::InCaption => {
+                if matches!(
+                    name,
+                    "caption"
+                        | "col"
+                        | "colgroup"
+                        | "tbody"
+                        | "tfoot"
+                        | "thead"
+                        | "td"
+                        | "th"
+                        | "tr"
+                ) {
+                    self.close_caption();
+                    self.handle_start_tag(name, attributes, false, tokenizer);
+                    true
+                } else {
+                    false
+                }
+            }
+            TableMode::InColumnGroup => {
+                if name == "col" {
+                    let parent = self.current_node();
+                    self.insert_element(parent, name, attributes, tokenizer);
+                    true
+                } else {
+                    self.close_colgroup();
+                    self.handle_start_tag(name, attributes, false, tokenizer);
+                    true
+                }
+            }
+            TableMode::InTableBody => match name {
+                "tr" => {
+                    self.clear_back_to_table_body_context();
+                    self.insert_table_element(name, attributes, tokenizer);
+                    self.push_table_mode(TableMode::InRow);
+                    true
+                }
+                "td" | "th" => {
+                    self.insert_implied_tr(tokenizer);
+                    self.handle_start_in_table_mode(TableMode::InRow, name, attributes, tokenizer);
+                    true
+                }
+                "tbody" | "tfoot" | "thead" => {
+                    let section_open = self.in_table_scope("tbody")
+                        || self.in_table_scope("thead")
+                        || self.in_table_scope("tfoot");
+                    if section_open {
+                        self.close_table_section();
+                        self.handle_start_tag(name, attributes, false, tokenizer);
+                    } else {
+                        self.error(format!("stray <{name}> start tag ignored in table body"));
+                    }
+                    true
+                }
+                "caption" | "col" | "colgroup" => {
+                    if !self.in_table_scope("tbody")
+                        && !self.in_table_scope("thead")
+                        && !self.in_table_scope("tfoot")
+                    {
+                        self.error(format!("stray <{name}> start tag ignored in table body"));
+                        return true;
+                    }
+                    self.close_table_section();
+                    self.handle_start_tag(name, attributes, false, tokenizer);
+                    true
+                }
+                _ => {
+                    self.handle_start_in_table_mode(TableMode::InTable, name, attributes, tokenizer)
+                }
+            },
+            TableMode::InRow => match name {
+                "td" | "th" => {
+                    self.clear_back_to_row_context();
+                    self.insert_table_element(name, attributes, tokenizer);
+                    self.push_table_mode(TableMode::InCell);
+                    true
+                }
+                "caption" | "col" | "colgroup" | "tbody" | "tfoot" | "thead" | "tr" => {
+                    if self.in_table_scope("tr") {
+                        self.close_row();
+                        self.handle_start_tag(name, attributes, false, tokenizer);
+                    } else {
+                        self.error(format!("stray <{name}> start tag ignored in row"));
+                    }
+                    true
+                }
+                _ => {
+                    self.handle_start_in_table_mode(TableMode::InTable, name, attributes, tokenizer)
+                }
+            },
+            TableMode::InCell => {
+                if matches!(
+                    name,
+                    "caption"
+                        | "col"
+                        | "colgroup"
+                        | "tbody"
+                        | "td"
+                        | "tfoot"
+                        | "th"
+                        | "thead"
+                        | "tr"
+                ) {
+                    self.close_cell();
+                    self.handle_start_tag(name, attributes, false, tokenizer);
+                    true
+                } else {
+                    // Flow content (including a nested `<table>`) stays in the
+                    // cell and follows the ordinary in-body rules.
+                    false
+                }
+            }
+        }
+    }
+
+    /// End-tag rules for the table-family modes.
+    fn handle_end_in_table_mode(
+        &mut self,
+        mode: TableMode,
+        name: &str,
+        tokenizer: &mut Tokenizer,
+    ) -> bool {
+        match mode {
+            TableMode::InTable | TableMode::InTableText => match name {
+                "table" => {
+                    if self.in_table_scope("table") {
+                        if let Some(pos) = self
+                            .open
+                            .iter()
+                            .rposition(|&id| self.document.tag_name(id) == Some("table"))
+                        {
+                            self.open.truncate(pos);
+                        }
+                        self.pop_table_mode();
+                    } else {
+                        self.error("stray </table> end tag ignored");
+                    }
+                    true
+                }
+                _ if IN_TABLE_IGNORED_END.contains(&name) => {
+                    self.error(format!("stray </{name}> end tag ignored in table"));
+                    true
+                }
+                _ => {
+                    self.process_end_with_foster(name);
+                    true
+                }
+            },
+            TableMode::InCaption => match name {
+                "caption" => {
+                    if self.in_table_scope("caption") {
+                        self.close_caption();
+                    } else {
+                        self.error("stray </caption> end tag ignored");
+                    }
+                    true
+                }
+                "table" => {
+                    self.close_caption();
+                    self.handle_end_tag(name, tokenizer);
+                    true
+                }
+                _ if IN_TABLE_IGNORED_END.contains(&name) => {
+                    self.error(format!("stray </{name}> end tag ignored in caption"));
+                    true
+                }
+                _ => false,
+            },
+            TableMode::InColumnGroup => match name {
+                "colgroup" => {
+                    if self.current_tag() == Some("colgroup") {
+                        self.close_colgroup();
+                    } else {
+                        self.error("stray </colgroup> end tag ignored");
+                    }
+                    true
+                }
+                "col" => {
+                    self.error("stray </col> end tag ignored");
+                    true
+                }
+                _ => {
+                    self.close_colgroup();
+                    self.handle_end_tag(name, tokenizer);
+                    true
+                }
+            },
+            TableMode::InTableBody => match name {
+                "tbody" | "tfoot" | "thead" => {
+                    let section_open = self.in_table_scope("tbody")
+                        || self.in_table_scope("thead")
+                        || self.in_table_scope("tfoot");
+                    if section_open {
+                        self.close_table_section();
+                    } else {
+                        self.error(format!("stray </{name}> end tag ignored in table body"));
+                    }
+                    true
+                }
+                "table" => {
+                    self.close_table_section();
+                    self.handle_end_tag(name, tokenizer);
+                    true
+                }
+                _ if IN_TABLE_IGNORED_END.contains(&name) => {
+                    self.error(format!("stray </{name}> end tag ignored in table body"));
+                    true
+                }
+                _ => self.handle_end_in_table_mode(TableMode::InTable, name, tokenizer),
+            },
+            TableMode::InRow => match name {
+                "tr" => {
+                    if self.in_table_scope("tr") {
+                        self.close_row();
+                    } else {
+                        self.error("stray </tr> end tag ignored");
+                    }
+                    true
+                }
+                "tbody" | "tfoot" | "thead" => {
+                    let section_open = self.in_table_scope("tbody")
+                        || self.in_table_scope("thead")
+                        || self.in_table_scope("tfoot");
+                    if section_open {
+                        self.close_row();
+                        self.handle_end_tag(name, tokenizer);
+                    } else {
+                        self.error(format!("stray </{name}> end tag ignored in row"));
+                    }
+                    true
+                }
+                "table" => {
+                    self.close_row();
+                    self.handle_end_tag(name, tokenizer);
+                    true
+                }
+                _ if matches!(name, "body" | "caption" | "col" | "colgroup" | "html") => {
+                    self.error(format!("stray </{name}> end tag ignored in row"));
+                    true
+                }
+                _ => self.handle_end_in_table_mode(TableMode::InTable, name, tokenizer),
+            },
+            TableMode::InCell => match name {
+                "td" | "th" => {
+                    let cell_open = self.in_table_scope("td") || self.in_table_scope("th");
+                    if self.in_table_scope(name) && cell_open {
+                        self.close_cell();
+                    } else {
+                        self.error(format!("stray </{name}> end tag ignored in cell"));
+                    }
+                    true
+                }
+                "table" | "tbody" | "tfoot" | "thead" | "tr" => {
+                    if self.in_table_scope("table") || self.in_table_scope("tr") {
+                        self.close_cell();
+                        self.handle_end_tag(name, tokenizer);
+                    } else {
+                        self.error(format!("stray </{name}> end tag ignored in cell"));
+                    }
+                    true
+                }
+                _ if matches!(name, "body" | "caption" | "col" | "colgroup" | "html") => {
+                    self.error(format!("stray </{name}> end tag ignored in cell"));
+                    true
+                }
+                _ => false,
+            },
+        }
     }
 
     // ---- structure helpers ------------------------------------------------
@@ -1545,9 +2259,10 @@ impl TreeBuilder {
     /// Implements the outer loop (bounded to eight iterations), the inner loop
     /// (including the `innerLoopCounter > 3` pruning and node replacement), the
     /// bookmark, the furthest-block/common-ancestor reparenting and every
-    /// documented parse-error case. Foster parenting, the parser sanitizer and
-    /// fragment abort are not modelled by this builder, so those branches of
-    /// the modern spec text do not apply.
+    /// documented parse-error case. The parser sanitizer and fragment abort
+    /// are not modelled by this builder, so those branches of the modern spec
+    /// text do not apply; foster parenting is handled by the table-family
+    /// modes before in-body tokens reach this algorithm.
     fn adoption_agency(&mut self, subject: &str) {
         // Step 1: the current node is the subject and is not active: just pop.
         let current = self.current_node();
@@ -1727,12 +2442,52 @@ impl TreeBuilder {
     }
 
     fn append(&mut self, parent: NodeId, child: NodeId) {
-        if let Err(e) = self.document.append_child(parent, child) {
+        let result = if self.foster_parenting {
+            match self.foster_target() {
+                Some((target, reference)) => self.document.insert_before(target, child, reference),
+                None => self.document.append_child(parent, child),
+            }
+        } else {
+            self.document.append_child(parent, child)
+        };
+        if let Err(e) = result {
             self.error(format!("DOM insertion failed: {e}"));
         }
     }
 
     fn append_text(&mut self, parent: NodeId, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        if self.foster_parenting {
+            if let Some((target, reference)) = self.foster_target() {
+                // Merge with an adjacent text node before the table when one
+                // exists, so foster-parented runs coalesce like normal text.
+                let previous = match reference {
+                    Some(table) => self
+                        .document
+                        .children(target)
+                        .iter()
+                        .position(|&id| id == table)
+                        .and_then(|i| i.checked_sub(1))
+                        .map(|i| self.document.children(target)[i]),
+                    None => self.document.children(target).last().copied(),
+                };
+                if let Some(prev) = previous {
+                    if matches!(self.document.data(prev), Some(gudea_dom::NodeData::Text(_))) {
+                        if let Err(e) = self.document.append_text(prev, text) {
+                            self.error(format!("DOM text insertion failed: {e}"));
+                        }
+                        return;
+                    }
+                }
+                let node = self.document.create_text(text);
+                if let Err(e) = self.document.insert_before(target, node, reference) {
+                    self.error(format!("DOM text insertion failed: {e}"));
+                }
+                return;
+            }
+        }
         if let Err(e) = self.document.append_text(parent, text) {
             self.error(format!("DOM text insertion failed: {e}"));
         }

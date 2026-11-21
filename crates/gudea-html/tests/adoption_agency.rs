@@ -228,7 +228,7 @@ fn unmatched_formatting_end_tag_falls_back_to_the_simple_rule() {
 fn marker_prevents_formatting_from_leaking_into_the_next_cell() {
     assert_tree(
         "<table><tr><td><b>x</td><td>y</table>",
-        "<html><head></head><body><table><tr><td><b>x</b></td><td>y</td></tr></table></body></html>",
+        "<html><head></head><body><table><tbody><tr><td><b>x</b></td><td>y</td></tr></tbody></table></body></html>",
     );
 }
 
@@ -236,7 +236,7 @@ fn marker_prevents_formatting_from_leaking_into_the_next_cell() {
 fn implied_cell_close_clears_formatting_up_to_the_marker() {
     assert_tree(
         "<table><tr><td><i>a<td><i>b<tr><td><i>c</table>",
-        "<html><head></head><body><table><tr><td><i>a</i></td><td><i>b</i></td></tr><tr><td><i>c</i></td></tr></table></body></html>",
+        "<html><head></head><body><table><tbody><tr><td><i>a</i></td><td><i>b</i></td></tr><tr><td><i>c</i></td></tr></tbody></table></body></html>",
     );
 }
 
@@ -244,7 +244,7 @@ fn implied_cell_close_clears_formatting_up_to_the_marker() {
 fn marker_is_inserted_at_a_caption_boundary() {
     assert_tree(
         "<table><caption><b>x</caption><tr><td>y</table>",
-        "<html><head></head><body><table><caption><b>x</b></caption><tr><td>y</td></tr></table></body></html>",
+        "<html><head></head><body><table><caption><b>x</b></caption><tbody><tr><td>y</td></tr></tbody></table></body></html>",
     );
 }
 
@@ -260,7 +260,7 @@ fn marker_is_inserted_at_an_object_boundary() {
 fn formatting_outside_a_table_does_not_leak_into_cells() {
     assert_tree(
         "<b><table><tr><td>x</table>y</b>",
-        "<html><head></head><body><b><table><tr><td>x</td></tr></table>y</b></body></html>",
+        "<html><head></head><body><b><table><tbody><tr><td>x</td></tr></tbody></table>y</b></body></html>",
     );
 }
 
@@ -328,12 +328,12 @@ fn non_formatting_end_tags_keep_the_simple_stack_rule() {
 }
 
 #[test]
-fn misnested_table_content_is_not_foster_parented() {
-    // Foster parenting is still an explicit gap; the element stays where it
-    // appears instead of being moved before the table.
+fn misnested_table_content_is_foster_parented() {
+    // "In table" routes formatting elements through the in-body rules with
+    // foster parenting enabled, so <b> (and its text) end up before the table.
     assert_tree(
         "<table><b>x</table>",
-        "<html><head></head><body><table><b>x</b></table></body></html>",
+        "<html><head></head><body><b>x</b><table></table></body></html>",
     );
 }
 

@@ -1,6 +1,6 @@
 # C04 — Tokenizer: Self-Closing Syntax
 
-Conformance oracle for the `/>` self-closing slash on start tags. The tokenizer sets the self-closing flag whenever a tag ends in `/>`, including on void elements where the flag is harmless; rule 8 turns the flag into a parse error only on non-void HTML elements, and there the tag is processed as a plain start tag. The scenarios cover void elements (flag accepted), non-void elements in body position (error, element opens normally and takes content), RAWTEXT and RCDATA elements (error, content still follows), and table rows (error, no implicit tbody).
+Conformance oracle for the `/>` self-closing slash on start tags. The tokenizer sets the self-closing flag whenever a tag ends in `/>`, including on void elements where the flag is harmless; rule 8 turns the flag into a parse error only on non-void HTML elements, and there the tag is processed as a plain start tag. The scenarios cover void elements (flag accepted), non-void elements in body position (error, element opens normally and takes content), RAWTEXT and RCDATA elements (error, content still follows), and table rows (error on the slash; the rows still get the WHATWG implied `tbody`).
 
 Conventions used in the blocks below:
 
@@ -14,7 +14,7 @@ Conventions used in the blocks below:
 | self-closing-slash-on-non-void-p | error, plain start tag, implied end tags | 1, 2, 5, 6, 8, 9 |
 | self-closing-slash-on-rawtext-script | error, RAWTEXT content verbatim | 1, 2, 4, 6, 8, 9 |
 | self-closing-slash-on-rcdata-textarea | error, RCDATA decode and re-escape | 1, 2, 4, 8, 9 |
-| self-closing-slash-on-table-rows | error on tr/td, no implicit tbody | 1, 2, 5, 6, 8, 9 |
+| self-closing-slash-on-table-rows | error on tr/td; implied `tbody` wraps the rows | 1, 2, 5, 6, 8, 9 |
 
 ### self-closing-slash-on-void-elements
 Input (HTML):
@@ -168,15 +168,16 @@ Expected DOM outline (indented, one node per line, text in double quotes, attrib
       meta
     body
       table
-        tr
-          td
-            "x"
+        tbody
+          tr
+            td
+              "x"
 ```
 Expected serialization (the fixed point):
 ```html
-<!DOCTYPE html><html><head><meta></head><body><table><tr><td>x</td></tr></table></body></html>
+<!DOCTYPE html><html><head><meta></head><body><table><tbody><tr><td>x</td></tr></tbody></table></body></html>
 ```
 Expected parse errors: self-closing slash on non-void element <tr/> treated as a plain start tag; self-closing slash on non-void element <td/> treated as a plain start tag
-Rules applied: 1, 2, 5, 6, 8, 9 — rule 8 forbids implicit tbody insertion, so tr attaches to table and td to tr exactly as written; both slashes are parse errors and both tags are processed as plain start tags. `</td>`, `</tr>` and `</table>` each close their nearest matching open element (rule 6), and the serialization contains no tbody and re-parses to the identical tree.
+Rules applied: 1, 2, 5, 6, 8, 9 — both slashes are parse errors (rule 8) and both tags are processed as plain start tags. The `in table` insertion mode inserts an implied `tbody` for the bare `<tr>` and the `in row` mode attaches `td` to it, exactly as the WHATWG tree-construction algorithm does; the self-closing flags do not suppress that implied section. `</td>`, `</tr>` and `</table>` each close their nearest matching open element (rule 6), and the serialization writes the implied `tbody` explicitly and re-parses to the identical tree.
 
 Status: Planned

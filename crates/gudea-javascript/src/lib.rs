@@ -96,8 +96,8 @@
 //!
 //! ### Planned (not implemented — never faked)
 //!
-//! - **Bytecode / register VM** (b04/b05) — **Planned**. This milestone is
-//!   an AST-walking interpreter by design choice; no bytecode exists or is
+//! - **Bytecode / register VM** (b04/b05) — **Planned**. This crate is an
+//!   AST-walking interpreter by design choice; no bytecode exists or is
 //!   claimed.
 //! - **GC** (b09) — **Planned**. Values/environments are `Rc<RefCell<_>>`;
 //!   **reference cycles leak memory** until the GC milestone (e.g. a
@@ -113,14 +113,21 @@
 //!   tested** — `Array.prototype` (`map`/`filter`/`reduce`/`forEach`/`push`/
 //!   `pop`/`join`/`slice`/`indexOf`/`includes`), `String.prototype` (`charAt`/
 //!   `indexOf`/`slice`/`substring`/`split`/`toUpperCase`/`toLowerCase`/`trim`/
-//!   `repeat`), `Object` (`keys`/`values`/`entries`/`assign`), `Math` (`abs`/
+//!   `repeat`, plus `match`/`search`/`replace` backed by the RegExp engine),
+//!   `Object` (`keys`/`values`/`entries`/`assign`), `Math` (`abs`/
 //!   `min`/`max`/`floor`/`ceil`/`round`/`pow`/`sqrt`/`sign`/`trunc` — no
 //!   `random`), global `Number`/`Boolean`/`String` conversions and
-//!   `Array.isArray`, alongside the `Error` family and `undefined`/`NaN`/
-//!   `Infinity`. The rest (`JSON`/`Map`/`Set`/`Promise`/`globalThis`, boxed
-//!   `new Number(...)`, `Math.random`, full prototype objects) is **Planned**.
-//!   BigInt — **Planned** (literals error at runtime). `with` and direct `eval`
-//!   — **Planned**.
+//!   `Array.isArray`, alongside `undefined`/`NaN`/`Infinity`. The `Error`
+//!   family has **real prototype objects** (`instanceof` works, subtypes
+//!   inherit from `Error.prototype`, `name`/`message` preserved) and
+//!   `Function.prototype.call`/`apply` work for both JS and native functions.
+//!   [`json`] supplies first-party `JSON.parse`/`JSON.stringify` (full JSON
+//!   grammar with unicode escapes/surrogate pairs, duplicate keys last-wins,
+//!   replacer function/array, indentation, and a typed `RangeError` for
+//!   cycles). The rest (`Map`/`Set`/`Promise`/`globalThis`, boxed
+//!   `new Number(...)`, `Math.random`, `toJSON`, full property attributes) is
+//!   **Planned**. BigInt — **Planned** (literals error at runtime). `with` and
+//!   direct `eval` — **Planned**.
 //! - **RegExp** ([`regexp`], this milestone): a first-party backtracking
 //!   matcher. Regex literals and the `RegExp` constructor produce first-class
 //!   objects with `test`/`exec`, `source`/`flags`, flag accessors and mutable
@@ -158,6 +165,7 @@ pub mod builtins;
 pub mod env;
 pub mod error;
 pub mod interp;
+pub mod json;
 pub mod parser;
 pub mod regexp;
 pub mod span;

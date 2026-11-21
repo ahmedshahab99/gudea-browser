@@ -112,6 +112,12 @@ pub struct Decision {
     pub matched_rule: Option<u32>,
     /// Source text of the winning rule, if any.
     pub matched_rule_text: Option<String>,
+    /// Data-only URL rewrite produced by a matching `$removeparam` / `$replace`
+    /// rule that was not vetoed by an exception. `None` means "no rewrite".
+    /// No network I/O is performed — the caller decides what to do with it.
+    pub transformed_url: Option<String>,
+    /// Source text of the rule that supplied the rewrite, if any.
+    pub transform_rule_text: Option<String>,
 }
 
 impl Decision {
@@ -180,6 +186,9 @@ fn seg_match_at(
                     }
                 }
             }
+            // Regex rules are standalone segments handled by `pattern_matches`
+            // before this generic segment matcher runs.
+            Segment::Regex(_) => return false,
             Segment::Any => {
                 let mut p = pos;
                 loop {
@@ -252,6 +261,11 @@ pub fn host_matches(host: &str, anchor: &str) -> bool {
 }
 
 fn pattern_matches(pattern: &Pattern, url: &str, request_host: &str) -> bool {
+    // A regex rule is a standalone segment compiled from `/re/flags`. Search
+    // the whole URL so the rule's own `^`/`$` anchors refer to URL boundaries.
+    if let Some(Segment::Regex(re)) = pattern.segments.first() {
+        return re.is_match(url);
+    }
     match &pattern.host {
         Some(anchor) => {
             if !host_matches(request_host, anchor) {
@@ -336,6 +350,8 @@ fn decide<'a>(candidates: impl Iterator<Item = Candidate<'a>>) -> Decision {
         reason,
         matched_rule: Some(c.id),
         matched_rule_text: Some(c.raw.to_string()),
+        transformed_url: None,
+        transform_rule_text: None,
     };
     if let Some(c) = important {
         return winner(c, Action::Block, DecisionReason::BlockedImportant);
@@ -351,6 +367,80 @@ fn decide<'a>(candidates: impl Iterator<Item = Candidate<'a>>) -> Decision {
         reason: DecisionReason::AllowedNoMatch,
         matched_rule: None,
         matched_rule_text: None,
+        transformed_url: None,
+        transform_rule_text: None,
+    }
+}
+
+/// Apply a rule's `$removeparam` / `$replace` modifiers to `url`. Pure string
+/// manipulation: nothing here touches the network or any URL-loading API.
+fn apply_url_transforms(rule: &Rule, url: &str) -> String {
+    let mut out = url.to_string();
+    for name in &rule.options.removeparam {
+        out = remove_query_param(&out, name);
+    }
+    if let Some(replace) = &rule.options.replace {
+        if let Ok(re) = crate::regex::Regex::parse_with_flags(&replace.source, &replace.flags) {
+            out = re.replace_all(&out, &replace.replacement);
+        }
+    }
+    out
+}
+
+/// Remove every query parameter whose name equals `name` (exact, case-sensitive)
+/// while preserving the fragment and the rest of the URL.
+fn remove_query_param(url: &str, name: &str) -> String {
+    let Some(question) = url.find('?') else {
+        return url.to_string();
+    };
+    let after = &url[question + 1..];
+    let query_end = after
+        .find('#')
+        .map(|i| question + 1 + i)
+        .unwrap_or(url.len());
+    let query = &url[question + 1..query_end];
+    let fragment = &url[query_end..];
+    let kept: Vec<&str> = query
+        .split('&')
+        .filter(|pair| {
+            let key = pair.split_once('=').map_or(*pair, |(key, _)| key);
+            key != name
+        })
+        .filter(|pair| !pair.is_empty())
+        .collect();
+    if kept.is_empty() {
+        format!("{}{}", &url[..question], fragment)
+    } else {
+        format!("{}?{}{}", &url[..question], kept.join("&"), fragment)
+    }
+}
+
+/// Pick the winning transform rule (if any). Precedence mirrors the block
+/// engine: an `$important` transform wins; otherwise a matching exception
+/// vetoes plain transforms; otherwise the lowest-id plain transform wins.
+fn decide_transform<'a>(matches: &[&'a Rule]) -> Option<&'a Rule> {
+    let mut important: Option<&'a Rule> = None;
+    let mut plain: Option<&'a Rule> = None;
+    let mut veto = false;
+    for &rule in matches {
+        if rule.exception {
+            veto = true;
+        } else if rule.options.has_transform() {
+            if rule.is_important() {
+                if important.is_none() {
+                    important = Some(rule);
+                }
+            } else if plain.is_none() {
+                plain = Some(rule);
+            }
+        }
+    }
+    if important.is_some() {
+        important
+    } else if veto {
+        None
+    } else {
+        plain
     }
 }
 
@@ -453,17 +543,33 @@ impl RuleSet {
     /// Decide the fate of one network request. See the module docs for the
     /// exact precedence order. Element-hiding rules never participate.
     pub fn check(&self, req: &Request<'_>) -> Decision {
-        let candidates = self
+        let matched: Vec<&Rule> = self
             .matching_rules(req)
             .into_iter()
             .filter_map(|id| self.rule(id))
-            .map(|rule| Candidate {
-                id: rule.id,
-                exception: rule.exception,
-                important: rule.is_important(),
-                raw: &rule.raw,
-            });
-        decide(candidates)
+            .collect();
+        let mut decision = decide(
+            matched
+                .iter()
+                .copied()
+                .filter(|r| !r.options.has_transform())
+                .map(|rule| Candidate {
+                    id: rule.id,
+                    exception: rule.exception,
+                    important: rule.is_important(),
+                    raw: &rule.raw,
+                }),
+        );
+        if let Some(winner) = decide_transform(&matched) {
+            decision.transformed_url = Some(apply_url_transforms(winner, req.url));
+            decision.transform_rule_text = Some(winner.raw.clone());
+        }
+        decision
+    }
+
+    /// The data-only rewritten URL for `req`, if a transform rule wins.
+    pub fn transformed_url(&self, req: &Request<'_>) -> Option<String> {
+        self.check(req).transformed_url
     }
 
     /// Ids of the element-hiding rules matching `url` and `element`, in

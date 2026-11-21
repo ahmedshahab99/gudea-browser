@@ -31,11 +31,13 @@
 //! ## Modules
 //!
 //! * [`element`] — `##` / `#@#` cosmetic filters: compound and complex
-//!   selectors (descendant / child combinators), element description and
-//!   matching.
+//!   selectors (descendant / child combinators), `:has-text(/re/)` and
+//!   `:has(selector)` pseudos, element description and matching.
+//! * [`regex`] — a small first-party regex engine shared by network regex
+//!   rules and cosmetic text filters. Bounded backtracking, no `unsafe`.
 //! * [`rules`] — the filter-rule subset and parser with per-rule error
 //!   reporting (malformed rules are dropped *with a reason*, never silently
-//!   and never by panicking).
+//!   and never by panicking), plus canonical rule-set serialization.
 //! * [`matcher`] — request matching, the indexed rule set, and the
 //!   block/allow decision engine with matched-rule reporting.
 //! * [`classify`] — resource types, host parsing, third-party determination
@@ -67,8 +69,18 @@
 //! * Element hiding: `##` / `#@#` rules with `#id`, `.class`, tag, `*` and
 //!   compound selectors, descendant (` `) and child (`>`) combinators,
 //!   comma-separated selector lists, domain restriction (including
-//!   subdomains), and the same precedence engine as network rules. No DOM is
-//!   touched: the caller supplies a tiny tag/id/classes/ancestors description.
+//!   subdomains), and the same precedence engine as network rules. `:has-text(/re/)`
+//!   (and its bare `/re/flags` shorthand) and `:has(selector)` (descendant /
+//!   direct-child only) are supported. No DOM is touched: the caller supplies
+//!   a tiny tag/id/classes/ancestors/children/text description.
+//! * Regex network rules `/pattern/flags` (flags `i` / `u`) with anchors,
+//!   character classes, escapes, quantifiers and alternation; `@@` exceptions
+//!   and all ordinary `$options` apply to them as well.
+//! * `$removeparam=name` and `$replace=/re/repl/flags` as **data-only** URL
+//!   string transforms reported on `Decision::transformed_url`, with their
+//!   own important > exception-veto > lowest-id precedence.
+//! * Canonical rule-set serialization ([`serialize_rules`]) that round-trips
+//!   every supported syntax to re-parseable filter text.
 //!
 //! ### Implemented but not fully tested
 //!
@@ -78,11 +90,11 @@
 //!
 //! ### Planned
 //!
-//! * **Full EasyList / uBlock Origin syntax compatibility**: regular-expression
-//!   rules, advanced cosmetic selectors (pseudo-classes, attribute selectors,
-//!   `:has-text`/`:has` and other pseudo-classes), scriptlet injection,
-//!   `replace`/`removeparam`/`redirect` modifiers, `$match-case`, resource
-//!   type aliases beyond the documented set, `$` inside patterns.
+//! * **Full EasyList / uBlock Origin syntax compatibility**: the regex and
+//!   cosmetic features listed above are deliberately small subsets; still
+//!   Planned are scriptlet injection, `redirect`, `$match-case`, attribute
+//!   selectors and other pseudo-classes, resource type aliases beyond the
+//!   documented set, `$` inside plain patterns, and full uBO filter semantics.
 //! * **DOM integration**: element-hiding decisions are data, not DOM edits;
 //!   wiring them into a real document is future work in the DOM layer.
 //! * **Privacy dashboard UI** (the data is ready: rule ids and matched-rule
@@ -106,6 +118,7 @@ pub mod classify;
 pub mod element;
 pub mod fingerprint;
 pub mod matcher;
+pub mod regex;
 pub mod rules;
 
 pub use classify::{
@@ -119,6 +132,8 @@ pub use fingerprint::{
     FingerprintPolicy, NavigatorMaskingHints, COMMON_PROFILE, NAVIGATOR_MASKING_HINTS,
 };
 pub use matcher::{host_matches, Action, Decision, DecisionReason, Request, RuleSet};
+pub use regex::{Regex, RegexMatch, STEP_BUDGET};
 pub use rules::{
-    parse_line, parse_rules, ParseOutput, Pattern, Rule, RuleOptions, RuleParseError, Segment,
+    parse_line, parse_rules, serialize_rules, ParseOutput, Pattern, Replace, Rule, RuleOptions,
+    RuleParseError, Segment,
 };

@@ -39,6 +39,7 @@
 
 use crate::classify::parse_host;
 use crate::matcher::host_matches;
+use crate::regex::{self, Regex};
 
 /// How a compound selector is connected to the compound before it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -66,6 +67,13 @@ pub struct SimpleSelector {
     pub classes: Vec<String>,
     /// Relationship to the previous compound in a complex selector.
     pub combinator: Combinator,
+    /// `:has-text(/regex/flags)` — the element's text must match the regex.
+    /// A bare `/regex/flags` selector sets this field with no other tests.
+    pub has_text: Option<Regex>,
+    /// `:has(selector)` — a descendant (or direct child when the chain's
+    /// first compound uses [`Combinator::Child`]) must match this chain.
+    /// Nested pseudos and selector lists inside `:has()` are not supported.
+    pub has: Option<Vec<SimpleSelector>>,
 }
 
 /// A parsed element-hiding rule body: domains plus one or more selectors.
@@ -83,6 +91,94 @@ pub struct ElementSelector {
     pub groups: Vec<(usize, usize)>,
 }
 
+impl ElementSelector {
+    /// Canonical cosmetic-rule text: `domains##selector_list`. Re-parsing it
+    /// yields an equivalent [`ElementSelector`].
+    pub fn to_text(&self) -> String {
+        let mut out = String::new();
+        if !self.domains.is_empty() {
+            out.push_str(&self.domains.join(","));
+        }
+        out.push_str("##");
+        let alternatives: Vec<String> = self
+            .groups
+            .iter()
+            .map(|&(start, end)| {
+                self.selectors[start..end]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, selector)| {
+                        let mut part = String::new();
+                        if i > 0 {
+                            match selector.combinator {
+                                Combinator::Child => part.push_str(" > "),
+                                Combinator::Descendant | Combinator::Root => part.push(' '),
+                            }
+                        }
+                        part.push_str(&compound_text(selector));
+                        part
+                    })
+                    .collect::<String>()
+            })
+            .collect();
+        out.push_str(&alternatives.join(","));
+        out
+    }
+}
+
+fn compound_text(selector: &SimpleSelector) -> String {
+    let mut out = String::new();
+    if let Some(tag) = &selector.tag {
+        out.push_str(tag);
+    }
+    if let Some(id) = &selector.id {
+        out.push('#');
+        out.push_str(id);
+    }
+    for class in &selector.classes {
+        out.push('.');
+        out.push_str(class);
+    }
+    if let Some(re) = &selector.has_text {
+        let only_test = selector.tag.is_none()
+            && selector.id.is_none()
+            && selector.classes.is_empty()
+            && selector.has.is_none();
+        if only_test {
+            out.push('/');
+            out.push_str(re.source());
+            out.push('/');
+            out.push_str(re.flags());
+        } else {
+            out.push_str(":has-text(/");
+            out.push_str(re.source());
+            out.push('/');
+            out.push_str(re.flags());
+            out.push(')');
+        }
+    }
+    if let Some(chain) = &selector.has {
+        out.push_str(":has(");
+        if chain
+            .first()
+            .is_some_and(|c| c.combinator == Combinator::Child)
+        {
+            out.push_str("> ");
+        }
+        for (i, compound) in chain.iter().enumerate() {
+            if i > 0 {
+                match compound.combinator {
+                    Combinator::Child => out.push_str(" > "),
+                    Combinator::Descendant | Combinator::Root => out.push(' '),
+                }
+            }
+            out.push_str(&compound_text(compound));
+        }
+        out.push(')');
+    }
+    out
+}
+
 /// The minimal description of an element a caller wants to test.
 ///
 /// `ancestors` is ordered nearest-first (parent, grandparent, …). It is empty
@@ -95,6 +191,11 @@ pub struct Element<'a> {
     pub classes: &'a [&'a str],
     /// Ancestor elements, nearest first. Empty when unknown.
     pub ancestors: &'a [Element<'a>],
+    /// Direct child elements. Used by `:has()`; empty when unknown.
+    pub children: &'a [Element<'a>],
+    /// Text content of this element. Used by `:has-text()`; empty when the
+    /// caller does not supply text (in which case such filters never match).
+    pub text: &'a str,
 }
 
 impl<'a> Element<'a> {
@@ -105,6 +206,8 @@ impl<'a> Element<'a> {
             id,
             classes,
             ancestors: &[],
+            children: &[],
+            text: "",
         }
     }
 
@@ -122,7 +225,21 @@ impl<'a> Element<'a> {
             id,
             classes,
             ancestors,
+            children: &[],
+            text: "",
         }
+    }
+
+    /// Attach direct children for `:has()` matching.
+    pub fn with_children(mut self, children: &'a [Element<'a>]) -> Self {
+        self.children = children;
+        self
+    }
+
+    /// Attach text content for `:has-text()` matching.
+    pub fn with_text(mut self, text: &'a str) -> Self {
+        self.text = text;
+        self
     }
 
     /// Does this element match a single compound selector? All comparisons
@@ -141,11 +258,24 @@ impl<'a> Element<'a> {
                 return false;
             }
         }
-        selector.classes.iter().all(|wanted| {
+        if !selector.classes.iter().all(|wanted| {
             self.classes
                 .iter()
                 .any(|actual| actual.eq_ignore_ascii_case(wanted))
-        })
+        }) {
+            return false;
+        }
+        if let Some(re) = &selector.has_text {
+            if re.find(self.text, 0).is_none() {
+                return false;
+            }
+        }
+        if let Some(chain) = &selector.has {
+            if !matches_has_chain(chain, self) {
+                return false;
+            }
+        }
+        true
     }
 
     /// Does this element match a whole complex-selector chain?
@@ -174,6 +304,18 @@ pub fn parse_simple_selector(src: &str) -> Result<SimpleSelector, String> {
     if src == "*" {
         return Ok(SimpleSelector::default());
     }
+    // Bare regex shorthand: `/re/i` is `*:has-text(/re/i)`.
+    if src.starts_with('/') {
+        let (source, flags, tail) =
+            regex::split_literal(src).ok_or_else(|| format!("invalid regex selector '{}'", src))?;
+        if !tail.is_empty() {
+            return Err(format!("invalid regex selector '{}'", src));
+        }
+        return Ok(SimpleSelector {
+            has_text: Some(Regex::parse_with_flags(source, flags)?),
+            ..SimpleSelector::default()
+        });
+    }
 
     let mut selector = SimpleSelector::default();
     let mut rest = src;
@@ -183,7 +325,71 @@ pub fn parse_simple_selector(src: &str) -> Result<SimpleSelector, String> {
         rest = &rest[end..];
     }
     while !rest.is_empty() {
-        let (kind, after) = (rest.as_bytes()[0], &rest[1..]);
+        let kind = rest.as_bytes()[0];
+        if kind == b':' {
+            let after = &rest[1..];
+            let end = after
+                .find(|c: char| !is_ident_char(c))
+                .unwrap_or(after.len());
+            let name = &after[..end];
+            let mut tail = &after[end..];
+            if name.is_empty() {
+                return Err(format!("missing pseudo-class name in '{}'", src));
+            }
+            match name {
+                "has-text" | "has" => {
+                    if !tail.starts_with('(') {
+                        return Err(format!("':{}' expects a '(…)' argument", name));
+                    }
+                    let (arg, remaining) = extract_paren_arg(&tail[1..])?;
+                    tail = remaining;
+                    if name == "has-text" {
+                        let arg = arg.trim();
+                        let (source, flags, extra) = regex::split_literal(arg)
+                            .ok_or("':has-text()' expects a /regex/flags argument".to_string())?;
+                        if !extra.trim().is_empty() {
+                            return Err(
+                                "':has-text()' expects a single /regex/flags argument".into()
+                            );
+                        }
+                        selector.has_text = Some(Regex::parse_with_flags(source, flags)?);
+                    } else {
+                        let mut arg = arg.trim();
+                        if arg.contains(',') {
+                            return Err("selector lists inside ':has()' are not supported".into());
+                        }
+                        let leading_child = arg.starts_with('>');
+                        if leading_child {
+                            arg = arg[1..].trim_start();
+                        }
+                        let mut chain = parse_complex_selector(arg)?;
+                        if chain
+                            .iter()
+                            .any(|s| s.has_text.is_some() || s.has.is_some())
+                        {
+                            return Err(
+                                "nested pseudo-classes inside ':has()' are not supported".into()
+                            );
+                        }
+                        if leading_child {
+                            if let Some(first) = chain.first_mut() {
+                                first.combinator = Combinator::Child;
+                            }
+                        }
+                        selector.has = Some(chain);
+                    }
+                }
+                _ => {
+                    return Err(format!(
+                        "unsupported element selector pseudo-class ':{}'",
+                        name
+                    ))
+                }
+            }
+            rest = tail;
+            continue;
+        }
+        let after = &rest[1..];
         let end = after
             .find(|c: char| !is_ident_char(c))
             .unwrap_or(after.len());
@@ -203,14 +409,68 @@ pub fn parse_simple_selector(src: &str) -> Result<SimpleSelector, String> {
         }
         rest = &after[end..];
     }
-    if selector.tag.is_none() && selector.id.is_none() && selector.classes.is_empty() {
+    if selector.tag.is_none()
+        && selector.id.is_none()
+        && selector.classes.is_empty()
+        && selector.has_text.is_none()
+        && selector.has.is_none()
+    {
         return Err("empty element selector".to_string());
     }
     Ok(selector)
 }
 
+/// Return `(argument, remainder)` for a `(…)` pseudo-class argument beginning
+/// just after the opening parenthesis. Regex literals and nested parentheses
+/// are skipped so `)` inside `/a)b/` does not end the argument.
+fn extract_paren_arg(src: &str) -> Result<(&str, &str), String> {
+    let bytes = src.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 1usize;
+    let mut in_class = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                i += 2;
+                continue;
+            }
+            b'/' if !in_class => {
+                if let Some(end) = regex::skip_literal_end(src, i) {
+                    i = end;
+                    continue;
+                }
+            }
+            b'[' => in_class = true,
+            b']' => in_class = false,
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Ok((&src[..i], &src[i + 1..]));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    Err("unclosed '(' in pseudo-class".into())
+}
+
 /// Parse one complex selector: compounds joined by ` ` (descendant) or `>`
 /// (child). The result is ordered outermost compound first.
+fn flush_pending_space(
+    current: &mut String,
+    compounds: &mut Vec<String>,
+    combinators: &mut Vec<Combinator>,
+    pending: &mut bool,
+) {
+    if *pending && !current.is_empty() {
+        compounds.push(std::mem::take(current).trim().to_string());
+        combinators.push(Combinator::Descendant);
+        *pending = false;
+    }
+}
+
 fn parse_complex_selector(src: &str) -> Result<Vec<SimpleSelector>, String> {
     let src = src.trim();
     if src.is_empty() {
@@ -220,9 +480,53 @@ fn parse_complex_selector(src: &str) -> Result<Vec<SimpleSelector>, String> {
     let mut combinators: Vec<Combinator> = Vec::new();
     let mut current = String::new();
     let mut pending_space = false;
-    for c in src.chars() {
+    let mut paren_depth = 0usize;
+    let bytes = src.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let c = src[i..].chars().next().unwrap();
+        let clen = c.len_utf8();
+        // A regex literal may contain whitespace, `>` and `)` — consume it
+        // whole before looking for combinators.
+        if c == '/' {
+            if let Some(end) = regex::skip_literal_end(src, i) {
+                flush_pending_space(
+                    &mut current,
+                    &mut compounds,
+                    &mut combinators,
+                    &mut pending_space,
+                );
+                current.push_str(&src[i..end]);
+                i = end;
+                continue;
+            }
+        }
         match c {
-            '>' => {
+            '\\' => {
+                flush_pending_space(
+                    &mut current,
+                    &mut compounds,
+                    &mut combinators,
+                    &mut pending_space,
+                );
+                current.push(c);
+                i += clen;
+                if i < bytes.len() {
+                    let next = src[i..].chars().next().unwrap();
+                    current.push(next);
+                    i += next.len_utf8();
+                }
+                continue;
+            }
+            '(' => {
+                paren_depth += 1;
+                current.push(c);
+            }
+            ')' => {
+                paren_depth = paren_depth.saturating_sub(1);
+                current.push(c);
+            }
+            '>' if paren_depth == 0 => {
                 if current.trim().is_empty() {
                     return Err(format!("missing selector before '>' in '{}'", src));
                 }
@@ -230,20 +534,22 @@ fn parse_complex_selector(src: &str) -> Result<Vec<SimpleSelector>, String> {
                 combinators.push(Combinator::Child);
                 pending_space = false;
             }
-            c if c.is_whitespace() => {
+            c if c.is_whitespace() && paren_depth == 0 => {
                 if !current.is_empty() {
                     pending_space = true;
                 }
             }
             _ => {
-                if pending_space {
-                    compounds.push(std::mem::take(&mut current).trim().to_string());
-                    combinators.push(Combinator::Descendant);
-                    pending_space = false;
-                }
+                flush_pending_space(
+                    &mut current,
+                    &mut compounds,
+                    &mut combinators,
+                    &mut pending_space,
+                );
                 current.push(c);
             }
         }
+        i += clen;
     }
     if !current.trim().is_empty() {
         compounds.push(current.trim().to_string());
@@ -252,12 +558,12 @@ fn parse_complex_selector(src: &str) -> Result<Vec<SimpleSelector>, String> {
         return Err(format!("malformed selector chain '{}'", src));
     }
     let mut out = Vec::with_capacity(compounds.len());
-    for (i, compound) in compounds.iter().enumerate() {
+    for (idx, compound) in compounds.iter().enumerate() {
         let mut selector = parse_simple_selector(compound)?;
-        selector.combinator = if i == 0 {
+        selector.combinator = if idx == 0 {
             Combinator::Root
         } else {
-            combinators[i - 1]
+            combinators[idx - 1]
         };
         out.push(selector);
     }
@@ -320,6 +626,43 @@ pub fn parse_element_selector(
         selectors,
         groups,
     })
+}
+
+/// Search depth limit for `:has()` descendant walks. Callers supply a tree,
+/// but a defensive bound keeps a malformed (cyclic) description from looping.
+const MAX_DESCENT: usize = 64;
+
+/// Does `:has(chain)` hold for `element`?
+///
+/// A leading [`Combinator::Child`] on the chain means "direct child"; any
+/// other leading combinator means "any descendant". The walk uses the
+/// `children` supplied by the caller; for a multi-compound chain the
+/// candidate's own `ancestors` resolve the remaining combinators.
+fn matches_has_chain(chain: &[SimpleSelector], element: &Element<'_>) -> bool {
+    let direct_only = chain
+        .first()
+        .is_some_and(|first| first.combinator == Combinator::Child);
+    fn visit(
+        chain: &[SimpleSelector],
+        node: &Element<'_>,
+        direct_only: bool,
+        depth: usize,
+    ) -> bool {
+        for child in node.children {
+            let mut normalized: Vec<SimpleSelector> = chain.to_vec();
+            if let Some(first) = normalized.first_mut() {
+                first.combinator = Combinator::Root;
+            }
+            if matches_selector_chain(&normalized, child) {
+                return true;
+            }
+            if !direct_only && depth < MAX_DESCENT && visit(chain, child, direct_only, depth + 1) {
+                return true;
+            }
+        }
+        false
+    }
+    visit(chain, element, direct_only, 0)
 }
 
 /// Does `chain` (outermost compound first) match `element` and its ancestors?

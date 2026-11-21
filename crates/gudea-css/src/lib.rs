@@ -15,12 +15,18 @@
 //!    lists; `@import`/`@charset`/`@namespace` keep raw preludes;
 //!    other blocks such as `@font-face` are kept as verbatim raw text). An
 //!    `@media` prelude is additionally parsed into the structured
-//!    [`media::MediaQueryList`] AST (the raw prelude is retained for exact
+//!    [`media::MediaQueryList`] AST and an `@supports` prelude into
+//!    [`supports::SupportsCondition`] (raw preludes are retained for exact
 //!    serialization).
 //! 3. [`selector`] parses rule preludes into a selector AST with
 //!    combinators, attribute selectors, pseudo-classes and pseudo-elements,
 //!    and computes spec-correct [`selector::Selector::specificity`].
-//! 4. [`stylesheet::Stylesheet::to_css`] serializes back to valid CSS;
+//! 4. [`math`] parses `calc()`/`min()`/`max()`/`clamp()` values into a
+//!    structured [`math::MathExpr`] AST attached to declarations
+//!    ([`stylesheet::Declaration::math`]); [`grid`] parses the documented
+//!    grid value subset. Both are additive: declaration values remain
+//!    verbatim for serialization.
+//! 5. [`stylesheet::Stylesheet::to_css`] serializes back to valid CSS;
 //!    parse → serialize → parse → serialize is a fixed point (tested).
 //!
 //! All parse failures are reported as [`error::ParseError`] values with byte
@@ -52,6 +58,15 @@
 //!   `span N`) into fixed-capacity, `Copy` values for the frozen computed
 //!   style — **Implemented and tested**. Declaration values remain verbatim;
 //!   this helper never changes serialization.
+//! - [`math`]: structured [`math::MathExpr`] AST for `calc()`, `min()`,
+//!   `max()` and `clamp()` (numbers, lengths, percentages, `+ - * /`, CSS
+//!   spacing rules, nested functions, parentheses) with exact numeric
+//!   `repr` round-tripping — **Implemented and tested**. Attached to
+//!   declarations as an additive field; serialization uses the raw value.
+//! - [`supports`]: `@supports` prelude → [`supports::SupportsCondition`]
+//!   AST (`(property: value)`, `not`, `and`, `or`, nested parentheses) with
+//!   canonical serialization fixed point — **Implemented and tested**.
+//!   Conditions are *evaluated* by `gudea-engine`, not here.
 //! - Ident classification per CSS Syntax L3 (ASCII letters, `_`, `-`,
 //!   digits, all non-ASCII `>= U+0080`) — **Implemented and tested**.
 //! - At-rules nested in declaration blocks (CSS Nesting) are dropped with a
@@ -67,16 +82,21 @@
 //! - Media-query condition *evaluation* in this crate: the prelude AST is
 //!   parsed here but evaluation needs a viewport context and happens in
 //!   `gudea-engine` — **Implemented there**.
-//! - `@supports` / `@container` condition parsing and evaluation: blocks are
-//!   stored as nested rule lists, but conditions are **not evaluated** —
-//!   **Planned**.
+//! - `@supports` condition *evaluation* in this crate: the prelude AST is
+//!   parsed by [`supports`] but evaluation needs the style engine —
+//!   **Implemented there**. `@container` conditions are **Planned**.
 //! - Animations / transitions (`@keyframes` bodies are stored as raw
 //!   at-rule blocks only) — **Planned**.
 //! - Flex/any property *value semantics*: every declaration value is
 //!   preserved as raw text only — values are **Parsed as declarations only**.
-//!   Grid values are the one additive exception: [`grid`] parses a documented
-//!   subset into structured values for the style engine; unsupported grid
-//!   values are rejected rather than guessed (see that module).
+//!   [`grid`] and [`math`] are the two additive exceptions: they parse
+//!   documented subsets into structured values for the style engine;
+//!   unsupported values are rejected rather than guessed (see those modules).
+//! - Advanced math (trig/exponential functions, constants, type checking,
+//!   evaluation) and full CSS Values 4 math grammar — **Planned** (see
+//!   [`math`] for the supported subset).
+//! - Full Selectors L4 (`selector()`/`has()`/`nth-last-*`/`:lang()`/… ) —
+//!   **Planned**; the functional selector subset is listed above.
 //! - Pseudo-classes/elements outside the supported set (`:has()`,
 //!   `:nth-last-*`, `:target`, `:lang()`, `::part()`, `::slotted()`, …):
 //!   currently rejected, causing the owning rule to be dropped with a
@@ -98,10 +118,12 @@
 
 pub mod error;
 pub mod grid;
+pub mod math;
 pub mod media;
 pub mod parser;
 pub mod selector;
 pub mod stylesheet;
+pub mod supports;
 pub mod token;
 pub mod tokenizer;
 
@@ -110,6 +132,7 @@ pub use grid::{
     parse_grid_line, parse_grid_line_tokens, parse_track_list, parse_track_list_tokens, GridLine,
     TrackBreadth, TrackList, MAX_TRACKS,
 };
+pub use math::{parse_math_expr, parse_math_expr_from_tokens, MathExpr, MathParseError};
 pub use media::{
     parse_media_query_list, parse_media_query_list_from_str, MediaCondition, MediaFeature,
     MediaModifier, MediaParseError, MediaQuery, MediaQueryList, MediaType, MediaValue,
@@ -120,5 +143,9 @@ pub use selector::{
     PseudoElement, Selector, SelectorList, SimpleSelector,
 };
 pub use stylesheet::{AtRule, AtRuleBlock, Declaration, QualifiedRule, Rule, Stylesheet};
+pub use supports::{
+    parse_supports_condition, parse_supports_condition_from_str, SupportsCondition, SupportsDecl,
+    SupportsParseError,
+};
 pub use token::{SpannedToken, Token};
 pub use tokenizer::{TokenizeResult, Tokenizer};

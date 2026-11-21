@@ -7,7 +7,7 @@ use gudea_dom::{
     NodeData, NodeId,
 };
 use gudea_javascript::interp::{call_raw, Interp};
-use gudea_javascript::value::{JsObject, NativeFn, ObjectKind, Property, Value};
+use gudea_javascript::value::{find_property_raw, JsObject, NativeFn, ObjectKind, Property, Value};
 use gudea_javascript::{parse_script, JsError, Span};
 use gudea_network::fetch::{FetchError, FetchSession};
 use gudea_security::Origin;
@@ -15,13 +15,17 @@ use gudea_storage::memory::MemoryKv;
 use gudea_storage::webstorage::{StorageArea, WebStorage, WebStorageError};
 use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::rc::Rc;
 
 /// Hidden data property used to associate an element JS object with its arena
 /// id (the token is looked up in [`Host::element_tokens`]).
 const NODE_TOKEN_KEY: &str = "\u{0}gudea_node";
+
+/// Hidden data property associating a JS event object (or a per-listener event
+/// snapshot) with the shared [`EventState`] it reads and mutates.
+const EVENT_STATE_KEY: &str = "\u{0}gudea_event";
 
 /// Document URL used when a [`Runtime`] is created without an explicit URL.
 /// Its origin (`http://localhost`) is also the fallback for malformed URLs.
@@ -85,6 +89,9 @@ struct Timer {
     seq: u64,
     callback: Value,
     args: Vec<Value>,
+    /// `None` for a one-shot timeout; `Some(period_ms)` for an interval that
+    /// is re-armed (at the original due time + period) each time it fires.
+    interval: Option<f64>,
 }
 
 #[derive(Default)]
@@ -92,6 +99,36 @@ struct TimerQueue {
     next_id: u64,
     next_seq: u64,
     timers: Vec<Timer>,
+}
+
+/// Mutable state shared by an event object, every per-listener event snapshot
+/// and the dispatch that owns them. This is the bridge that lets a JS
+/// `preventDefault()` call (replayed after the arena borrow is released)
+/// influence the boolean returned by `dispatchEvent`.
+#[derive(Clone)]
+struct EventStateRef(Rc<RefCell<EventState>>, u64);
+
+struct EventState {
+    event_type: String,
+    bubbles: bool,
+    cancelable: bool,
+    detail: Value,
+    default_prevented: bool,
+}
+
+impl EventState {
+    fn new(event_type: String, bubbles: bool, cancelable: bool, detail: Value) -> EventStateRef {
+        EventStateRef(
+            Rc::new(RefCell::new(EventState {
+                event_type,
+                bubbles,
+                cancelable,
+                detail,
+                default_prevented: false,
+            })),
+            0,
+        )
+    }
 }
 
 /// One JS listener invocation, replayed after the DOM borrow is released.
@@ -184,9 +221,20 @@ pub(crate) struct Host {
     next_token: Cell<u64>,
     /// Buffer used by the currently running event dispatch (if any).
     current_pending: RefCell<Option<Rc<RefCell<Vec<PendingInvoke>>>>>,
+    /// Shared cancel/detail state of the currently running event dispatch.
+    /// The listener closure reads it so every listener snapshot is linked to
+    /// the same `preventDefault` / `detail` state as the dispatched event.
+    current_event_state: RefCell<Option<EventStateRef>>,
     /// (node, event type, JS callback) → engine listener id, for
     /// `removeEventListener`.
     listener_ids: RefCell<Vec<ListenerRegistration>>,
+    /// Hidden token → shared event state, for JS `Event`/`CustomEvent` objects.
+    event_states: RefCell<HashMap<u64, EventStateRef>>,
+    next_event_token: Cell<u64>,
+    /// Ids cancelled by `clearTimeout`/`clearInterval` during the current
+    /// pump. Checked before each callback so a clear from one callback can
+    /// suppress a later callback in the same pump.
+    cancelled: RefCell<HashSet<u64>>,
 }
 
 pub(crate) type HostRef = Rc<Host>;
@@ -211,8 +259,22 @@ impl Host {
             element_values: RefCell::new(HashMap::new()),
             next_token: Cell::new(1),
             current_pending: RefCell::new(None),
+            current_event_state: RefCell::new(None),
             listener_ids: RefCell::new(Vec::new()),
+            event_states: RefCell::new(HashMap::new()),
+            next_event_token: Cell::new(1),
+            cancelled: RefCell::new(HashSet::new()),
         })
+    }
+
+    /// Assign a stable hidden token to a fresh event state so JS can pass it
+    /// back to `dispatchEvent` (including per-listener snapshots).
+    fn register_event_state(&self, mut state: EventStateRef) -> EventStateRef {
+        let token = self.next_event_token.get();
+        self.next_event_token.set(token + 1);
+        state.1 = token;
+        self.event_states.borrow_mut().insert(token, state.clone());
+        state
     }
 }
 
@@ -294,6 +356,19 @@ fn arg_string(args: &[Value], index: usize, name: &str) -> Result<String, JsErro
     args.get(index)
         .ok_or_else(|| type_error(format!("{name} requires an argument")))?
         .to_js_string()
+}
+
+/// Read a property from a plain JS init object (own properties and prototype
+/// chain). Missing properties yield `undefined` rather than an error, which is
+/// what the `EventInit` / `CustomEventInit` dictionary defaults need.
+fn get_prop(value: &Value, key: &str) -> Value {
+    match find_property_raw(value, key) {
+        Some(Property::Data(v)) => v,
+        Some(Property::Accessor {
+            getter: Some(g), ..
+        }) => call_raw(&g, value.clone(), vec![]).unwrap_or(Value::Undefined),
+        _ => Value::Undefined,
+    }
 }
 
 /// The tuple origin that scopes both Web Storage areas.
@@ -462,6 +537,106 @@ fn parse_fragment(host: &HostRef, target: NodeId, html: &str) -> Result<(), JsEr
         adopt_node(&mut dst, src, child, target)?;
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// NodeList-like query results
+// ---------------------------------------------------------------------------
+
+/// Build one immutable, snapshot NodeList from matched arena ids.
+///
+/// The result is an ordinary JS object (not an `Array`, so `Array.isArray`
+/// stays false) that exposes DOM's array-like surface: a numeric `length`,
+/// canonical-index elements in the engine's index slot, `item(i)` and
+/// `forEach(callback, thisArg)`. The elements are the interned element values
+/// from [`element_value`], so `list[0] === document.getElementById(...)` and
+/// repeated reads of `list[0]` are reference-identical. Each query call builds
+/// a fresh NodeList object; a stored list keeps the identity and the snapshot
+/// it was created with.
+fn make_node_list(host: &HostRef, ids: Vec<NodeId>) -> Value {
+    let obj = JsObject::ordinary(None);
+    let index_values: Vec<Value> = ids.iter().map(|&id| element_value(host, id)).collect();
+    let length = index_values.len();
+
+    let for_each = native("NodeList.forEach", move |this, args| {
+        let list = match this {
+            Some(Value::Object(o)) => o.clone(),
+            _ => return Err(type_error("NodeList.forEach called with a non-object this")),
+        };
+        let callback = args
+            .first()
+            .cloned()
+            .ok_or_else(|| type_error("NodeList.forEach requires a callback"))?;
+        if !callback.is_callable() {
+            return Err(type_error("NodeList.forEach callback must be callable"));
+        }
+        let this_arg = args.get(1).cloned().unwrap_or(Value::Undefined);
+        let len = list.borrow().elements.len();
+        for i in 0..len {
+            let item = list.borrow().elements.get(i).cloned().flatten();
+            if let Some(item) = item {
+                call_raw(
+                    &callback,
+                    this_arg.clone(),
+                    vec![item, Value::Number(i as f64), Value::Object(list.clone())],
+                )?;
+            }
+        }
+        Ok(Value::Undefined)
+    });
+
+    let item = native("NodeList.item", move |this, args| {
+        let list = match this {
+            Some(Value::Object(o)) => o.clone(),
+            _ => return Err(type_error("NodeList.item called with a non-object this")),
+        };
+        let index = match args.first() {
+            Some(v) => v.to_number()?,
+            None => return Ok(Value::Null),
+        };
+        if index.is_nan() || index < 0.0 || index.fract() != 0.0 {
+            return Ok(Value::Null);
+        }
+        let found = list
+            .borrow()
+            .elements
+            .get(index as usize)
+            .cloned()
+            .flatten()
+            .unwrap_or(Value::Null);
+        Ok(found)
+    });
+
+    {
+        let mut guard = obj.borrow_mut();
+        guard.elements = index_values.into_iter().map(Some).collect();
+        set_data(&mut guard, "length", Value::Number(length as f64));
+        set_data(&mut guard, "forEach", for_each);
+        set_data(&mut guard, "item", item);
+    }
+    Value::Object(obj)
+}
+
+/// All element nodes matching a class-token query, in tree order. Multiple
+/// whitespace-separated tokens must all be present (DOM `getElementsByClassName`).
+fn by_class_names(doc: &Document, names: &str) -> Vec<NodeId> {
+    let tokens: Vec<&str> = names.split_whitespace().collect();
+    if tokens.is_empty() {
+        return Vec::new();
+    }
+    doc.walk(doc.root())
+        .filter(|&id| tokens.iter().all(|token| doc.has_class(id, token)))
+        .collect()
+}
+
+/// All element nodes with a given tag name, in tree order.
+fn by_tag_name(doc: &Document, tag: &str) -> Vec<NodeId> {
+    doc.walk(doc.root())
+        .filter(|&id| {
+            doc.tag_name(id)
+                .is_some_and(|t| tag == "*" || t.eq_ignore_ascii_case(tag))
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -668,7 +843,17 @@ fn install_element_members(value: &Value, host: &HostRef) {
             &event_type,
             ListenerOptions::new(),
             move |ctx| {
-                let event_value = make_event_value(&host_for_closure, ctx.event());
+                let active = host_for_closure.current_event_state.borrow().clone();
+                let state = match active {
+                    Some(state) => state,
+                    None => host_for_closure.register_event_state(EventState::new(
+                        ctx.event().event_type().to_string(),
+                        ctx.event().bubbles(),
+                        ctx.event().cancelable(),
+                        Value::Null,
+                    )),
+                };
+                let event_value = make_event_value(&host_for_closure, ctx.event(), &state);
                 if let Some(buffer) = host_for_closure.current_pending.borrow().as_ref() {
                     buffer.borrow_mut().push(PendingInvoke {
                         callback: cb_for_closure.clone(),
@@ -769,6 +954,61 @@ fn install_element_members(value: &Value, host: &HostRef) {
         Ok(element_value(&insert_host, child))
     });
 
+    let remove_host = host.clone();
+    let remove_self = native("remove", move |this, _| {
+        let id = this_token(this, &remove_host)?;
+        let parent = { remove_host.doc.borrow().parent(id) };
+        if let Some(parent) = parent {
+            remove_host
+                .doc
+                .borrow_mut()
+                .remove_child(parent, id)
+                .map_err(dom_error)?;
+        }
+        Ok(Value::Undefined)
+    });
+
+    let children_host = host.clone();
+    let children_get = native("get children", move |this, _| {
+        let id = this_token(this, &children_host)?;
+        let ids: Vec<NodeId> = {
+            let doc = children_host.doc.borrow();
+            doc.children(id)
+                .iter()
+                .copied()
+                .filter(|&child| doc.tag_name(child).is_some())
+                .collect()
+        };
+        Ok(make_node_list(&children_host, ids))
+    });
+
+    let parent_host = host.clone();
+    let parent_element_get = native("get parentElement", move |this, _| {
+        let id = this_token(this, &parent_host)?;
+        let doc = parent_host.doc.borrow();
+        Ok(match doc.parent(id) {
+            Some(parent) if doc.tag_name(parent).is_some() => element_value(&parent_host, parent),
+            _ => Value::Null,
+        })
+    });
+
+    let dispatch_host = host.clone();
+    let dispatch_event = native("dispatchEvent", move |this, args| {
+        let target = this_token(this, &dispatch_host)?;
+        let event_value = args
+            .first()
+            .ok_or_else(|| type_error("dispatchEvent requires an event object"))?;
+        let state = event_state_of(Some(event_value), &dispatch_host)?;
+        let (event_type, bubbles) = {
+            let s = state.0.borrow();
+            (s.event_type.clone(), s.bubbles)
+        };
+        dispatch_impl(&dispatch_host, target, &event_type, bubbles, &state)
+            .map_err(|e| type_error(e.to_string()))?;
+        let prevented = state.0.borrow().default_prevented;
+        Ok(Value::Bool(!prevented))
+    });
+
     if let Value::Object(o) = value {
         let mut guard = o.borrow_mut();
         let token = match guard.props.get(NODE_TOKEN_KEY) {
@@ -787,11 +1027,112 @@ fn install_element_members(value: &Value, host: &HostRef) {
         set_data(&mut guard, "appendChild", append_child);
         set_data(&mut guard, "removeChild", remove_child);
         set_data(&mut guard, "insertBefore", insert_before);
+        set_data(&mut guard, "remove", remove_self);
+        set_accessor(&mut guard, "children", Some(children_get), None);
+        set_accessor(&mut guard, "parentElement", Some(parent_element_get), None);
+        set_data(&mut guard, "dispatchEvent", dispatch_event);
         set_data(&mut guard, "classList", make_class_list_value(host, token));
     }
 }
 
-fn make_event_value(host: &HostRef, event: &Event) -> Value {
+/// Resolve the shared state hidden inside a JS event object or listener
+/// snapshot. Non-event objects and primitives are rejected.
+fn event_state_of(value: Option<&Value>, host: &HostRef) -> Result<EventStateRef, JsError> {
+    let obj = match value {
+        Some(Value::Object(o)) => o,
+        _ => return Err(type_error("dispatchEvent requires an Event object")),
+    };
+    let token = {
+        let guard = obj.borrow();
+        match guard.props.get(EVENT_STATE_KEY) {
+            Some(Property::Data(Value::Number(n))) => *n,
+            _ => return Err(type_error("dispatchEvent requires an Event object")),
+        }
+    };
+    host.event_states
+        .borrow()
+        .get(&(token as u64))
+        .cloned()
+        .ok_or_else(|| type_error("event no longer exists"))
+}
+
+/// Install the cancel/detail surface shared by an event object and all of its
+/// per-listener snapshots. `preventDefault` mutates the shared state; the
+/// `defaultPrevented` and `detail` accessors read it at access time.
+fn install_event_members(value: &Value, state: &EventStateRef) {
+    let state_for_prevent = state.clone();
+    let prevent_default = native("Event.preventDefault", move |_, _| {
+        let mut s = state_for_prevent.0.borrow_mut();
+        if s.cancelable {
+            s.default_prevented = true;
+        }
+        Ok(Value::Undefined)
+    });
+    // Documented best-effort no-ops: listener replay happens after the arena
+    // dispatch has already selected every listener, so propagation flags set
+    // from JavaScript cannot change the run.
+    let stop_propagation = native("Event.stopPropagation", move |_, _| Ok(Value::Undefined));
+    let stop_immediate = native("Event.stopImmediatePropagation", move |_, _| {
+        Ok(Value::Undefined)
+    });
+
+    let state_for_prevented = state.clone();
+    let prevented_get = native("get defaultPrevented", move |_, _| {
+        Ok(Value::Bool(
+            state_for_prevented.0.borrow().default_prevented,
+        ))
+    });
+    let state_for_detail = state.clone();
+    let detail_get = native("get detail", move |_, _| {
+        Ok(state_for_detail.0.borrow().detail.clone())
+    });
+    let state_for_cancelable = state.clone();
+    let cancelable_get = native("get cancelable", move |_, _| {
+        Ok(Value::Bool(state_for_cancelable.0.borrow().cancelable))
+    });
+
+    if let Value::Object(o) = value {
+        let emitted_type;
+        let bubbles;
+        {
+            let s = state.0.borrow();
+            emitted_type = Value::str(s.event_type.clone());
+            bubbles = Value::Bool(s.bubbles);
+        }
+        let mut guard = o.borrow_mut();
+        set_data(&mut guard, "type", emitted_type);
+        set_data(&mut guard, "bubbles", bubbles);
+        set_accessor(&mut guard, "cancelable", Some(cancelable_get), None);
+        set_accessor(&mut guard, "defaultPrevented", Some(prevented_get), None);
+        set_accessor(&mut guard, "detail", Some(detail_get), None);
+        set_data(&mut guard, "preventDefault", prevent_default);
+        set_data(&mut guard, "stopPropagation", stop_propagation);
+        set_data(&mut guard, "stopImmediatePropagation", stop_immediate);
+    }
+}
+
+/// Build a JS `Event` / `CustomEvent` object from a dictionary. `detail` is
+/// `null` for plain Events and the supplied JS value for CustomEvents.
+fn make_event_object(host: &HostRef, event_type: String, init: &Value, detail: Value) -> Value {
+    let bubbles = get_prop(init, "bubbles").to_boolean();
+    let cancelable = get_prop(init, "cancelable").to_boolean();
+    let state = host.register_event_state(EventState::new(event_type, bubbles, cancelable, detail));
+    let token = state.1;
+    let obj = JsObject::ordinary(None);
+    let value = Value::Object(obj.clone());
+    install_event_members(&value, &state);
+    {
+        let mut guard = obj.borrow_mut();
+        set_data(&mut guard, EVENT_STATE_KEY, Value::Number(token as f64));
+    }
+    value
+}
+
+/// Build the per-listener event snapshot for a dispatch. `type`,
+/// `target`, `currentTarget` and `phase` are captured from the engine event;
+/// `cancelable`, `defaultPrevented`, `detail` and `preventDefault` are backed
+/// by the dispatch's shared [`EventState`].
+fn make_event_value(host: &HostRef, event: &Event, state: &EventStateRef) -> Value {
     let obj = JsObject::ordinary(None);
     let target = event
         .target()
@@ -807,14 +1148,20 @@ fn make_event_value(host: &HostRef, event: &Event) -> Value {
         gudea_dom::EventPhase::AtTarget => "at-target",
         gudea_dom::EventPhase::Bubbling => "bubbling",
     });
-    let mut guard = obj.borrow_mut();
-    set_data(&mut guard, "type", Value::str(event.event_type()));
-    set_data(&mut guard, "target", target);
-    set_data(&mut guard, "currentTarget", current_target);
-    set_data(&mut guard, "bubbles", Value::Bool(event.bubbles()));
-    set_data(&mut guard, "phase", phase);
-    drop(guard);
-    Value::Object(obj)
+    let value = Value::Object(obj);
+    // Install shared cancel/detail state first; the snapshot then overwrites
+    // the per-invocation fields (type/target/currentTarget/bubbles/phase).
+    install_event_members(&value, state);
+    if let Value::Object(o) = &value {
+        let mut guard = o.borrow_mut();
+        set_data(&mut guard, "type", Value::str(event.event_type()));
+        set_data(&mut guard, "target", target);
+        set_data(&mut guard, "currentTarget", current_target);
+        set_data(&mut guard, "bubbles", Value::Bool(event.bubbles()));
+        set_data(&mut guard, "phase", phase);
+        set_data(&mut guard, EVENT_STATE_KEY, Value::Number(state.1 as f64));
+    }
+    value
 }
 
 // ---------------------------------------------------------------------------
@@ -1015,10 +1362,14 @@ fn make_storage_value(host: &HostRef, area: StorageArea) -> Value {
 // document / console / timer / window globals
 // ---------------------------------------------------------------------------
 
-/// (document, console, setTimeout, clearTimeout, dispatchEvent, window,
-///  fetchText, fetchStatus, encodeURIComponent, decodeURIComponent,
-///  localStorage, sessionStorage)
+/// (document, console, setTimeout, clearTimeout, setInterval, clearInterval,
+///  Event, CustomEvent, dispatchEvent, window, fetchText, fetchStatus,
+///  encodeURIComponent, decodeURIComponent, localStorage, sessionStorage)
 type HostGlobals = (
+    Value,
+    Value,
+    Value,
+    Value,
     Value,
     Value,
     Value,
@@ -1075,6 +1426,40 @@ fn document_value(host: &HostRef) -> HostGlobals {
             Some(id) => element_value(&query_host, id),
             None => Value::Null,
         })
+    });
+
+    let query_all_host = host.clone();
+    let query_all = native("querySelectorAll", move |_, args| {
+        let selector = arg_string(args, 0, "querySelectorAll")?;
+        let list = parse_selectors(&selector)
+            .map_err(|_| type_error(format!("invalid selector: {selector}")))?;
+        let ids: Vec<NodeId> = {
+            let doc = query_all_host.doc.borrow();
+            doc.walk(doc.root())
+                .filter(|&id| gudea_engine::matching::matches_selector_list(&doc, id, &list))
+                .collect()
+        };
+        Ok(make_node_list(&query_all_host, ids))
+    });
+
+    let by_class_host = host.clone();
+    let get_by_class = native("getElementsByClassName", move |_, args| {
+        let names = arg_string(args, 0, "getElementsByClassName")?;
+        let ids: Vec<NodeId> = {
+            let doc = by_class_host.doc.borrow();
+            by_class_names(&doc, &names)
+        };
+        Ok(make_node_list(&by_class_host, ids))
+    });
+
+    let by_tag_host = host.clone();
+    let get_by_tag = native("getElementsByTagName", move |_, args| {
+        let tag = arg_string(args, 0, "getElementsByTagName")?;
+        let ids: Vec<NodeId> = {
+            let doc = by_tag_host.doc.borrow();
+            by_tag_name(&doc, &tag)
+        };
+        Ok(make_node_list(&by_tag_host, ids))
     });
 
     let body_host = host.clone();
@@ -1170,27 +1555,135 @@ fn document_value(host: &HostRef) -> HostGlobals {
             seq,
             callback: callback.clone(),
             args: extra,
+            interval: None,
         });
         Ok(Value::Number(id as f64))
     });
+
+    // Both clear functions share one id space and the same cancellation path,
+    // as in the browser (`clearTimeout` and `clearInterval` are interchangeable).
+    fn clear_timer(host: &HostRef, id: u64) {
+        let mut queue = host.timers.borrow_mut();
+        let existed = queue.timers.iter().any(|t| t.id == id);
+        queue.timers.retain(|t| t.id != id);
+        drop(queue);
+        if existed {
+            host.cancelled.borrow_mut().insert(id);
+        }
+    }
+
     let clear_timeout_host = host.clone();
     let clear_timeout = native("clearTimeout", move |_, args| {
         if let Some(id_value) = args.first() {
-            let id = id_value.to_number()? as u64;
-            let mut queue = clear_timeout_host.timers.borrow_mut();
-            queue.timers.retain(|t| t.id != id);
+            clear_timer(&clear_timeout_host, id_value.to_number()? as u64);
         }
         Ok(Value::Undefined)
+    });
+
+    let set_interval_host = host.clone();
+    let set_interval = native("setInterval", move |_, args| {
+        let callback = args
+            .get(0)
+            .ok_or_else(|| type_error("setInterval requires a callback"))?;
+        if !callback.is_callable() {
+            return Err(type_error("setInterval callback must be callable"));
+        }
+        let period = match args.get(1) {
+            Some(v) => v.to_number()?,
+            None => 0.0,
+        };
+        let period = if period.is_nan() || period < 0.0 {
+            0.0
+        } else {
+            period
+        };
+        let extra = if args.len() > 2 {
+            args[2..].to_vec()
+        } else {
+            Vec::new()
+        };
+        let mut queue = set_interval_host.timers.borrow_mut();
+        let id = queue.next_id;
+        queue.next_id += 1;
+        let seq = queue.next_seq;
+        queue.next_seq += 1;
+        queue.timers.push(Timer {
+            id,
+            due: set_interval_host.now_ms.get() + period,
+            seq,
+            callback: callback.clone(),
+            args: extra,
+            interval: Some(period),
+        });
+        Ok(Value::Number(id as f64))
+    });
+    let clear_interval_host = host.clone();
+    let clear_interval = native("clearInterval", move |_, args| {
+        if let Some(id_value) = args.first() {
+            clear_timer(&clear_interval_host, id_value.to_number()? as u64);
+        }
+        Ok(Value::Undefined)
+    });
+
+    let event_host = host.clone();
+    let event_ctor = native("Event", move |_, args| {
+        let event_type = arg_string(args, 0, "Event")?;
+        let init = args.get(1).cloned().unwrap_or(Value::Undefined);
+        Ok(make_event_object(
+            &event_host,
+            event_type,
+            &init,
+            Value::Null,
+        ))
+    });
+
+    let custom_event_host = host.clone();
+    let custom_event_ctor = native("CustomEvent", move |_, args| {
+        let event_type = arg_string(args, 0, "CustomEvent")?;
+        let init = args.get(1).cloned().unwrap_or(Value::Undefined);
+        // DOM default: a missing `detail` dictionary member is `null`, while
+        // an explicit `detail: undefined` remains `undefined`.
+        let detail = match find_property_raw(&init, "detail") {
+            Some(Property::Data(v)) => v,
+            Some(Property::Accessor {
+                getter: Some(g), ..
+            }) => call_raw(&g, init.clone(), vec![]).unwrap_or(Value::Null),
+            _ => Value::Null,
+        };
+        Ok(make_event_object(
+            &custom_event_host,
+            event_type,
+            &init,
+            detail,
+        ))
     });
 
     let dispatch_host = host.clone();
     let dispatch = native("dispatchEvent", move |_, args| {
         let target = this_token(args.first().cloned(), &dispatch_host)?;
+        // Standard-ish form: `dispatchEvent(target, eventObject)` returns the
+        // `!defaultPrevented` boolean. The legacy string form is kept for
+        // backwards compatibility and also returns a boolean now.
+        if let Some(candidate) = args.get(1) {
+            if let Value::Object(_) = candidate {
+                let state = event_state_of(Some(candidate), &dispatch_host)?;
+                let (event_type, bubbles) = {
+                    let s = state.0.borrow();
+                    (s.event_type.clone(), s.bubbles)
+                };
+                dispatch_impl(&dispatch_host, target, &event_type, bubbles, &state)
+                    .map_err(|e| type_error(e.to_string()))?;
+                let prevented = state.0.borrow().default_prevented;
+                return Ok(Value::Bool(!prevented));
+            }
+        }
         let event_type = arg_string(args, 1, "dispatchEvent")?;
         let bubbles = args.get(2).map(|v| v.to_boolean()).unwrap_or(false);
-        let count = dispatch_impl(&dispatch_host, target, &event_type, bubbles)
+        let state = EventState::new(event_type.clone(), bubbles, true, Value::Null);
+        dispatch_impl(&dispatch_host, target, &event_type, bubbles, &state)
             .map_err(|e| type_error(e.to_string()))?;
-        Ok(Value::Number(count as f64))
+        let prevented = state.0.borrow().default_prevented;
+        Ok(Value::Bool(!prevented))
     });
 
     let (fetch_text, fetch_status) = make_fetch_globals(host);
@@ -1206,6 +1699,10 @@ fn document_value(host: &HostRef) -> HostGlobals {
         set_data(&mut guard, "console", Value::Object(console.clone()));
         set_data(&mut guard, "setTimeout", set_timeout.clone());
         set_data(&mut guard, "clearTimeout", clear_timeout.clone());
+        set_data(&mut guard, "setInterval", set_interval.clone());
+        set_data(&mut guard, "clearInterval", clear_interval.clone());
+        set_data(&mut guard, "Event", event_ctor.clone());
+        set_data(&mut guard, "CustomEvent", custom_event_ctor.clone());
         set_data(&mut guard, "dispatchEvent", dispatch.clone());
         set_data(&mut guard, "fetchText", fetch_text.clone());
         set_data(&mut guard, "fetchStatus", fetch_status.clone());
@@ -1229,6 +1726,9 @@ fn document_value(host: &HostRef) -> HostGlobals {
         set_data(&mut guard, "createElement", create_element);
         set_data(&mut guard, "getElementById", get_by_id);
         set_data(&mut guard, "querySelector", query);
+        set_data(&mut guard, "querySelectorAll", query_all);
+        set_data(&mut guard, "getElementsByClassName", get_by_class);
+        set_data(&mut guard, "getElementsByTagName", get_by_tag);
         set_accessor(&mut guard, "body", Some(body_get), None);
         set_accessor(&mut guard, "title", Some(title_get), Some(title_set));
     }
@@ -1238,6 +1738,10 @@ fn document_value(host: &HostRef) -> HostGlobals {
         Value::Object(console),
         set_timeout,
         clear_timeout,
+        set_interval,
+        clear_interval,
+        event_ctor,
+        custom_event_ctor,
         dispatch,
         Value::Object(window),
         fetch_text,
@@ -1254,24 +1758,33 @@ fn dispatch_impl(
     target: NodeId,
     event_type: &str,
     bubbles: bool,
+    state: &EventStateRef,
 ) -> Result<usize, WebApiError> {
+    let state = if state.1 == 0 {
+        host.register_event_state(state.clone())
+    } else {
+        state.clone()
+    };
     let pending: Rc<RefCell<Vec<PendingInvoke>>> = Rc::new(RefCell::new(Vec::new()));
     *host.current_pending.borrow_mut() = Some(pending.clone());
+    *host.current_event_state.borrow_mut() = Some(state.clone());
 
     let dispatch_result = {
         let doc = host.doc.borrow();
         let mut events = host.events.borrow_mut();
+        let cancelable = state.0.borrow().cancelable;
         let mut event = Event::new(
             event_type,
             EventInit {
                 bubbles,
-                cancelable: false,
+                cancelable,
             },
         );
         events.dispatch(&doc, &mut event, target)
     };
 
     *host.current_pending.borrow_mut() = None;
+    *host.current_event_state.borrow_mut() = None;
     dispatch_result?;
 
     // Replay JS callbacks only after the arena borrow has been released, so a
@@ -1369,6 +1882,10 @@ impl Runtime {
             console,
             set_timeout,
             clear_timeout,
+            set_interval,
+            clear_interval,
+            event_ctor,
+            custom_event_ctor,
             dispatch,
             window,
             fetch_text,
@@ -1383,6 +1900,10 @@ impl Runtime {
             ("console".to_string(), console),
             ("setTimeout".to_string(), set_timeout),
             ("clearTimeout".to_string(), clear_timeout),
+            ("setInterval".to_string(), set_interval),
+            ("clearInterval".to_string(), clear_interval),
+            ("Event".to_string(), event_ctor),
+            ("CustomEvent".to_string(), custom_event_ctor),
             ("dispatchEvent".to_string(), dispatch),
             ("window".to_string(), window),
             ("fetchText".to_string(), fetch_text),
@@ -1486,14 +2007,42 @@ impl Runtime {
             });
             let fired: Vec<u64> = due.iter().map(|t| t.id).collect();
             queue.timers.retain(|t| !fired.contains(&t.id));
+            // Re-arm intervals *before* invoking callbacks. This gives the
+            // re-armed firing a fresh sequence number (so it is ordered
+            // against timeouts scheduled during callbacks) and means
+            // `clearInterval(id)` from a callback cancels the next firing by
+            // removing the re-armed entry with the same id.
+            let mut rearmed = Vec::new();
+            for timer in &due {
+                if let Some(period) = timer.interval {
+                    let seq = queue.next_seq;
+                    queue.next_seq += 1;
+                    rearmed.push(Timer {
+                        id: timer.id,
+                        due: timer.due + period,
+                        seq,
+                        callback: timer.callback.clone(),
+                        args: timer.args.clone(),
+                        interval: timer.interval,
+                    });
+                }
+            }
+            queue.timers.extend(rearmed);
             due
         };
-        let count = due.len();
+        let mut count = 0;
         for timer in due {
+            // A clear from an earlier callback in this pump suppresses any
+            // later firing of the same id that was already snapshotted above.
+            if self.host.cancelled.borrow().contains(&timer.id) {
+                continue;
+            }
             // A callback error must not abort the remaining timers; callbacks
             // are plain JS functions whose errors are observable via eval.
             let _ = call_raw(&timer.callback, Value::Undefined, timer.args);
+            count += 1;
         }
+        self.host.cancelled.borrow_mut().clear();
         count
     }
 
@@ -1506,7 +2055,8 @@ impl Runtime {
         event_type: &str,
         bubbles: bool,
     ) -> Result<usize, WebApiError> {
-        dispatch_impl(&self.host, target, event_type, bubbles)
+        let state = EventState::new(event_type.to_string(), bubbles, true, Value::Null);
+        dispatch_impl(&self.host, target, event_type, bubbles, &state)
     }
 
     /// Number of registered DOM listeners (all nodes, all event types).

@@ -7,6 +7,25 @@ number appears here without a live measurement behind it; see
 feature matrix and [documentation/benchmarks.md](documentation/benchmarks.md)
 for how measurements are produced.
 
+## Wave 12 (10 parallel squads + oracle reconciliation)
+
+- DOM: mutation observers, ranges, passive listeners and element collections.
+- HTML: table-family insertion modes with implied `tbody`/`tr` and foster
+  parenting; table oracles reconciled with WHATWG.
+- CSS: `calc()/min()/max()/clamp()` ASTs, `:is/:where/:not/:nth-*`, `@supports`.
+- Style: math evaluation and transition/animation spec data.
+- Layout: min/max constraints, flex `order`/`align-content`/`space-evenly`.
+- Renderer: gradients, box shadows and affine transforms in display lists.
+- JS: JSON, `Function.call/apply`, error prototypes, regex string methods.
+- Web APIs: intervals, `Event`/`CustomEvent`, NodeLists, element helpers.
+- Network: `Vary` variants, shared directives, opt-in heuristics and cache
+  persistence.
+- Privacy: regex network rules, `$removeparam`/`$replace`, `:has()`/has-text.
+
+Verification: 2346 tests passed, 0 failed; conformance 78 files / 324
+scenarios / 323 verified / 1 allowlisted / 0 failing / 0 pending;
+`cargo deny check` and `cargo audit` clean.
+
 ## Wave 11
 
 - First-party RegExp engine in `gudea-javascript`: literals, `test`/`exec`,

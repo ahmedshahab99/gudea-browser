@@ -21,14 +21,36 @@
 //! filtering, then use the same straight-alpha src-over arithmetic as rects
 //! (with `opacity`), clipped by the current clip stack and confined to layers.
 //!
+//! ## Paint effects
+//! * **Gradients** ([`Canvas::fill_gradient`]): linear/radial parameter is
+//!   computed from each pixel's centre and the stop list is sampled with
+//!   **sRGB-space (gamma-encoded) channel interpolation**. This is a
+//!   documented limitation: it is neither linear-light nor premultiplied-sRGB
+//!   interpolation as CSS specifies, but it is deterministic.
+//! * **Box shadows** ([`Canvas::draw_shadow`]): the shadow rect (expanded by
+//!   `spread`, moved by `offset`) is rasterized to an alpha mask, blurred with
+//!   a **separable box blur** (one horizontal and one vertical integer
+//!   sliding-window average, half-up rounding, clamped edges), then
+//!   composited in the shadow colour. Box blur is a deterministic
+//!   approximation of a Gaussian, not a true Gaussian.
+//! * **Transforms** ([`crate::Transform`], [`Rasterizer::execute`]): a
+//!   depth-bounded [`MAX_TRANSFORM_STACK`] of affine transforms maps local
+//!   geometry to device space. Drawing inverse-maps each device pixel centre
+//!   to local coordinates (via [`Transform::map_point_inverse`]) so rotation
+//!   and scale need no polygon fill. The same inverse is the groundwork for
+//!   future hit-testing; no hit-testing exists yet. Clip rects are
+//!   device-space and are not transformed.
+//!
 //! **Implemented and tested** (see `src/tests/`): everything above.
-//! **Planned**: antialiasing, gamma-correct blending, subpixel text,
-//! transforms, gradients, GPU back end.
+//! **Planned**: antialiasing, gamma-correct blending/interpolation, subpixel
+//! text, true Gaussian shadows, GPU back end.
 
 use gudea_engine::style::Color;
 use gudea_layout::Rect;
 
-use crate::display_list::{DisplayList, ImageFilter};
+use crate::display_list::{
+    ColorStop, DisplayList, Gradient, ImageFilter, LinearGradient, RadialGradient, Transform,
+};
 use crate::font;
 use crate::image::RgbaImage;
 
@@ -82,6 +104,153 @@ fn pixel_bounds(
     let (xa, xb) = idx(x0, x1, width);
     let (ya, yb) = idx(y0, y1, height);
     (xa, ya, xb, yb)
+}
+
+/// Intersects a pixel-index rectangle with an optional device-space clip,
+/// both already clamped to the canvas by [`pixel_bounds`].
+fn intersect_pixel_bounds(
+    base: (usize, usize, usize, usize),
+    clip: Option<Rect>,
+    width: usize,
+    height: usize,
+) -> (usize, usize, usize, usize) {
+    match clip {
+        None => base,
+        Some(c) => {
+            let cb = pixel_bounds(c.x, c.y, c.right(), c.bottom(), width, height);
+            (
+                base.0.max(cb.0),
+                base.1.max(cb.1),
+                base.2.min(cb.2),
+                base.3.min(cb.3),
+            )
+        }
+    }
+}
+
+/// Sorts gradient stops by offset (stable) and clamps each offset into
+/// `[0, 1]`. Computed once per draw command, not per pixel.
+fn normalized_stops(stops: &[ColorStop]) -> Vec<ColorStop> {
+    let mut v: Vec<ColorStop> = stops
+        .iter()
+        .map(|s| ColorStop {
+            offset: s.offset.clamp(0.0, 1.0),
+            color: s.color,
+        })
+        .collect();
+    v.sort_by(|a, b| {
+        a.offset
+            .partial_cmp(&b.offset)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    v
+}
+
+/// Samples a *normalized* stop list at parameter `t`.
+///
+/// Channels (including alpha) are interpolated in gamma-encoded **sRGB**
+/// space as plain `u8`-scale floats and rounded half away from zero. This is
+/// intentionally not linear-light / premultiplied-sRGB interpolation (the
+/// documented gamma limitation); it keeps output deterministic and easy to
+/// reason about.
+fn sample_stops(stops: &[ColorStop], t: f32) -> Color {
+    if stops.is_empty() {
+        return Color::TRANSPARENT;
+    }
+    let t = (t as f64).clamp(0.0, 1.0);
+    let first = stops[0];
+    if t <= first.offset as f64 {
+        return first.color;
+    }
+    let last_idx = stops.len() - 1;
+    let last = stops[last_idx];
+    if t >= last.offset as f64 {
+        return last.color;
+    }
+    for i in 0..last_idx {
+        let a = stops[i];
+        let b = stops[i + 1];
+        let o0 = a.offset as f64;
+        let o1 = b.offset as f64;
+        if t <= o1 {
+            let f = if o1 <= o0 { 0.0 } else { (t - o0) / (o1 - o0) };
+            let lerp = |x: u8, y: u8| -> u8 {
+                (x as f64 + (y as f64 - x as f64) * f)
+                    .round()
+                    .clamp(0.0, 255.0) as u8
+            };
+            return Color {
+                r: lerp(a.color.r, b.color.r),
+                g: lerp(a.color.g, b.color.g),
+                b: lerp(a.color.b, b.color.b),
+                a: lerp(a.color.a, b.color.a),
+            };
+        }
+    }
+    last.color
+}
+
+/// Gradient parameter for a linear gradient at local point `(x, y)`: the
+/// projection onto the `start → end` line. A degenerate line yields `0.0`
+/// (the first stop's colour).
+fn linear_t(g: &LinearGradient, x: f32, y: f32) -> f32 {
+    let dx = g.end.0 - g.start.0;
+    let dy = g.end.1 - g.start.1;
+    let len2 = dx * dx + dy * dy;
+    if len2 <= 0.0 {
+        return 0.0;
+    }
+    ((x - g.start.0) * dx + (y - g.start.1) * dy) / len2
+}
+
+/// Gradient parameter for a radial gradient: distance from the centre over
+/// `radius`. A non-positive radius yields `0.0` (the first stop's colour).
+fn radial_t(g: &RadialGradient, x: f32, y: f32) -> f32 {
+    if g.radius <= 0.0 {
+        return 0.0;
+    }
+    let dx = x - g.center.0;
+    let dy = y - g.center.1;
+    (((dx * dx + dy * dy) as f64).sqrt() as f32) / g.radius
+}
+
+/// Deterministic separable box blur of the alpha channel: one horizontal
+/// pass and one vertical pass. Each output pixel is the integer average of
+/// the clamped `[p − radius, p + radius]` window, rounded half up. Two
+/// box passes are a cheap, deterministic approximation of a Gaussian blur.
+fn box_blur_alpha(src: &Canvas, radius: usize) -> Canvas {
+    let (w, h) = (src.width, src.height);
+    let mut tmp = Canvas::new(w, h);
+    for y in 0..h {
+        let mut prefix = Vec::with_capacity(w + 1);
+        prefix.push(0u64);
+        for x in 0..w {
+            prefix.push(prefix[x] + src.pixels[(y * w + x) * 4 + 3] as u64);
+        }
+        for x in 0..w {
+            let lo = x.saturating_sub(radius);
+            let hi = (x + radius + 1).min(w);
+            let sum = prefix[hi] - prefix[lo];
+            let count = (hi - lo) as u64;
+            tmp.pixels[(y * w + x) * 4 + 3] = ((sum + count / 2) / count) as u8;
+        }
+    }
+    let mut out = Canvas::new(w, h);
+    for x in 0..w {
+        let mut prefix = Vec::with_capacity(h + 1);
+        prefix.push(0u64);
+        for y in 0..h {
+            prefix.push(prefix[y] + tmp.pixels[(y * w + x) * 4 + 3] as u64);
+        }
+        for y in 0..h {
+            let lo = y.saturating_sub(radius);
+            let hi = (y + radius + 1).min(h);
+            let sum = prefix[hi] - prefix[lo];
+            let count = (hi - lo) as u64;
+            out.pixels[(y * w + x) * 4 + 3] = ((sum + count / 2) / count) as u8;
+        }
+    }
+    out
 }
 
 /// An RGBA32 pixel surface (straight alpha, row-major, 4 bytes/pixel).
@@ -293,6 +462,258 @@ impl Canvas {
             }
         }
     }
+
+    /// Fills the device pixels whose centre inverse-maps inside `local_rect`
+    /// (pixel-centre coverage, half-open rect). `ctm` maps local → device;
+    /// `inv` is its inverse. `clip` is device-space. When `ctm` is identity
+    /// this coincides with [`Self::fill_rect_opacity`].
+    pub fn fill_rect_transformed(
+        &mut self,
+        local_rect: Rect,
+        color: Color,
+        opacity: f64,
+        ctm: Transform,
+        inv: Transform,
+        clip: Option<Rect>,
+    ) {
+        if color.a == 0 || opacity <= 0.0 || local_rect.width <= 0.0 || local_rect.height <= 0.0 {
+            return;
+        }
+        let dev = ctm.map_rect(local_rect);
+        let bounds = pixel_bounds(
+            dev.x,
+            dev.y,
+            dev.right(),
+            dev.bottom(),
+            self.width,
+            self.height,
+        );
+        let (xa, ya, xb, yb) = intersect_pixel_bounds(bounds, clip, self.width, self.height);
+        for y in ya..yb {
+            for x in xa..xb {
+                let (lx, ly) = inv.map_point(x as f32 + 0.5, y as f32 + 0.5);
+                if lx >= local_rect.x
+                    && lx < local_rect.right()
+                    && ly >= local_rect.y
+                    && ly < local_rect.bottom()
+                {
+                    self.blend_at(x, y, color, opacity);
+                }
+            }
+        }
+    }
+
+    /// Fills `rect` with a gradient, inverse-mapping pixel centres to local
+    /// space so the gradient geometry follows the active transform. Stops are
+    /// sorted once; interpolation is in sRGB space (documented limitation).
+    pub fn fill_gradient(
+        &mut self,
+        rect: Rect,
+        gradient: &Gradient,
+        opacity: f64,
+        ctm: Transform,
+        inv: Transform,
+        clip: Option<Rect>,
+    ) {
+        if opacity <= 0.0 || rect.width <= 0.0 || rect.height <= 0.0 {
+            return;
+        }
+        let stops = match gradient {
+            Gradient::Linear(g) => normalized_stops(&g.stops),
+            Gradient::Radial(g) => normalized_stops(&g.stops),
+        };
+        if stops.is_empty() {
+            return;
+        }
+        let dev = ctm.map_rect(rect);
+        let bounds = pixel_bounds(
+            dev.x,
+            dev.y,
+            dev.right(),
+            dev.bottom(),
+            self.width,
+            self.height,
+        );
+        let (xa, ya, xb, yb) = intersect_pixel_bounds(bounds, clip, self.width, self.height);
+        for y in ya..yb {
+            for x in xa..xb {
+                let (lx, ly) = inv.map_point(x as f32 + 0.5, y as f32 + 0.5);
+                if lx < rect.x || lx >= rect.right() || ly < rect.y || ly >= rect.bottom() {
+                    continue;
+                }
+                let t = match gradient {
+                    Gradient::Linear(g) => linear_t(g, lx, ly),
+                    Gradient::Radial(g) => radial_t(g, lx, ly),
+                };
+                let c = sample_stops(&stops, t);
+                if c.a > 0 {
+                    self.blend_at(x, y, c, opacity);
+                }
+            }
+        }
+    }
+
+    /// Draws a box shadow: builds an alpha mask of the spread/offset rect
+    /// (inverse-mapped through `ctm`/`inv`), applies the separable box blur,
+    /// then src-over composites `color` (scaled by its own alpha). `clip` is
+    /// device-space and confines the result.
+    pub fn draw_shadow(
+        &mut self,
+        rect: Rect,
+        offset: (f32, f32),
+        blur: f32,
+        spread: f32,
+        color: Color,
+        ctm: Transform,
+        inv: Transform,
+        clip: Option<Rect>,
+    ) {
+        if color.a == 0 {
+            return;
+        }
+        let shadow_rect = Rect::new(
+            rect.x - spread + offset.0,
+            rect.y - spread + offset.1,
+            rect.width + 2.0 * spread,
+            rect.height + 2.0 * spread,
+        );
+        if shadow_rect.width <= 0.0 || shadow_rect.height <= 0.0 {
+            return;
+        }
+
+        // 1. Rasterize the shadow shape into an opaque white mask.
+        let dev = ctm.map_rect(shadow_rect);
+        let core = pixel_bounds(
+            dev.x,
+            dev.y,
+            dev.right(),
+            dev.bottom(),
+            self.width,
+            self.height,
+        );
+        let mut mask = Canvas::new(self.width, self.height);
+        let (mxa, mya, mxb, myb) = intersect_pixel_bounds(core, clip, self.width, self.height);
+        for y in mya..myb {
+            for x in mxa..mxb {
+                let (lx, ly) = inv.map_point(x as f32 + 0.5, y as f32 + 0.5);
+                if lx >= shadow_rect.x
+                    && lx < shadow_rect.right()
+                    && ly >= shadow_rect.y
+                    && ly < shadow_rect.bottom()
+                {
+                    mask.pixels[(y * self.width + x) * 4 + 3] = 255;
+                }
+            }
+        }
+
+        // 2. Deterministic separable box blur (radius = round(blur / 2)).
+        let radius = if blur.is_finite() && blur > 0.0 {
+            (blur * 0.5).round().max(0.0) as usize
+        } else {
+            0
+        };
+        let blurred = if radius == 0 {
+            mask
+        } else {
+            box_blur_alpha(&mask, radius)
+        };
+
+        // 3. Composite the blurred coverage in `color`. The blur can extend
+        //    beyond the core rect, so scan the core expanded by the radius.
+        let extent = radius as f32 + 1.0;
+        let spread_bounds = pixel_bounds(
+            dev.x - extent,
+            dev.y - extent,
+            dev.right() + extent,
+            dev.bottom() + extent,
+            self.width,
+            self.height,
+        );
+        let (xa, ya, xb, yb) = intersect_pixel_bounds(spread_bounds, clip, self.width, self.height);
+        for y in ya..yb {
+            for x in xa..xb {
+                let a = blurred.pixels[(y * self.width + x) * 4 + 3];
+                if a == 0 {
+                    continue;
+                }
+                let src_a = (a as f64 * color.a as f64 / 255.0)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                let src = Color {
+                    r: color.r,
+                    g: color.g,
+                    b: color.b,
+                    a: src_a,
+                };
+                self.blend_at(x, y, src, 1.0);
+            }
+        }
+    }
+
+    /// Src-over composites an image stretched to `rect`, sampling local
+    /// coordinates obtained by inverse-mapping each device pixel centre.
+    /// Used only while a non-identity transform is active; the identity path
+    /// uses [`Self::draw_image`].
+    pub fn draw_image_transformed(
+        &mut self,
+        rect: Rect,
+        image: &RgbaImage,
+        opacity: f64,
+        filter: ImageFilter,
+        ctm: Transform,
+        inv: Transform,
+        clip: Option<Rect>,
+    ) {
+        let (iw, ih) = image.dimensions();
+        if iw == 0 || ih == 0 || rect.width <= 0.0 || rect.height <= 0.0 || opacity <= 0.0 {
+            return;
+        }
+        let dev = ctm.map_rect(rect);
+        let bounds = pixel_bounds(
+            dev.x,
+            dev.y,
+            dev.right(),
+            dev.bottom(),
+            self.width,
+            self.height,
+        );
+        let (xa, ya, xb, yb) = intersect_pixel_bounds(bounds, clip, self.width, self.height);
+        let (iwf, ihf) = (iw as f64, ih as f64);
+        for y in ya..yb {
+            for x in xa..xb {
+                let (lx, ly) = inv.map_point(x as f32 + 0.5, y as f32 + 0.5);
+                if lx < rect.x || lx >= rect.right() || ly < rect.y || ly >= rect.bottom() {
+                    continue;
+                }
+                let u = (lx as f64 - rect.x as f64) / rect.width as f64 * iwf;
+                let v = (ly as f64 - rect.y as f64) / rect.height as f64 * ihf;
+                let src = match filter {
+                    ImageFilter::Nearest => sample_nearest(image, u, v),
+                    ImageFilter::Bilinear => sample_bilinear(image, u, v),
+                };
+                if src.a > 0 {
+                    self.blend_at(x, y, src, opacity);
+                }
+            }
+        }
+    }
+
+    /// Blends one source color at a device pixel without allocating a
+    /// temporary [`Color`] in the hot loops above.
+    fn blend_at(&mut self, x: usize, y: usize, src: Color, opacity: f64) {
+        let i = (y * self.width + x) * 4;
+        let dst = Color {
+            r: self.pixels[i],
+            g: self.pixels[i + 1],
+            b: self.pixels[i + 2],
+            a: self.pixels[i + 3],
+        };
+        let out = blend(dst, src, opacity);
+        self.pixels[i] = out.r;
+        self.pixels[i + 1] = out.g;
+        self.pixels[i + 2] = out.b;
+        self.pixels[i + 3] = out.a;
+    }
 }
 
 /// Nearest-neighbour sample at continuous coordinates `(u, v)` in source
@@ -359,13 +780,26 @@ fn sample_bilinear(image: &RgbaImage, u: f64, v: f64) -> Color {
 ///   content inside one layer does not double-blend). Nested layers
 ///   multiply their opacities.
 ///
-/// Commands are expected to be balanced; unbalanced clip/layer scopes are
-/// unwound silently at the end of `execute`.
+/// * **transform stack** — `PushTransform` composes onto the current
+///   transform; `PopTransform` restores it. Drawing inverse-maps pixel centres
+///   through the composed transform. To bound work and recursion, pushes past
+///   [`MAX_TRANSFORM_STACK`] are ignored (the stack simply stops growing).
+///   A singular composed transform has no inverse; draw commands issued while
+///   one is active are skipped (documented, never a panic).
+///
+/// Commands are expected to be balanced; unbalanced clip/layer/transform
+/// scopes are unwound silently at the end of `execute`.
 pub struct Rasterizer {
     canvas: Canvas,
     clip_stack: Vec<Rect>,
     layers: Vec<(Canvas, f64)>,
+    transforms: Vec<Transform>,
 }
+
+/// Maximum depth of the transform state stack. Extra `PushTransform` commands
+/// beyond this depth are ignored, bounding both composition work and the
+/// effective recursion of nested transforms.
+pub const MAX_TRANSFORM_STACK: usize = 16;
 
 impl Rasterizer {
     /// A rasterizer over a transparent `width` × `height` canvas.
@@ -374,6 +808,7 @@ impl Rasterizer {
             canvas: Canvas::new(width, height),
             clip_stack: Vec::new(),
             layers: Vec::new(),
+            transforms: Vec::new(),
         }
     }
 
@@ -413,13 +848,35 @@ impl Rasterizer {
         clip
     }
 
+    /// The composed transform mapping local → device coordinates: the
+    /// concatenation of every active transform in push order.
+    fn current_transform(&self) -> Transform {
+        let mut ctm = Transform::IDENTITY;
+        for t in &self.transforms {
+            ctm = ctm.concat(*t);
+        }
+        ctm
+    }
+
+    /// Fills a rect respecting the current transform. The identity fast path
+    /// keeps the original integer-exact behaviour for untransformed lists.
+    fn fill_rect_current(&mut self, rect: Rect, color: Color, opacity: f64, clip: Option<Rect>) {
+        let ctm = self.current_transform();
+        if ctm.is_identity() {
+            self.canvas.fill_rect_opacity(rect, color, opacity, clip);
+        } else if let Some(inv) = ctm.inverse() {
+            self.canvas
+                .fill_rect_transformed(rect, color, opacity, ctm, inv, clip);
+        }
+    }
+
     /// Replays `list` in order onto the canvas.
     pub fn execute(&mut self, list: &DisplayList) {
         for command in list.commands() {
             match command {
                 crate::display_list::DisplayCommand::FillRect { rect, color } => {
                     let clip = self.current_clip();
-                    self.canvas.fill_rect(*rect, *color, clip);
+                    self.fill_rect_current(*rect, *color, 1.0, clip);
                 }
                 crate::display_list::DisplayCommand::DrawBorder {
                     rect,
@@ -446,13 +903,54 @@ impl Rasterizer {
                     filter,
                 } => {
                     let clip = self.current_clip();
-                    self.canvas.draw_image(
-                        *rect,
-                        image,
-                        (*opacity as f64).clamp(0.0, 1.0),
-                        *filter,
-                        clip,
-                    );
+                    let opacity = (*opacity as f64).clamp(0.0, 1.0);
+                    let ctm = self.current_transform();
+                    if ctm.is_identity() {
+                        self.canvas.draw_image(*rect, image, opacity, *filter, clip);
+                    } else if let Some(inv) = ctm.inverse() {
+                        self.canvas
+                            .draw_image_transformed(*rect, image, opacity, *filter, ctm, inv, clip);
+                    }
+                }
+                crate::display_list::DisplayCommand::FillGradient {
+                    rect,
+                    gradient,
+                    opacity,
+                } => {
+                    let clip = self.current_clip();
+                    let ctm = self.current_transform();
+                    if let Some(inv) = ctm.inverse() {
+                        self.canvas.fill_gradient(
+                            *rect,
+                            gradient,
+                            (*opacity as f64).clamp(0.0, 1.0),
+                            ctm,
+                            inv,
+                            clip,
+                        );
+                    }
+                }
+                crate::display_list::DisplayCommand::DrawShadow {
+                    rect,
+                    offset,
+                    blur,
+                    spread,
+                    color,
+                } => {
+                    let clip = self.current_clip();
+                    let ctm = self.current_transform();
+                    if let Some(inv) = ctm.inverse() {
+                        self.canvas
+                            .draw_shadow(*rect, *offset, *blur, *spread, *color, ctm, inv, clip);
+                    }
+                }
+                crate::display_list::DisplayCommand::PushTransform { transform } => {
+                    if self.transforms.len() < MAX_TRANSFORM_STACK {
+                        self.transforms.push(*transform);
+                    }
+                }
+                crate::display_list::DisplayCommand::PopTransform => {
+                    self.transforms.pop();
                 }
                 crate::display_list::DisplayCommand::PushClip { rect } => {
                     self.clip_stack.push(*rect);
@@ -509,16 +1007,16 @@ impl Rasterizer {
             (h - t.min(h) - b.min(h)).max(0.0),
         );
         if colors.top.a > 0 {
-            self.canvas.fill_rect(top, colors.top, clip);
+            self.fill_rect_current(top, colors.top, 1.0, clip);
         }
         if colors.bottom.a > 0 {
-            self.canvas.fill_rect(bottom, colors.bottom, clip);
+            self.fill_rect_current(bottom, colors.bottom, 1.0, clip);
         }
         if colors.left.a > 0 {
-            self.canvas.fill_rect(left, colors.left, clip);
+            self.fill_rect_current(left, colors.left, 1.0, clip);
         }
         if colors.right.a > 0 {
-            self.canvas.fill_rect(right, colors.right, clip);
+            self.fill_rect_current(right, colors.right, 1.0, clip);
         }
     }
 
@@ -548,7 +1046,7 @@ impl Rasterizer {
                     if font::pixel(&glyph, col, row) {
                         let px = pen_x + col as f32 * s;
                         let py = y + row as f32 * s;
-                        self.canvas.fill_rect(Rect::new(px, py, s, s), color, clip);
+                        self.fill_rect_current(Rect::new(px, py, s, s), color, 1.0, clip);
                     }
                 }
             }

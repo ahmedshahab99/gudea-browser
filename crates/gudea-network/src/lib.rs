@@ -76,11 +76,14 @@
 //!   `set_read_timeout`-based read timeouts, tested deterministically
 //!   against a `std::net::TcpListener` on `127.0.0.1:0` (loopback only, no
 //!   external network).
-//! * RFC 9111 cache subset: the four `Cache-Control` directives, `Age`,
-//!   `Expires`/`Date`, current-age and freshness calculation with an
-//!   injected clock, ETag/`Last-Modified` conditional headers, 304 header
-//!   merging, and an in-memory keyed store. No freshness is guessed from
-//!   `Last-Modified`, and no code path reads the wall clock.
+//! * RFC 9111 cache subset: eight `Cache-Control` directives (including the
+//!   shared-cache ones as data), `Age`, `Expires`/`Date`, current-age and
+//!   freshness calculation with an injected clock and an explicit opt-in
+//!   heuristic policy, ETag/`Last-Modified` conditional headers, 304 header
+//!   merging, an in-memory keyed store with `Vary` variants (`*` is never
+//!   reused), and optional versioned, corruption-tolerant cache persistence
+//!   with in-memory and file-backed stores. No freshness is guessed unless a
+//!   caller opts in, and no code path reads the wall clock.
 //! * HTTPS-first decisions for all three modes, including the localhost
 //!   exemption and "fall back to HTTP only on CONNECT failure" for Optional
 //!   mode. The function is pure; it performs no network I/O.
@@ -128,10 +131,10 @@
 //! * **HTTP/3 (QUIC)**.
 //! * **DNS resolution** (custom resolver; today name resolution uses the
 //!   operating system via `std::net::ToSocketAddrs`).
-//! * **Proxy support** (CONNECT tunnels, `Proxy-*`), shared-cache directives
-//!   (`s-maxage`, `private`, `public`), heuristic freshness, `Vary` and
-//!   cache persistence — the implemented cache subset is documented in
-//!   [`cache`].
+//! * **Proxy support** (CONNECT tunnels, `Proxy-*`) and the `public` cache
+//!   directive. `Vary` variants, shared-cache directives as data (`s-maxage`,
+//!   `private`, `no-transform`, `must-understand`), opt-in heuristic freshness
+//!   and optional versioned cache persistence are implemented — see [`cache`].
 //! * **WebSocket**.
 //! * **HSTS** and CORS/policy enforcement (belongs to `gudea-webapi`/policy
 //!   layers). Cache freshness/304 revalidation and cookie-jar wiring are

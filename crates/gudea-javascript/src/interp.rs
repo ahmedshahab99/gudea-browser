@@ -51,18 +51,19 @@
 //!   (raising a non-catchable engine error at runtime, never faked).
 //! - Modules (`import`/`export` evaluation, `import.meta`, `import()`) —
 //!   parse-only, **Planned** at runtime.
-//! - RegExp literals — **Planned** (runtime raises an engine error).
 //! - BigInt — **Planned**. `with` — **Planned**. Direct `eval` — **Planned**.
 //! - Class fields, private names (`#x`), static blocks, computed method keys
 //!   with side effects ordering quirks — fields/private/static blocks raise
 //!   an engine error when a class containing them is evaluated.
 //! - Deterministic builtin subset ([`crate::builtins`]) — **Implemented and
-//!   tested**: `Array.prototype` (10 methods), `String.prototype` (9 methods),
-//!   `Object` statics, `Math` (no `random`), global conversions and
-//!   `Array.isArray`, plus the `Error` family (incl. `SyntaxError`) and
-//!   `undefined`/`NaN`/`Infinity`.
-//!   `JSON`/`Promise`/`RegExp`/`Map`/`Set`/`globalThis`, boxed wrappers and
-//!   full prototype objects — **Planned**.
+//!   tested**: `Array.prototype` (10 methods), `String.prototype` (12 methods
+//!   incl. `match`/`search`/`replace`), `Object` statics, `Math` (no `random`),
+//!   global conversions and `Array.isArray`, plus `undefined`/`NaN`/`Infinity`.
+//!   The `Error` family has real prototypes (`instanceof` works),
+//!   `Function.prototype.call`/`apply` work for JS and native functions,
+//!   and [`crate::json`] supplies `JSON.parse`/`JSON.stringify`.
+//!   `Promise`/`Map`/`Set`/`globalThis`, boxed wrappers and full property
+//!   attributes — **Planned**.
 //! - Property attributes (writable/enumerable/configurable), symbols,
 //!   proxies, proper tail calls — **Planned**.
 //!
@@ -95,6 +96,7 @@ use crate::value::{
     find_property_raw, number_to_js_string, parse_array_index, parse_number_literal, ClassInfo,
     FuncBody, JsFunction, JsObject, NativeFn, ObjectKind, ObjectRef, Property, Value,
 };
+use std::collections::HashMap;
 use std::rc::Rc;
 
 /// Statement completion: normal (with an optional completion value) or an
@@ -141,6 +143,12 @@ pub struct Interp {
     /// their prototype so `test`, `exec`, `source`, `flags` and `lastIndex`
     /// resolve through the same path as `new RegExp(...)` instances.
     regexp_proto: ObjectRef,
+    /// `Function.prototype`, used as the prototype of every user function so
+    /// `call`/`apply` and `instanceof Function` resolve through a real chain.
+    function_proto: ObjectRef,
+    /// Error constructor name -> its real prototype object. Used by `catch`
+    /// to materialize runtime errors with the correct `instanceof` identity.
+    error_protos: HashMap<String, ObjectRef>,
 }
 
 impl Interp {
@@ -148,9 +156,16 @@ impl Interp {
     /// installed) for `source` (used for error locations).
     pub fn new(source: &str) -> Interp {
         let global = Env::global();
-        install_builtins(&global);
+        let error_protos = install_builtins(&global, source);
         let regexp_proto = match Env::try_get(&global, "RegExp").ok().flatten() {
             Some(regexp) => match find_property_raw(&regexp, "prototype") {
+                Some(Property::Data(Value::Object(o))) => o,
+                _ => JsObject::ordinary(None),
+            },
+            None => JsObject::ordinary(None),
+        };
+        let function_proto = match Env::try_get(&global, "Function").ok().flatten() {
+            Some(f) => match find_property_raw(&f, "prototype") {
                 Some(Property::Data(Value::Object(o))) => o,
                 _ => JsObject::ordinary(None),
             },
@@ -161,6 +176,8 @@ impl Interp {
             global,
             global_this: Value::Object(JsObject::ordinary(None)),
             regexp_proto,
+            function_proto,
+            error_protos,
         }
     }
 
@@ -253,9 +270,11 @@ pub(crate) fn call_raw_with_source(
     interp.call_value(f, this, args, Value::Undefined, span)
 }
 
-/// Install global bindings: `undefined`, `NaN`, `Infinity`, the `Error` family,
-/// and the deterministic builtin subset from [`crate::builtins`].
-fn install_builtins(global: &EnvRef) {
+/// Install global bindings: `undefined`, `NaN`, `Infinity`, the `Error`
+/// family (with real prototypes), `Function`, `JSON` and the deterministic
+/// builtin subset from [`crate::builtins`]. Returns the error prototypes so
+/// the interpreter can attach them to caught engine errors.
+fn install_builtins(global: &EnvRef, source: &str) -> HashMap<String, ObjectRef> {
     Env::declare(global, "undefined", Value::Undefined, BindingKind::Builtin);
     Env::declare(global, "NaN", Value::Number(f64::NAN), BindingKind::Builtin);
     Env::declare(
@@ -264,42 +283,11 @@ fn install_builtins(global: &EnvRef) {
         Value::Number(f64::INFINITY),
         BindingKind::Builtin,
     );
-    for name in [
-        "Error",
-        "TypeError",
-        "ReferenceError",
-        "RangeError",
-        "SyntaxError",
-    ] {
-        let n = name.to_string();
-        let f = NativeFn {
-            name: n.clone(),
-            func: Rc::new(move |this, args| Ok(make_error_value(&n, this, args))),
-        };
-        Env::declare(
-            global,
-            name,
-            Value::Object(JsObject::new(None, ObjectKind::Native(Rc::new(f)))),
-            BindingKind::Builtin,
-        );
-    }
-    crate::builtins::install(global);
-}
-
-/// Build a minimal error object (`name`, `message` own properties). Used by
-/// the `Error` constructors and by `catch` for engine errors.
-fn make_error_value(name: &str, this: Option<Value>, args: &[Value]) -> Value {
-    let target = match this {
-        Some(Value::Object(o)) => Value::Object(o),
-        _ => Value::Object(JsObject::ordinary(None)),
-    };
-    let message = args
-        .first()
-        .and_then(|v| v.to_js_string().ok())
-        .unwrap_or_default();
-    let _ = set_own_data(&target, "name", Value::str(name));
-    let _ = set_own_data(&target, "message", Value::str(message));
-    target
+    let error_protos = crate::builtins::install_error_constructors(global);
+    crate::builtins::install_function_global(global, source);
+    crate::builtins::install(global, source);
+    crate::json::install(global, source);
+    error_protos
 }
 
 /// Set an own data property directly (no setters/prototypes involved).
@@ -1148,16 +1136,15 @@ impl Interp {
                         if let Some(p) = &h.param {
                             let ev = match &e.kind {
                                 JsErrorKind::Thrown(v) => v.clone(),
-                                _ => Value::Object(
-                                    match make_error_value(
-                                        e.error_name(),
-                                        None,
+                                _ => {
+                                    let name = e.error_name();
+                                    let proto = self.error_protos.get(name).cloned();
+                                    crate::builtins::make_error_value(
+                                        name,
                                         &[Value::str(e.message.clone())],
-                                    ) {
-                                        Value::Object(o) => o,
-                                        _ => unreachable!(),
-                                    },
-                                ),
+                                        proto,
+                                    )
+                                }
                             };
                             self.bind_pattern(p, &ev, &catch_env, ctx, BindingKind::Let)?;
                         }
@@ -2081,7 +2068,7 @@ impl Interp {
             ArrowBody::Block(stmts) => FuncBody::Block(stmts.clone()),
         };
         Ok(Value::Object(JsObject::new(
-            None,
+            Some(self.function_proto.clone()),
             ObjectKind::Function(Rc::new(JsFunction {
                 name: None,
                 params: a.params.clone(),
@@ -2129,15 +2116,31 @@ impl Interp {
     fn get_property(&mut self, base: &Value, key: &str, span: Span) -> Result<Value, JsError> {
         match base {
             Value::Object(o) => {
+                let base_value = Value::Object(o.clone());
+                let is_array = matches!(o.borrow().kind, ObjectKind::Array);
+                let is_callable = o.borrow().is_callable();
                 // Builtin array instance methods are resolved by name; a real
                 // own/inherited property still shadows them.
-                let is_array = matches!(o.borrow().kind, ObjectKind::Array);
-                if is_array && find_property_raw(&Value::Object(o.clone()), key).is_none() {
+                if is_array && find_property_raw(&base_value, key).is_none() {
                     if let Some(f) = crate::builtins::lookup_array_method(key, &self.source) {
                         return Ok(f);
                     }
                 }
-                self.get_object_property(o, key, base.clone(), span)
+                // `call`/`apply` are resolved by name for every callable so
+                // they work for native builtins (which have no prototype) as
+                // well as user functions. Real own/inherited properties win.
+                if is_callable && find_property_raw(&base_value, key).is_none() {
+                    match key {
+                        "call" => {
+                            return Ok(crate::builtins::call_method_for(base_value, &self.source))
+                        }
+                        "apply" => {
+                            return Ok(crate::builtins::apply_method_for(base_value, &self.source))
+                        }
+                        _ => {}
+                    }
+                }
+                self.get_object_property(o, key, base_value, span)
             }
             Value::String(s) => {
                 // String primitives have no prototype object in this model;
@@ -2702,7 +2705,7 @@ impl Interp {
         }
         let name = f.name.as_ref().map(|i| i.name.clone());
         let fnval = Value::Object(JsObject::new(
-            None,
+            Some(self.function_proto.clone()),
             ObjectKind::Function(Rc::new(JsFunction {
                 name,
                 params: f.params.clone(),
@@ -2749,7 +2752,7 @@ impl Interp {
             }
         };
         Ok(Value::Object(JsObject::new(
-            None,
+            Some(self.function_proto.clone()),
             ObjectKind::Function(Rc::new(JsFunction {
                 name,
                 params: m.params.clone(),
@@ -3063,7 +3066,7 @@ impl Interp {
             None => {
                 let derived = info.parent_ctor.is_some();
                 Value::Object(JsObject::new(
-                    None,
+                    Some(self.function_proto.clone()),
                     ObjectKind::Function(Rc::new(JsFunction {
                         name: c.name.as_ref().map(|i| i.name.clone()),
                         params: vec![],

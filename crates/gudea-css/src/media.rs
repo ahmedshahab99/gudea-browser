@@ -32,7 +32,8 @@
 //!
 //! # Non-goals
 //!
-//! No `@supports`, no container queries, no `or`/`not` *conditions* (only the
+//! No `@supports` here (see [`crate::supports`]), no container queries,
+//! no `or`/`not` *conditions* (only the
 //! legacy `not`/`only` query modifiers), no `layer`, no range syntax
 //! (`(width > 100px)`), no `calc()`, no full CSS Media Queries Level 4/5
 //! feature set.

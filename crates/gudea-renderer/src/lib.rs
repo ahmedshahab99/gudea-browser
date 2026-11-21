@@ -40,7 +40,10 @@
 //!
 //! **Implemented and tested** (see `src/tests/`, real `cargo test` output):
 //! * Display list ([`display_list`]): `FillRect`, `DrawBorder`, `DrawText`,
-//!   `DrawImage`, `PushClip`/`PopClip`, `PushLayer`/`PopLayer`.
+//!   `DrawImage`, `FillGradient` (linear/radial, sRGB-space stops),
+//!   `DrawShadow` (separable box-blur approximation),
+//!   `PushTransform`/`PopTransform` (translate/scale/rotate),
+//!   `PushClip`/`PopClip`, `PushLayer`/`PopLayer`.
 //! * Builder ([`builder`]): paint order (background → border → text →
 //!   children), tree order z (later siblings paint above), overflow clip
 //!   push/pop around content and descendants, exactly-once text emission
@@ -53,7 +56,11 @@
 //!   blending (straight alpha), pixel-centre rect coverage, clip stack with
 //!   intersection, group-opacity layers via offscreen compositing,
 //!   deterministic integer output, text via the micro-font, and image draws
-//!   with nearest/bilinear sampling, opacity and clipping.
+//!   with nearest/bilinear sampling, opacity and clipping. Paint effects:
+//!   linear/radial gradients sampled with sRGB-space stop interpolation, box
+//!   shadows with a deterministic separable box blur, and affine transforms
+//!   (translate/scale/rotate) applied by inverse-mapping pixel centres, with
+//!   invertible device→local mapping for future hit-testing.
 //! * Image decoding ([`image`]): format sniffing + PNG/JPEG/GIF/WebP decode
 //!   to straight RGBA8 via the approved `image` crate (decode-only features),
 //!   shared behind an `Arc`, plus a deterministic broken-image placeholder.
@@ -77,9 +84,13 @@
 //! * Real font rasterization/shaping (micro-font is a placeholder), font
 //!   fallback, bidirectional text, kerning, hinting, antialiasing.
 //! * Animated GIF/WebP (first frame only), colour management.
-//! * Gradients, box shadows/text shadows, transforms, animation, scrolling
-//!   and compositing of scroll layers, `z-index`/stacking contexts
-//!   (painting is tree order), border radius, blend modes, filters.
+//! * Gamma-correct (linear-light) gradient interpolation and true Gaussian
+//!   shadows — the current sRGB-space stops and box blur are documented
+//!   deterministic approximations, not CSS-exact.
+//! * Hit-testing (the inverse transform mapping is in place as groundwork),
+//!   text shadows, animation, scrolling and compositing of scroll layers,
+//!   `z-index`/stacking contexts (painting is tree order), border radius,
+//!   blend modes, filters.
 //!
 //! **Blocked**: none.
 
@@ -92,7 +103,10 @@ pub mod image;
 pub mod raster;
 
 pub use builder::{build_display_list, DisplayListBuilder};
-pub use display_list::{DisplayCommand, DisplayList, ImageFilter};
+pub use display_list::{
+    ColorStop, DisplayCommand, DisplayList, Gradient, ImageFilter, LinearGradient, RadialGradient,
+    Transform,
+};
 pub use gudea_engine::style::{Color, EdgeF32};
 pub use gudea_layout::Rect;
 pub use image::{

@@ -44,6 +44,11 @@
 //! * Item margins resolve against the container width for both axes (as in
 //!   the flex path) and sit outside the item's border box. Row percentages
 //!   with an indefinite container height resolve to zero.
+//! * Min/max constraints are clamped on each item's content size with exact
+//!   `box-sizing` interaction (see [`crate::constraints`]). Percentage
+//!   min/max-width resolves against the grid area's inline size; percentage
+//!   min/max-height resolves against the container's content height (an
+//!   indefinite height makes the constraint `auto`, i.e. ignored).
 //! * Out-of-flow items are skipped here and positioned by
 //!   [`crate::position`]; grid item margins do not collapse.
 
@@ -51,6 +56,7 @@ use gudea_engine::style::{AlignItems, AlignSelf, SizeValue};
 use gudea_engine::{GridLine, TrackBreadth, TrackList};
 
 use crate::block::{layout_block, ContainingBlock, WidthMode};
+use crate::constraints::clamp_axis;
 use crate::geometry::{resolve_or_zero, resolve_px, specified_content_width};
 use crate::model::LayoutBox;
 use crate::text::TextMeasurer;
@@ -363,8 +369,12 @@ pub(crate) fn layout_grid_children(
         let mr = resolve_or_zero(s.margin.right, content_width);
         let mt = resolve_or_zero(s.margin.top, content_width);
         let mb = resolve_or_zero(s.margin.bottom, content_width);
+        let c = child.extras.constraints;
         let cw =
             specified_content_width(&s, area_w, bp_h).unwrap_or((area_w - bp_h - ml - mr).max(0.0));
+        // Percentage min/max-width resolves against the grid area's inline
+        // size (the item's containing block), not the whole container.
+        let cw = clamp_axis(&s, c, cw, Some(area_w), bp_h, true);
         let _ = layout_block(
             child,
             &measure_cb,
@@ -420,9 +430,12 @@ pub(crate) fn layout_grid_children(
             AlignItems::Center => (area_h - used_outer_h) / 2.0,
             AlignItems::FlexEnd => area_h - used_outer_h,
         };
+        let c = child.extras.constraints;
         let content_h = (used_outer_h - bp_v - mt - mb).max(0.0);
+        let content_h = clamp_axis(&s, c, content_h, content_h_spec, bp_v, false);
         let content_w =
             specified_content_width(&s, area_w, bp_h).unwrap_or((area_w - bp_h - ml - mr).max(0.0));
+        let content_w = clamp_axis(&s, c, content_w, Some(area_w), bp_h, true);
 
         let _ = layout_block(
             child,

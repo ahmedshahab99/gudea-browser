@@ -12,6 +12,7 @@
 use gudea_engine::style::{PositionMode, SizeValue};
 
 use crate::block::{self, ContainingBlock, WidthMode};
+use crate::constraints::clamp_axis;
 use crate::geometry::{
     resolve_px, shrink_to_fit, specified_content_height, specified_content_width, Rect,
 };
@@ -174,6 +175,18 @@ fn layout_abspos(b: &mut LayoutBox, cb: &Rect, measurer: &dyn TextMeasurer) {
             }
         }
     };
+
+    // `WidthMode::Explicit` skips the clamp inside `layout_block` (the caller
+    // is responsible for using its own percentage basis), so apply the
+    // min/max width constraints here against the absolute containing block.
+    let content_width = clamp_axis(
+        &style,
+        b.extras.constraints,
+        content_width,
+        Some(cb.width),
+        border_pad_h,
+        true,
+    );
 
     // ---- vertical solve (height auto + both insets => fill) ----
     let forced_content_height = if content_h_spec.is_none() {

@@ -126,6 +126,10 @@ fn build_node(
                 }
             };
             let mut b = LayoutBox::new(kind, style, Some(id));
+            // Min/max sizes, `order` and `align-content` are not inherited;
+            // only the element itself carries them. Anonymous blocks, markers
+            // and text runs keep `LayoutExtras::default()` (no constraints).
+            b.extras = styles.layout_extras(doc, id);
             if is_img {
                 let src = doc.attribute(id, "src").unwrap_or("").to_string();
                 let cached = images

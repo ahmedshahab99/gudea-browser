@@ -8,6 +8,15 @@
 pub struct NodeId(pub(crate) u32);
 
 impl NodeId {
+    /// Builds an id from a raw arena index.
+    ///
+    /// The id is only meaningful for a document whose arena is at least
+    /// `index + 1` nodes long; this is mainly useful for constructing
+    /// deliberately unknown ids in tests and host bindings.
+    pub fn from_index(index: u32) -> Self {
+        NodeId(index)
+    }
+
     /// Numeric index of this id in the document's node arena.
     ///
     /// Useful for debugging and deterministic test output.
