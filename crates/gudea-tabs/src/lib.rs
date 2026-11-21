@@ -32,6 +32,12 @@
 //!   namespace of any `gudea-storage` [`KvStore`], with save-on-change
 //!   semantics and a generation/pointer commit protocol so a crash never
 //!   loses the last saved state. **Status: Implemented and tested.**
+//! * [`smart_memory`] — the *Smart Memory* model: an explicit
+//!   `Active → Eligible → Suspended → Restored` lifecycle, a deterministic
+//!   suspension policy (minimum idle age, background-count threshold,
+//!   pinned/active exemptions), an injectable [`smart_memory::Clock`], and
+//!   versioned, corruption-tolerant workspace/tab-tree persistence through
+//!   `gudea-storage`. **Status: Implemented and tested.**
 //! * [`recovery`] — the dirty-flag protocol: mark-dirty on session
 //!   mutation, clear on clean shutdown, and `unclean_shutdown` detection at
 //!   load. **Status: Implemented and tested.**
@@ -40,6 +46,8 @@
 //!
 //! ### Implemented and tested
 //!
+//! * Workspace deletion removes the workspace, its groups and all their tabs,
+//!   drops their recently-closed records, and survives a session save/load.
 //! * Model: creation of workspaces/groups/tabs; stable ordering with
 //!   index-bounded moves within a group, across groups, within a workspace
 //!   (loose tabs and groups), and between workspaces; every ordering
@@ -89,8 +97,9 @@
 //!   documented input, not a producer.
 //! * Releasing page resources on suspension (renderer / JS-runtime teardown
 //!   hooks) — **Planned**; today suspension is a bookkeeping state only.
-//! * Workspace deletion (semantics for its tabs are undecided) —
-//!   **Planned**.
+//! * Workspace deletion is implemented as "remove the workspace, its groups
+//!   and its tabs" ([`TabModel::delete_workspace`]); alternative semantics
+//!   (moving surviving tabs elsewhere) are **Planned**.
 //! * Session encryption / tamper-proofing at rest — **Planned** (the KV
 //!   checksum detects torn writes, not malice).
 //!
@@ -115,6 +124,7 @@
 pub mod model;
 pub mod recovery;
 pub mod session;
+pub mod smart_memory;
 pub mod suspend;
 
 pub use model::{
@@ -123,6 +133,12 @@ pub use model::{
 };
 pub use recovery::{is_dirty, mark_clean_shutdown, mark_dirty, RecoveryStatus, DIRTY_KEY};
 pub use session::{Session, SessionError, SessionStore, FORMAT_VERSION};
+pub use smart_memory::{
+    activate, mark_eligible, restore, suspend as suspend_sm, transition as smart_transition, Clock,
+    ManualClock, SmartError, SmartEvent, SmartGroup, SmartItem, SmartMemory, SmartTab,
+    SmartTransitionError, SmartWorkspace, SuspendPolicy, SuspendState, SystemClock,
+    SMART_FORMAT_VERSION, SMART_KEY,
+};
 pub use suspend::{
     finish_load, load_persisted, persist_suspended, remove_persisted, should_suspend,
     suspend_tab_persisting, transition, wake, wake_tab_persisting, Event, MemoryHint,

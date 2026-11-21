@@ -32,7 +32,10 @@ fn parses_all_set_cookie_attributes() {
 #[test]
 fn attribute_error_handling_per_rfc_6265() {
     // no '=' at all -> ignored per §5.2
-    assert_eq!(parse_set_cookie("just-a-name").unwrap_err(), CookieError::NoNameValue);
+    assert_eq!(
+        parse_set_cookie("just-a-name").unwrap_err(),
+        CookieError::NoNameValue
+    );
     // value may contain '='
     let sc = parse_set_cookie("a=b=c").unwrap();
     assert_eq!((sc.name.as_str(), sc.value.as_str()), ("a", "b=c"));
@@ -44,7 +47,10 @@ fn attribute_error_handling_per_rfc_6265() {
         let sc = parse_set_cookie(&format!("a=b; Max-Age={bad}")).unwrap();
         assert_eq!(sc.max_age, None, "Max-Age {bad:?} must be ignored");
     }
-    assert_eq!(parse_set_cookie("a=b; Max-Age=-5").unwrap().max_age, Some(-5));
+    assert_eq!(
+        parse_set_cookie("a=b; Max-Age=-5").unwrap().max_age,
+        Some(-5)
+    );
     // empty Domain is ignored
     assert_eq!(parse_set_cookie("a=b; Domain=").unwrap().domain, None);
     // Path not rooted at '/' is ignored
@@ -52,8 +58,14 @@ fn attribute_error_handling_per_rfc_6265() {
     // unknown attributes and unknown SameSite values are ignored
     let sc = parse_set_cookie("a=b; Foo=bar; SameSite=weird").unwrap();
     assert_eq!(sc.same_site, None);
-    assert_eq!(parse_set_cookie("a=b; SameSite=Strict").unwrap().same_site, Some(SameSite::Strict));
-    assert_eq!(parse_set_cookie("a=b; SameSite=None").unwrap().same_site, Some(SameSite::None));
+    assert_eq!(
+        parse_set_cookie("a=b; SameSite=Strict").unwrap().same_site,
+        Some(SameSite::Strict)
+    );
+    assert_eq!(
+        parse_set_cookie("a=b; SameSite=None").unwrap().same_site,
+        Some(SameSite::None)
+    );
 }
 
 #[test]
@@ -74,10 +86,13 @@ fn cookie_date_parsing() {
     );
     // invalid dates
     assert_eq!(parse_cookie_date("29 Feb 2021 00:00:00 GMT"), None); // not a leap year
-    assert_eq!(parse_cookie_date("29 Feb 2020 00:00:00 GMT"), Some(t(1_582_934_400)));
+    assert_eq!(
+        parse_cookie_date("29 Feb 2020 00:00:00 GMT"),
+        Some(t(1_582_934_400))
+    );
     assert_eq!(parse_cookie_date("Jun 2021 10:18:14 GMT"), None); // no day
     assert_eq!(parse_cookie_date("32 Jan 2021 10:18:14 GMT"), None); // day out of range
-    // formatting round-trips for post-epoch times
+                                                                     // formatting round-trips for post-epoch times
     let original = t(1_623_233_894);
     let formatted = format_cookie_date(original).unwrap();
     assert_eq!(parse_cookie_date(&formatted), Some(original));
@@ -126,9 +141,17 @@ fn storage_host_only_vs_domain_cookie() {
     let mut jar = CookieJar::new();
     let now = t(1000);
     // no Domain attribute -> host-only
-    jar.store_set_cookie("www.example.com", "/x", false, "h=1", now).unwrap();
+    jar.store_set_cookie("www.example.com", "/x", false, "h=1", now)
+        .unwrap();
     // Domain attribute -> domain cookie for subdomains
-    jar.store_set_cookie("www.example.com", "/x", false, "d=2; Domain=example.com", now).unwrap();
+    jar.store_set_cookie(
+        "www.example.com",
+        "/x",
+        false,
+        "d=2; Domain=example.com",
+        now,
+    )
+    .unwrap();
     assert_eq!(jar.len(), 2);
     let sent = jar.cookies_for_request(false, "www.example.com", "/x", now);
     assert_eq!(sent.len(), 2);
@@ -141,7 +164,9 @@ fn storage_host_only_vs_domain_cookie() {
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].name, "d");
     // unrelated host gets nothing
-    assert!(jar.cookies_for_request(false, "evil.test", "/x", now).is_empty());
+    assert!(jar
+        .cookies_for_request(false, "evil.test", "/x", now)
+        .is_empty());
 }
 
 #[test]
@@ -149,22 +174,26 @@ fn store_rejects_bad_domains() {
     let mut jar = CookieJar::new();
     let now = t(1000);
     assert_eq!(
-        jar.store_set_cookie("example.com", "/", false, "a=1; Domain=evil.com", now).unwrap_err(),
+        jar.store_set_cookie("example.com", "/", false, "a=1; Domain=evil.com", now)
+            .unwrap_err(),
         CookieError::DomainMismatch
     );
     // public suffix (simplified check) unless identical to the request host
     assert_eq!(
-        jar.store_set_cookie("example.com", "/", false, "a=1; Domain=com", now).unwrap_err(),
+        jar.store_set_cookie("example.com", "/", false, "a=1; Domain=com", now)
+            .unwrap_err(),
         CookieError::PublicSuffixDomain
     );
     assert_eq!(
-        jar.store_set_cookie("example.com", "/", false, "a=1; Domain=co.uk", now).unwrap_err(),
+        jar.store_set_cookie("example.com", "/", false, "a=1; Domain=co.uk", now)
+            .unwrap_err(),
         CookieError::PublicSuffixDomain
     );
     assert!(jar.is_empty());
     // identical public suffix request-host is allowed (§5.3 step 5)
     assert_eq!(
-        jar.store_set_cookie("com", "/", false, "a=1; Domain=com", now).unwrap(),
+        jar.store_set_cookie("com", "/", false, "a=1; Domain=com", now)
+            .unwrap(),
         StoreOutcome::Stored
     );
 }
@@ -196,7 +225,8 @@ fn max_age_beats_expires_and_creation_time_expiry() {
     )
     .unwrap();
     // neither: session cookie
-    jar.store_set_cookie("example.com", "/", false, "s=3", now).unwrap();
+    jar.store_set_cookie("example.com", "/", false, "s=3", now)
+        .unwrap();
     let names: Vec<&str> = jar.iter().map(|c| c.name.as_str()).collect();
     assert_eq!(names, vec!["m", "e", "s"]);
     assert!(!jar.iter().any(|c| c.name == "s" && c.persistent));
@@ -206,14 +236,17 @@ fn max_age_beats_expires_and_creation_time_expiry() {
 fn max_age_zero_deletes_and_expiry_evicts() {
     let mut jar = CookieJar::new();
     let now = t(1000);
-    jar.store_set_cookie("example.com", "/", false, "gone=1", now).unwrap();
+    jar.store_set_cookie("example.com", "/", false, "gone=1", now)
+        .unwrap();
     assert_eq!(
-        jar.store_set_cookie("example.com", "/", false, "gone=1; Max-Age=0", now).unwrap(),
+        jar.store_set_cookie("example.com", "/", false, "gone=1; Max-Age=0", now)
+            .unwrap(),
         StoreOutcome::Removed
     );
     assert!(jar.is_empty());
     // a past Expires removes too
-    jar.store_set_cookie("example.com", "/", false, "x=1", now).unwrap();
+    jar.store_set_cookie("example.com", "/", false, "x=1", now)
+        .unwrap();
     assert_eq!(
         jar.store_set_cookie(
             "example.com",
@@ -227,8 +260,10 @@ fn max_age_zero_deletes_and_expiry_evicts() {
     );
     assert!(jar.is_empty());
     // expiry eviction of live cookies
-    jar.store_set_cookie("example.com", "/", false, "a=1; Max-Age=60", now).unwrap();
-    jar.store_set_cookie("example.com", "/", false, "b=2; Max-Age=600", now).unwrap();
+    jar.store_set_cookie("example.com", "/", false, "a=1; Max-Age=60", now)
+        .unwrap();
+    jar.store_set_cookie("example.com", "/", false, "b=2; Max-Age=600", now)
+        .unwrap();
     // at t(1061) the 60s cookie is expired but the 600s one is alive
     let alive: Vec<String> = jar
         .cookies_for_request(false, "example.com", "/", t(1061))
@@ -244,8 +279,10 @@ fn max_age_zero_deletes_and_expiry_evicts() {
 fn session_vs_persistent_eviction() {
     let mut jar = CookieJar::new();
     let now = t(1000);
-    jar.store_set_cookie("example.com", "/", false, "sess=1", now).unwrap();
-    jar.store_set_cookie("example.com", "/", false, "perm=2; Max-Age=60", now).unwrap();
+    jar.store_set_cookie("example.com", "/", false, "sess=1", now)
+        .unwrap();
+    jar.store_set_cookie("example.com", "/", false, "perm=2; Max-Age=60", now)
+        .unwrap();
     assert_eq!(jar.evict_session_cookies(), 1);
     assert_eq!(jar.len(), 1);
     assert_eq!(jar.iter().next().unwrap().name, "perm");
@@ -256,17 +293,49 @@ fn session_vs_persistent_eviction() {
 fn ordering_longer_path_first_then_creation_time() {
     let mut jar = CookieJar::new();
     let now = t(1000);
-    jar.store_set_cookie("example.com", "/a/b/c", false, "root=0; Path=/", now).unwrap();
-    jar.store_set_cookie("example.com", "/a/b/c", false, "deep=1; Path=/a/b", now).unwrap();
-    jar.store_set_cookie("example.com", "/a/b/c", false, "mid=2; Path=/a", now + Duration::from_secs(2)).unwrap();
-    jar.store_set_cookie("example.com", "/a/b/c", false, "deep2=3; Path=/a/b", now + Duration::from_secs(1)).unwrap();
-    let header = jar.cookie_header(false, "example.com", "/a/b/c", now + Duration::from_secs(5)).unwrap();
+    jar.store_set_cookie("example.com", "/a/b/c", false, "root=0; Path=/", now)
+        .unwrap();
+    jar.store_set_cookie("example.com", "/a/b/c", false, "deep=1; Path=/a/b", now)
+        .unwrap();
+    jar.store_set_cookie(
+        "example.com",
+        "/a/b/c",
+        false,
+        "mid=2; Path=/a",
+        now + Duration::from_secs(2),
+    )
+    .unwrap();
+    jar.store_set_cookie(
+        "example.com",
+        "/a/b/c",
+        false,
+        "deep2=3; Path=/a/b",
+        now + Duration::from_secs(1),
+    )
+    .unwrap();
+    let header = jar
+        .cookie_header(false, "example.com", "/a/b/c", now + Duration::from_secs(5))
+        .unwrap();
     // longer paths first; equal paths ordered by earlier creation time
     assert_eq!(header, "deep=1; deep2=3; mid=2; root=0");
     // replacement preserves creation time (§5.3 step 11)
-    jar.store_set_cookie("example.com", "/a/b/c", false, "root=9; Path=/", now + Duration::from_secs(9)).unwrap();
+    jar.store_set_cookie(
+        "example.com",
+        "/a/b/c",
+        false,
+        "root=9; Path=/",
+        now + Duration::from_secs(9),
+    )
+    .unwrap();
     assert_eq!(jar.len(), 4);
-    let header = jar.cookie_header(false, "example.com", "/a/b/c", now + Duration::from_secs(10)).unwrap();
+    let header = jar
+        .cookie_header(
+            false,
+            "example.com",
+            "/a/b/c",
+            now + Duration::from_secs(10),
+        )
+        .unwrap();
     assert_eq!(header, "deep=1; deep2=3; mid=2; root=9");
 }
 
@@ -274,8 +343,10 @@ fn ordering_longer_path_first_then_creation_time() {
 fn secure_cookies_only_sent_over_secure_requests() {
     let mut jar = CookieJar::new();
     let now = t(1000);
-    jar.store_set_cookie("example.com", "/", false, "sec=1; Secure", now).unwrap();
-    jar.store_set_cookie("example.com", "/", false, "plain=2", now).unwrap();
+    jar.store_set_cookie("example.com", "/", false, "sec=1; Secure", now)
+        .unwrap();
+    jar.store_set_cookie("example.com", "/", false, "plain=2", now)
+        .unwrap();
     let names: Vec<String> = jar
         .cookies_for_request(false, "example.com", "/", now)
         .into_iter()
@@ -296,33 +367,45 @@ fn host_and_secure_name_prefix_rules() {
     let now = t(1000);
     // __Host- without Secure
     assert!(matches!(
-        jar.store_set_cookie("example.com", "/", true, "__Host-a=1; Path=/", now).unwrap_err(),
+        jar.store_set_cookie("example.com", "/", true, "__Host-a=1; Path=/", now)
+            .unwrap_err(),
         CookieError::InvalidPrefix { .. }
     ));
     // __Host- with Domain attribute
     assert!(matches!(
-        jar.store_set_cookie("example.com", "/", true, "__Host-a=1; Secure; Path=/; Domain=example.com", now).unwrap_err(),
+        jar.store_set_cookie(
+            "example.com",
+            "/",
+            true,
+            "__Host-a=1; Secure; Path=/; Domain=example.com",
+            now
+        )
+        .unwrap_err(),
         CookieError::InvalidPrefix { .. }
     ));
     // __Host- with Path != "/"
     assert!(matches!(
-        jar.store_set_cookie("example.com", "/", true, "__Host-a=1; Secure; Path=/x", now).unwrap_err(),
+        jar.store_set_cookie("example.com", "/", true, "__Host-a=1; Secure; Path=/x", now)
+            .unwrap_err(),
         CookieError::InvalidPrefix { .. }
     ));
     // valid __Host- cookie: secure, host-only, Path=/
     assert_eq!(
-        jar.store_set_cookie("example.com", "/", true, "__Host-a=1; Secure; Path=/", now).unwrap(),
+        jar.store_set_cookie("example.com", "/", true, "__Host-a=1; Secure; Path=/", now)
+            .unwrap(),
         StoreOutcome::Stored
     );
     let stored = jar.iter().next().unwrap();
     assert!(stored.host_only && stored.secure && stored.path == "/");
     // __Secure- requires the Secure attribute
     assert!(matches!(
-        jar.store_set_cookie("example.com", "/", true, "__Secure-b=2", now).unwrap_err(),
+        jar.store_set_cookie("example.com", "/", true, "__Secure-b=2", now)
+            .unwrap_err(),
         CookieError::InvalidPrefix { .. }
     ));
     assert_eq!(
-        jar.store_set_cookie("example.com", "/", true, "__Secure-b=2; Secure", now).unwrap(),
+        jar.store_set_cookie("example.com", "/", true, "__Secure-b=2; Secure", now)
+            .unwrap(),
         StoreOutcome::Stored
     );
 }
@@ -332,11 +415,19 @@ fn replacement_updates_value_and_replaces_in_place() {
     let mut jar = CookieJar::new();
     let now = t(1000);
     assert_eq!(
-        jar.store_set_cookie("example.com", "/", false, "k=one", now).unwrap(),
+        jar.store_set_cookie("example.com", "/", false, "k=one", now)
+            .unwrap(),
         StoreOutcome::Stored
     );
     assert_eq!(
-        jar.store_set_cookie("example.com", "/", false, "k=two; Path=/", now + Duration::from_secs(3)).unwrap(),
+        jar.store_set_cookie(
+            "example.com",
+            "/",
+            false,
+            "k=two; Path=/",
+            now + Duration::from_secs(3)
+        )
+        .unwrap(),
         StoreOutcome::Replaced
     );
     assert_eq!(jar.len(), 1);

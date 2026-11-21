@@ -35,8 +35,20 @@
 //!   (`start`/`end` map to `Left`/`Right` per the frozen contract).
 //! - `white-space` `normal pre nowrap` — **Implemented and tested**.
 //! - `overflow` `visible hidden auto scroll` — **Implemented and tested**.
-//! - `display` `block inline inline-block flex grid list-item none` —
-//!   **Implemented and tested**.
+//! - `display` `block inline inline-block flex inline-flex grid list-item
+//!   none` — **Implemented and tested**.
+//! - `float` `left right none` and `clear` `none left right both` —
+//!   **Implemented and tested**. Both are non-inherited; unsupported keywords
+//!   (`inline-start`, `inline-end`, etc.) are invalid declarations that fall
+//!   through the cascade (never faked).
+//! - Flexbox: `flex-direction` (`row`, `row-reverse`, `column`,
+//!   `column-reverse`), `flex-wrap` (`nowrap`, `wrap`), `justify-content`
+//!   (`flex-start`, `center`, `flex-end`, `space-between`, `space-around`),
+//!   `align-items`/`align-self` (`stretch`, `center`, `flex-start`,
+//!   `flex-end`, plus `auto` for `align-self`), `flex-grow`/`flex-shrink`
+//!   (non-negative numbers), `flex-basis` (`auto`, `content`, lengths and
+//!   percentages), `row-gap`/`column-gap` and the `gap` shorthand (1–2
+//!   values) — **Implemented and tested**.
 //!
 //! NOT supported in this milestone (documented, never faked; such
 //! declarations are *invalid* and fall through the cascade):
@@ -55,6 +67,11 @@
 //! - `position: sticky` (the frozen [`PositionMode`] enum cannot represent
 //!   it) — **Planned**.
 //! - `overflow: clip` — **Planned**.
+//! - Flexbox keywords `wrap-reverse`, `space-evenly`, `baseline`/
+//!   `first baseline`/`last baseline`, `stretch` for `justify-content`,
+//!   `safe`/`unsafe` and `normal` variants (the frozen enums cannot
+//!   represent them) — **Planned**; such declarations are invalid and fall
+//!   through the cascade.
 //! - `font` and `background` shorthands are unsupported declarations —
 //!   **Planned**.
 //! - `border-style`, in the `border` shorthand, the `border-style`
@@ -64,13 +81,16 @@
 //!   render as solid fills at the declared width (width-only) —
 //!   **Documented**. `border-*-style` longhands are unknown properties
 //!   (ignored, normal CSS behavior).
-//! - Custom properties (`--x`) are not resolved (`var()` is not supported) —
-//!   **Planned**.
+//! - Custom properties (`--x`) and `var()` are resolved *before* value
+//!   parsing by [`crate::variables`] — **Implemented and tested**. A value
+//!   that still cannot be parsed (e.g. an unresolvable `var()`) is invalid
+//!   and falls through the cascade, as documented there.
 
 use gudea_css::{Token, Tokenizer};
 
 use crate::style::{
-    BoxSizing, Color, DisplayMode, OverflowMode, PositionMode, TextAlign, WhiteSpaceMode,
+    AlignItems, AlignSelf, BoxSizing, Clear, Color, DisplayMode, FlexDirection, FlexWrap, Float,
+    JustifyContent, OverflowMode, PositionMode, TextAlign, WhiteSpaceMode,
 };
 
 /// Initial (and root fallback) font size: CSS `medium` = 16px in GUDEA.
@@ -113,11 +133,23 @@ pub(crate) enum Property {
     BorderRightColor,
     BorderBottomColor,
     BorderLeftColor,
+    FlexDirection,
+    FlexWrap,
+    JustifyContent,
+    AlignItems,
+    AlignSelf,
+    FlexGrow,
+    FlexShrink,
+    FlexBasis,
+    RowGap,
+    ColumnGap,
+    Float,
+    Clear,
 }
 
 impl Property {
     /// Number of longhand properties (for array indexing).
-    pub(crate) const COUNT: usize = 34;
+    pub(crate) const COUNT: usize = 46;
 
     /// Index of this property in cascade candidate arrays.
     pub(crate) fn index(self) -> usize {
@@ -162,6 +194,8 @@ pub(crate) enum Target {
     ShBorder,
     /// `overflow` → `overflow-x` + `overflow-y`.
     ShOverflow,
+    /// `gap` → `row-gap` + `column-gap`.
+    ShGap,
 }
 
 /// Maps a lower-cased property name to its longhand target, if supported.
@@ -196,6 +230,8 @@ pub(crate) fn target_for(name: &str) -> Option<Target> {
         "border" => ShBorder,
         "box-sizing" => Long(BoxSizing),
         "position" => Long(Position),
+        "float" => Long(Float),
+        "clear" => Long(Clear),
         "top" => Long(Top),
         "right" => Long(Right),
         "bottom" => Long(Bottom),
@@ -210,6 +246,17 @@ pub(crate) fn target_for(name: &str) -> Option<Target> {
         "overflow" => ShOverflow,
         "color" => Long(Color),
         "background-color" => Long(BackgroundColor),
+        "flex-direction" => Long(FlexDirection),
+        "flex-wrap" => Long(FlexWrap),
+        "justify-content" => Long(JustifyContent),
+        "align-items" => Long(AlignItems),
+        "align-self" => Long(AlignSelf),
+        "flex-grow" => Long(FlexGrow),
+        "flex-shrink" => Long(FlexShrink),
+        "flex-basis" => Long(FlexBasis),
+        "row-gap" => Long(RowGap),
+        "column-gap" => Long(ColumnGap),
+        "gap" => ShGap,
         _ => return None,
     })
 }
@@ -296,6 +343,8 @@ pub(crate) enum SpecValue {
     Size(SizeSpec),
     BoxSizing(BoxSizing),
     Position(PositionMode),
+    Float(Float),
+    Clear(Clear),
     FontSize(FontSizeSpec),
     FontWeight(FontWeightSpec),
     LineHeight(LineHeightSpec),
@@ -303,6 +352,13 @@ pub(crate) enum SpecValue {
     WhiteSpace(WhiteSpaceMode),
     Overflow(OverflowMode),
     Color(ColorSpec),
+    FlexDirection(FlexDirection),
+    FlexWrap(FlexWrap),
+    JustifyContent(JustifyContent),
+    AlignItems(AlignItems),
+    AlignSelf(AlignSelf),
+    /// `flex-grow` / `flex-shrink`: a non-negative number.
+    Number(f32),
 }
 
 // ---------------------------------------------------------------------------
@@ -338,9 +394,7 @@ fn parse_size(toks: &[Token], allow_auto: bool) -> Option<SizeSpec> {
                 None // unitless non-zero lengths are invalid
             }
         }
-        Token::Dimension {
-            value, unit, ..
-        } => match unit.to_ascii_lowercase().as_str() {
+        Token::Dimension { value, unit, .. } => match unit.to_ascii_lowercase().as_str() {
             "px" => Some(SizeSpec::Px(*value as f32)),
             "em" => Some(SizeSpec::Em(*value as f32)),
             "rem" => Some(SizeSpec::Rem(*value as f32)),
@@ -460,15 +514,14 @@ fn parse_line_height(toks: &[Token]) -> Option<SpecValue> {
                 return None;
             }
         }
-        Token::Dimension {
-            value, unit, ..
-        } if *value >= 0.0 => match unit.to_ascii_lowercase().as_str()
-        {
-            "px" => LineHeightSpec::Px(*value as f32),
-            "em" => LineHeightSpec::Em(*value as f32),
-            "rem" => LineHeightSpec::Rem(*value as f32),
-            _ => return None,
-        },
+        Token::Dimension { value, unit, .. } if *value >= 0.0 => {
+            match unit.to_ascii_lowercase().as_str() {
+                "px" => LineHeightSpec::Px(*value as f32),
+                "em" => LineHeightSpec::Em(*value as f32),
+                "rem" => LineHeightSpec::Rem(*value as f32),
+                _ => return None,
+            }
+        }
         Token::Percentage { value, .. } if *value >= 0.0 => LineHeightSpec::Percent(*value as f32),
         _ => return None,
     };
@@ -493,6 +546,7 @@ fn parse_display(toks: &[Token]) -> Option<SpecValue> {
             "inline" => DisplayMode::Inline,
             "inline-block" => DisplayMode::InlineBlock,
             "flex" => DisplayMode::Flex,
+            "inline-flex" => DisplayMode::InlineFlex,
             "grid" => DisplayMode::Grid,
             "list-item" => DisplayMode::ListItem,
             "none" => DisplayMode::None,
@@ -518,6 +572,31 @@ fn parse_position(toks: &[Token]) -> Option<SpecValue> {
             "relative" => PositionMode::Relative,
             "absolute" => PositionMode::Absolute,
             "fixed" => PositionMode::Fixed,
+            _ => return None,
+        }))
+    })
+}
+
+fn parse_float(toks: &[Token]) -> Option<SpecValue> {
+    parse_ident(toks, |n| {
+        Some(SpecValue::Float(match n {
+            "none" => Float::None,
+            "left" => Float::Left,
+            "right" => Float::Right,
+            // `inline-start`/`inline-end` are Planned (logical sides need a
+            // writing-mode model) — invalid, never faked.
+            _ => return None,
+        }))
+    })
+}
+
+fn parse_clear(toks: &[Token]) -> Option<SpecValue> {
+    parse_ident(toks, |n| {
+        Some(SpecValue::Clear(match n {
+            "none" => Clear::None,
+            "left" => Clear::Left,
+            "right" => Clear::Right,
+            "both" => Clear::Both,
             _ => return None,
         }))
     })
@@ -558,6 +637,100 @@ fn parse_overflow(toks: &[Token]) -> Option<SpecValue> {
     })
 }
 
+fn parse_flex_direction(toks: &[Token]) -> Option<SpecValue> {
+    parse_ident(toks, |n| {
+        Some(SpecValue::FlexDirection(match n {
+            "row" => FlexDirection::Row,
+            "row-reverse" => FlexDirection::RowReverse,
+            "column" => FlexDirection::Column,
+            "column-reverse" => FlexDirection::ColumnReverse,
+            _ => return None,
+        }))
+    })
+}
+
+fn parse_flex_wrap(toks: &[Token]) -> Option<SpecValue> {
+    parse_ident(toks, |n| {
+        Some(SpecValue::FlexWrap(match n {
+            "nowrap" => FlexWrap::NoWrap,
+            "wrap" => FlexWrap::Wrap,
+            // `wrap-reverse` is not modeled — invalid, never faked.
+            _ => return None,
+        }))
+    })
+}
+
+fn parse_justify_content(toks: &[Token]) -> Option<SpecValue> {
+    parse_ident(toks, |n| {
+        Some(SpecValue::JustifyContent(match n {
+            "flex-start" => JustifyContent::FlexStart,
+            "center" => JustifyContent::Center,
+            "flex-end" => JustifyContent::FlexEnd,
+            "space-between" => JustifyContent::SpaceBetween,
+            "space-around" => JustifyContent::SpaceAround,
+            // `space-evenly` and content-distribution keywords are Planned.
+            _ => return None,
+        }))
+    })
+}
+
+fn parse_align_items(toks: &[Token]) -> Option<SpecValue> {
+    parse_ident(toks, |n| {
+        Some(SpecValue::AlignItems(match n {
+            "stretch" => AlignItems::Stretch,
+            "center" => AlignItems::Center,
+            "flex-start" => AlignItems::FlexStart,
+            "flex-end" => AlignItems::FlexEnd,
+            // `baseline` is Planned (no baseline model in the frozen contract).
+            _ => return None,
+        }))
+    })
+}
+
+fn parse_align_self(toks: &[Token]) -> Option<SpecValue> {
+    parse_ident(toks, |n| {
+        Some(SpecValue::AlignSelf(match n {
+            "auto" => AlignSelf::Auto,
+            "stretch" => AlignSelf::Stretch,
+            "center" => AlignSelf::Center,
+            "flex-start" => AlignSelf::FlexStart,
+            "flex-end" => AlignSelf::FlexEnd,
+            _ => return None,
+        }))
+    })
+}
+
+/// `flex-grow` / `flex-shrink`: a single non-negative `<number>`.
+fn parse_flex_factor(toks: &[Token]) -> Option<SpecValue> {
+    if toks.len() != 1 {
+        return None;
+    }
+    match &toks[0] {
+        Token::Number { value, .. } if *value >= 0.0 => Some(SpecValue::Number(*value as f32)),
+        _ => None,
+    }
+}
+
+/// `flex-basis`: `auto`, `content` (treated as `auto` — intrinsic sizing is
+/// approximated by layout), or a non-negative `<length>`/`<percentage>`.
+fn parse_flex_basis(toks: &[Token]) -> Option<SpecValue> {
+    if toks.len() == 1 {
+        if let Token::Ident(name) = &toks[0] {
+            return match name.to_ascii_lowercase().as_str() {
+                "auto" | "content" => Some(SpecValue::Size(SizeSpec::Auto)),
+                _ => None,
+            };
+        }
+    }
+    Some(SpecValue::Size(non_negative(parse_size(toks, false)?)?))
+}
+
+/// `row-gap` / `column-gap`: a non-negative `<length>`/`<percentage>`
+/// (no `auto`).
+fn parse_gap(toks: &[Token]) -> Option<SpecValue> {
+    Some(SpecValue::Size(parse_edge(toks)?))
+}
+
 /// Parses one longhand declaration value for `prop` from raw value text.
 ///
 /// Returns `None` for values that are invalid for the property; the cascade
@@ -587,6 +760,8 @@ fn parse_value_inner(prop: Property, toks: &[Token]) -> Option<SpecValue> {
         Display => parse_display(toks),
         BoxSizing => parse_box_sizing(toks),
         Position => parse_position(toks),
+        Float => parse_float(toks),
+        Clear => parse_clear(toks),
         TextAlign => parse_text_align(toks),
         WhiteSpace => parse_white_space(toks),
         OverflowX | OverflowY => parse_overflow(toks),
@@ -609,6 +784,14 @@ fn parse_value_inner(prop: Property, toks: &[Token]) -> Option<SpecValue> {
         BorderTopWidth | BorderRightWidth | BorderBottomWidth | BorderLeftWidth => {
             Some(SpecValue::Size(parse_border_width(toks)?))
         }
+        FlexDirection => parse_flex_direction(toks),
+        FlexWrap => parse_flex_wrap(toks),
+        JustifyContent => parse_justify_content(toks),
+        AlignItems => parse_align_items(toks),
+        AlignSelf => parse_align_self(toks),
+        FlexGrow | FlexShrink => parse_flex_factor(toks),
+        FlexBasis => parse_flex_basis(toks),
+        RowGap | ColumnGap => parse_gap(toks),
     }
 }
 
@@ -1020,8 +1203,16 @@ fn edge_values<'a>(comps: &[&'a str]) -> Option<[&'a str; 4]> {
 fn is_border_style(s: &str) -> bool {
     matches!(
         s.to_ascii_lowercase().as_str(),
-        "none" | "hidden" | "dotted" | "dashed" | "solid" | "double" | "groove" | "ridge"
-            | "inset" | "outset"
+        "none"
+            | "hidden"
+            | "dotted"
+            | "dashed"
+            | "solid"
+            | "double"
+            | "groove"
+            | "ridge"
+            | "inset"
+            | "outset"
     )
 }
 
@@ -1059,7 +1250,10 @@ fn border_components<'a>(comps: &[&'a str]) -> Option<(&'a str, &'a str)> {
 /// Expands a declaration into the longhand (property, raw value) pairs it
 /// contributes to the cascade. Returns `None` when the shorthand value is
 /// invalid (the declaration then does not participate at all).
-pub(crate) fn expand_shorthand<'a>(target: Target, raw: &'a str) -> Option<Vec<(Property, &'a str)>> {
+pub(crate) fn expand_shorthand<'a>(
+    target: Target,
+    raw: &'a str,
+) -> Option<Vec<(Property, &'a str)>> {
     use Property::*;
     let comps = split_components(raw)?;
     // A CSS-wide keyword is only valid as the entire shorthand value.
@@ -1078,6 +1272,7 @@ pub(crate) fn expand_shorthand<'a>(target: Target, raw: &'a str) -> Option<Vec<(
             }
             Target::ShBorderStyle => Vec::new(),
             Target::ShOverflow => vec![(OverflowX, v), (OverflowY, v)],
+            Target::ShGap => vec![(RowGap, v), (ColumnGap, v)],
         });
     }
     if comps.iter().any(|c| is_css_wide(c)) {
@@ -1147,6 +1342,11 @@ pub(crate) fn expand_shorthand<'a>(target: Target, raw: &'a str) -> Option<Vec<(
             2 => Some(vec![(OverflowX, comps[0]), (OverflowY, comps[1])]),
             _ => None,
         },
+        Target::ShGap => match comps.len() {
+            1 => Some(vec![(RowGap, comps[0]), (ColumnGap, comps[0])]),
+            2 => Some(vec![(RowGap, comps[0]), (ColumnGap, comps[1])]),
+            _ => None,
+        },
     }
 }
 
@@ -1200,6 +1400,18 @@ impl Property {
             31 => BorderRightColor,
             32 => BorderBottomColor,
             33 => BorderLeftColor,
+            34 => FlexDirection,
+            35 => FlexWrap,
+            36 => JustifyContent,
+            37 => AlignItems,
+            38 => AlignSelf,
+            39 => FlexGrow,
+            40 => FlexShrink,
+            41 => FlexBasis,
+            42 => RowGap,
+            43 => ColumnGap,
+            44 => Float,
+            45 => Clear,
             _ => panic!("property index out of range"),
         }
     }
@@ -1211,32 +1423,125 @@ mod tests {
 
     #[test]
     fn named_colors() {
-        assert_eq!(parse_color("red"), Some(Color { r: 255, g: 0, b: 0, a: 255 }));
-        assert_eq!(parse_color("Rebeccapurple"), Some(Color { r: 102, g: 51, b: 153, a: 255 }));
+        assert_eq!(
+            parse_color("red"),
+            Some(Color {
+                r: 255,
+                g: 0,
+                b: 0,
+                a: 255
+            })
+        );
+        assert_eq!(
+            parse_color("Rebeccapurple"),
+            Some(Color {
+                r: 102,
+                g: 51,
+                b: 153,
+                a: 255
+            })
+        );
         assert_eq!(parse_color("transparent"), Some(Color::TRANSPARENT));
         assert_eq!(parse_color("gray"), parse_color("grey"));
-        assert_eq!(parse_color("darkslategray"), Some(Color { r: 47, g: 79, b: 79, a: 255 }));
-        assert_eq!(parse_color("YELLOW"), Some(Color { r: 255, g: 255, b: 0, a: 255 }));
+        assert_eq!(
+            parse_color("darkslategray"),
+            Some(Color {
+                r: 47,
+                g: 79,
+                b: 79,
+                a: 255
+            })
+        );
+        assert_eq!(
+            parse_color("YELLOW"),
+            Some(Color {
+                r: 255,
+                g: 255,
+                b: 0,
+                a: 255
+            })
+        );
         assert_eq!(parse_color("notacolor"), None);
     }
 
     #[test]
     fn hex_colors() {
-        assert_eq!(parse_color("#fff"), Some(Color { r: 255, g: 255, b: 255, a: 255 }));
-        assert_eq!(parse_color("#F00"), Some(Color { r: 255, g: 0, b: 0, a: 255 }));
-        assert_eq!(parse_color("#00ff00"), Some(Color { r: 0, g: 255, b: 0, a: 255 }));
-        assert_eq!(parse_color("#1234"), Some(Color { r: 0x11, g: 0x22, b: 0x33, a: 0x44 }));
-        assert_eq!(parse_color("#11223344"), Some(Color { r: 0x11, g: 0x22, b: 0x33, a: 0x44 }));
+        assert_eq!(
+            parse_color("#fff"),
+            Some(Color {
+                r: 255,
+                g: 255,
+                b: 255,
+                a: 255
+            })
+        );
+        assert_eq!(
+            parse_color("#F00"),
+            Some(Color {
+                r: 255,
+                g: 0,
+                b: 0,
+                a: 255
+            })
+        );
+        assert_eq!(
+            parse_color("#00ff00"),
+            Some(Color {
+                r: 0,
+                g: 255,
+                b: 0,
+                a: 255
+            })
+        );
+        assert_eq!(
+            parse_color("#1234"),
+            Some(Color {
+                r: 0x11,
+                g: 0x22,
+                b: 0x33,
+                a: 0x44
+            })
+        );
+        assert_eq!(
+            parse_color("#11223344"),
+            Some(Color {
+                r: 0x11,
+                g: 0x22,
+                b: 0x33,
+                a: 0x44
+            })
+        );
         assert_eq!(parse_color("#12"), None);
     }
 
     #[test]
     fn rgb_and_rgba() {
-        assert_eq!(parse_color("rgb(255, 0, 0)"), Some(Color { r: 255, g: 0, b: 0, a: 255 }));
-        assert_eq!(parse_color("rgba(255, 0, 0, 0.5)"), Some(Color { r: 255, g: 0, b: 0, a: 128 }));
+        assert_eq!(
+            parse_color("rgb(255, 0, 0)"),
+            Some(Color {
+                r: 255,
+                g: 0,
+                b: 0,
+                a: 255
+            })
+        );
+        assert_eq!(
+            parse_color("rgba(255, 0, 0, 0.5)"),
+            Some(Color {
+                r: 255,
+                g: 0,
+                b: 0,
+                a: 128
+            })
+        );
         assert_eq!(
             parse_color("rgb(100% 0% 50% / 25%)"),
-            Some(Color { r: 255, g: 0, b: 128, a: 64 })
+            Some(Color {
+                r: 255,
+                g: 0,
+                b: 128,
+                a: 64
+            })
         );
         assert_eq!(parse_color("rgb(1, 2)"), None);
         assert_eq!(parse_color("rgb(1, 2, 3, 4, 5)"), None);
@@ -1244,25 +1549,55 @@ mod tests {
 
     #[test]
     fn size_values() {
-        assert_eq!(parse_value(Property::Width, "auto"), Some(SpecValue::Size(SizeSpec::Auto)));
-        assert_eq!(parse_value(Property::Width, "10px"), Some(SpecValue::Size(SizeSpec::Px(10.0))));
-        assert_eq!(parse_value(Property::Width, "2em"), Some(SpecValue::Size(SizeSpec::Em(2.0))));
-        assert_eq!(parse_value(Property::Width, "3rem"), Some(SpecValue::Size(SizeSpec::Rem(3.0))));
-        assert_eq!(parse_value(Property::Width, "50%"), Some(SpecValue::Size(SizeSpec::Percent(50.0))));
-        assert_eq!(parse_value(Property::Width, "0"), Some(SpecValue::Size(SizeSpec::Px(0.0))));
+        assert_eq!(
+            parse_value(Property::Width, "auto"),
+            Some(SpecValue::Size(SizeSpec::Auto))
+        );
+        assert_eq!(
+            parse_value(Property::Width, "10px"),
+            Some(SpecValue::Size(SizeSpec::Px(10.0)))
+        );
+        assert_eq!(
+            parse_value(Property::Width, "2em"),
+            Some(SpecValue::Size(SizeSpec::Em(2.0)))
+        );
+        assert_eq!(
+            parse_value(Property::Width, "3rem"),
+            Some(SpecValue::Size(SizeSpec::Rem(3.0)))
+        );
+        assert_eq!(
+            parse_value(Property::Width, "50%"),
+            Some(SpecValue::Size(SizeSpec::Percent(50.0)))
+        );
+        assert_eq!(
+            parse_value(Property::Width, "0"),
+            Some(SpecValue::Size(SizeSpec::Px(0.0)))
+        );
         // Unitless non-zero and negative widths are invalid.
         assert_eq!(parse_value(Property::Width, "10"), None);
         assert_eq!(parse_value(Property::Width, "-5px"), None);
         // Margins accept negatives; padding does not accept `auto`.
-        assert_eq!(parse_value(Property::MarginTop, "-5px"), Some(SpecValue::Size(SizeSpec::Px(-5.0))));
+        assert_eq!(
+            parse_value(Property::MarginTop, "-5px"),
+            Some(SpecValue::Size(SizeSpec::Px(-5.0)))
+        );
         assert_eq!(parse_value(Property::PaddingTop, "auto"), None);
     }
 
     #[test]
     fn global_keywords_and_font_values() {
-        assert_eq!(parse_value(Property::Color, "inherit"), Some(SpecValue::Global(GlobalKeyword::Inherit)));
-        assert_eq!(parse_value(Property::Width, "initial"), Some(SpecValue::Global(GlobalKeyword::Initial)));
-        assert_eq!(parse_value(Property::Display, "unset"), Some(SpecValue::Global(GlobalKeyword::Unset)));
+        assert_eq!(
+            parse_value(Property::Color, "inherit"),
+            Some(SpecValue::Global(GlobalKeyword::Inherit))
+        );
+        assert_eq!(
+            parse_value(Property::Width, "initial"),
+            Some(SpecValue::Global(GlobalKeyword::Initial))
+        );
+        assert_eq!(
+            parse_value(Property::Display, "unset"),
+            Some(SpecValue::Global(GlobalKeyword::Unset))
+        );
         assert_eq!(
             parse_value(Property::FontSize, "xx-large"),
             Some(SpecValue::FontSize(FontSizeSpec::Abs(AbsFontSize::XxLarge)))
@@ -1300,12 +1635,15 @@ mod tests {
     #[test]
     fn shorthand_expansion() {
         let margin = expand_shorthand(Target::ShMargin, "1px 2px 3px 4px").unwrap();
-        assert_eq!(margin, vec![
-            (Property::MarginTop, "1px"),
-            (Property::MarginRight, "2px"),
-            (Property::MarginBottom, "3px"),
-            (Property::MarginLeft, "4px"),
-        ]);
+        assert_eq!(
+            margin,
+            vec![
+                (Property::MarginTop, "1px"),
+                (Property::MarginRight, "2px"),
+                (Property::MarginBottom, "3px"),
+                (Property::MarginLeft, "4px"),
+            ]
+        );
         let two = expand_shorthand(Target::ShPadding, "1px 2px").unwrap();
         assert_eq!(two[0], (Property::PaddingTop, "1px"));
         assert_eq!(two[1], (Property::PaddingRight, "2px"));
@@ -1319,7 +1657,13 @@ mod tests {
         assert!(expand_shorthand(Target::ShMargin, "inherit 2px").is_none());
         // overflow: 1 or 2 components.
         let ov = expand_shorthand(Target::ShOverflow, "hidden").unwrap();
-        assert_eq!(ov, vec![(Property::OverflowX, "hidden"), (Property::OverflowY, "hidden")]);
+        assert_eq!(
+            ov,
+            vec![
+                (Property::OverflowX, "hidden"),
+                (Property::OverflowY, "hidden")
+            ]
+        );
         assert!(expand_shorthand(Target::ShOverflow, "a b c").is_none());
     }
 
@@ -1352,16 +1696,22 @@ mod tests {
     #[test]
     fn border_color_shorthand_expansion() {
         let two = expand_shorthand(Target::ShBorderColor, "red blue").unwrap();
-        assert_eq!(two, vec![
-            (Property::BorderTopColor, "red"),
-            (Property::BorderRightColor, "blue"),
-            (Property::BorderBottomColor, "red"),
-            (Property::BorderLeftColor, "blue"),
-        ]);
+        assert_eq!(
+            two,
+            vec![
+                (Property::BorderTopColor, "red"),
+                (Property::BorderRightColor, "blue"),
+                (Property::BorderBottomColor, "red"),
+                (Property::BorderLeftColor, "blue"),
+            ]
+        );
         let one = expand_shorthand(Target::ShBorderColor, "currentcolor").unwrap();
         assert!(one.iter().all(|(_, v)| *v == "currentcolor"));
         // The `border-style` shorthand validates but contributes nothing.
-        assert_eq!(expand_shorthand(Target::ShBorderStyle, "solid dotted"), Some(Vec::new()));
+        assert_eq!(
+            expand_shorthand(Target::ShBorderStyle, "solid dotted"),
+            Some(Vec::new())
+        );
         assert!(expand_shorthand(Target::ShBorderStyle, "solid bogus").is_none());
     }
 
@@ -1375,7 +1725,10 @@ mod tests {
     #[test]
     fn property_name_mapping() {
         assert_eq!(target_for("color"), Some(Target::Long(Property::Color)));
-        assert_eq!(target_for("background-color"), Some(Target::Long(Property::BackgroundColor)));
+        assert_eq!(
+            target_for("background-color"),
+            Some(Target::Long(Property::BackgroundColor))
+        );
         assert_eq!(target_for("margin"), Some(Target::ShMargin));
         assert_eq!(
             target_for("border-top-color"),

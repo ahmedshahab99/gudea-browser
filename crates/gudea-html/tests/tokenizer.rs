@@ -145,10 +145,12 @@ fn comments_basic_and_terminators() {
     );
     assert!(errs.is_empty(), "unexpected errors: {:?}", errs);
 
-    // `--!>` terminates a comment too.
+    // `--!>` terminates a comment too, with an incorrectly-closed-comment
+    // parse error (the spec's "incorrectly-closed-comment").
     let (tokens, errs) = tokenize("<!--x--!>");
     assert_eq!(tokens, vec![Token::Comment("x".into()), Token::EndOfFile]);
-    assert!(errs.is_empty(), "unexpected errors: {:?}", errs);
+    assert_eq!(errs.len(), 1);
+    assert!(errs[0].message.contains("incorrectly closed"), "{errs:?}");
 
     // `<!--a--->`: only the final `-->` closes; data is `a-`.
     let (tokens, errs) = tokenize("<!--a--->");
@@ -316,7 +318,9 @@ fn named_reference_edge_cases() {
         vec![Token::Character("&bogus;".into()), Token::EndOfFile]
     );
     assert_eq!(errs.len(), 1);
-    assert!(errs[0].message.contains("unknown named character reference"));
+    assert!(errs[0]
+        .message
+        .contains("unknown named character reference"));
 
     // Longest legacy prefix: `&notit;` -> `¬it;` (with missing-semicolon).
     let (tokens, errs) = tokenize("&notit;");

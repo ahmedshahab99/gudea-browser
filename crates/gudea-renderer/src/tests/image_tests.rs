@@ -14,9 +14,7 @@ use gudea_layout::Rect;
 use super::{rgb, rgba};
 
 fn temp_path(name: &str) -> PathBuf {
-    std::env::temp_dir()
-        .join("gudea-renderer-tests")
-        .join(name)
+    std::env::temp_dir().join("gudea-renderer-tests").join(name)
 }
 
 /// Standard CRC-32 check vector ("123456789" → 0xCBF43926) plus empty.
@@ -71,10 +69,7 @@ fn png_structure_and_stored_deflate_round_trip() {
     let png = encode_png(&canvas).expect("encode png");
 
     // Signature.
-    assert_eq!(
-        &png[..8],
-        &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]
-    );
+    assert_eq!(&png[..8], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
 
     // Chunk walk with CRC verification.
     let mut i = 8usize;
@@ -85,8 +80,12 @@ fn png_structure_and_stored_deflate_round_trip() {
         let len = u32::from_be_bytes([png[i], png[i + 1], png[i + 2], png[i + 3]]) as usize;
         let kind: [u8; 4] = png[i + 4..i + 8].try_into().expect("kind");
         let body = &png[i + 8..i + 8 + len];
-        let stored_crc =
-            u32::from_be_bytes([png[i + 8 + len], png[i + 9 + len], png[i + 10 + len], png[i + 11 + len]]);
+        let stored_crc = u32::from_be_bytes([
+            png[i + 8 + len],
+            png[i + 9 + len],
+            png[i + 10 + len],
+            png[i + 11 + len],
+        ]);
         let mut crc_input = kind.to_vec();
         crc_input.extend_from_slice(body);
         assert_eq!(crc32(&crc_input), stored_crc, "chunk CRC mismatch");

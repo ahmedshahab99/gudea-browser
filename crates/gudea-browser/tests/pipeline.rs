@@ -84,7 +84,11 @@ fn render_sample_html_to_png() {
     let summary = render_html_file(&fixture_path(), &out, width).expect("render to png");
 
     let bytes = fs::read(&out).expect("read png");
-    assert!(bytes.len() > 1024, "PNG should exceed 1KB, got {}", bytes.len());
+    assert!(
+        bytes.len() > 1024,
+        "PNG should exceed 1KB, got {}",
+        bytes.len()
+    );
 
     let (png_w, png_h) = png_dimensions(&bytes);
     assert_eq!(png_w, width, "IHDR width must be the viewport width");

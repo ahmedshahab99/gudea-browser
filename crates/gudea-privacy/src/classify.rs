@@ -233,8 +233,14 @@ mod tests {
     #[test]
     fn parse_host_extracts_host() {
         assert_eq!(parse_host("http://example.com/a?b#c"), Some("example.com"));
-        assert_eq!(parse_host("https://example.com:8443/x"), Some("example.com"));
-        assert_eq!(parse_host("http://user:pw@sub.example.com/"), Some("sub.example.com"));
+        assert_eq!(
+            parse_host("https://example.com:8443/x"),
+            Some("example.com")
+        );
+        assert_eq!(
+            parse_host("http://user:pw@sub.example.com/"),
+            Some("sub.example.com")
+        );
         assert_eq!(parse_host("example.com/path"), Some("example.com"));
         assert_eq!(parse_host("http://[::1]:8080/"), Some("[::1]"));
         assert_eq!(parse_host("http:///path"), None);
@@ -262,25 +268,58 @@ mod tests {
 
     #[test]
     fn infer_type_from_extension() {
-        assert_eq!(infer_resource_type("https://a/x/app.js", None), ResourceType::Script);
-        assert_eq!(infer_resource_type("https://a/x/site.css?v=1", None), ResourceType::Stylesheet);
-        assert_eq!(infer_resource_type("https://a/x/logo.PNG", None), ResourceType::Image);
-        assert_eq!(infer_resource_type("https://a/f.woff2", None), ResourceType::Font);
-        assert_eq!(infer_resource_type("https://a/v.mp4", None), ResourceType::Media);
-        assert_eq!(infer_resource_type("https://a/page.html", None), ResourceType::Document);
+        assert_eq!(
+            infer_resource_type("https://a/x/app.js", None),
+            ResourceType::Script
+        );
+        assert_eq!(
+            infer_resource_type("https://a/x/site.css?v=1", None),
+            ResourceType::Stylesheet
+        );
+        assert_eq!(
+            infer_resource_type("https://a/x/logo.PNG", None),
+            ResourceType::Image
+        );
+        assert_eq!(
+            infer_resource_type("https://a/f.woff2", None),
+            ResourceType::Font
+        );
+        assert_eq!(
+            infer_resource_type("https://a/v.mp4", None),
+            ResourceType::Media
+        );
+        assert_eq!(
+            infer_resource_type("https://a/page.html", None),
+            ResourceType::Document
+        );
     }
 
     #[test]
     fn infer_type_from_accept_hint() {
-        assert_eq!(infer_resource_type("https://a/x", Some("text/css")), ResourceType::Stylesheet);
-        assert_eq!(infer_resource_type("https://a/x", Some("image/webp,*/*")), ResourceType::Image);
-        assert_eq!(infer_resource_type("https://a/x", Some("*/*")), ResourceType::Other);
-        assert_eq!(infer_resource_type("https://a/x.tar.gz", None), ResourceType::Other);
+        assert_eq!(
+            infer_resource_type("https://a/x", Some("text/css")),
+            ResourceType::Stylesheet
+        );
+        assert_eq!(
+            infer_resource_type("https://a/x", Some("image/webp,*/*")),
+            ResourceType::Image
+        );
+        assert_eq!(
+            infer_resource_type("https://a/x", Some("*/*")),
+            ResourceType::Other
+        );
+        assert_eq!(
+            infer_resource_type("https://a/x.tar.gz", None),
+            ResourceType::Other
+        );
     }
 
     #[test]
     fn keyword_round_trip() {
-        assert_eq!(ResourceType::from_keyword("xmlhttprequest"), Some(ResourceType::Xhr));
+        assert_eq!(
+            ResourceType::from_keyword("xmlhttprequest"),
+            Some(ResourceType::Xhr)
+        );
         assert_eq!(ResourceType::from_keyword("xhr"), Some(ResourceType::Xhr));
         assert_eq!(ResourceType::from_keyword("nope"), None);
         assert_eq!(ResourceType::Websocket.keyword(), "websocket");

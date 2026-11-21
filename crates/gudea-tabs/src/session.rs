@@ -189,8 +189,10 @@ impl<S: KvStore> SessionStore<S> {
             )?;
         }
         for ws in model.workspaces() {
-            self.store
-                .put(&entity_key(gen, "ws", ws.id.as_u64()), &encode_workspace(ws))?;
+            self.store.put(
+                &entity_key(gen, "ws", ws.id.as_u64()),
+                &encode_workspace(ws),
+            )?;
         }
         for (i, entry) in model.recently_closed().iter().enumerate() {
             self.store
@@ -298,8 +300,9 @@ impl<S: KvStore> SessionStore<S> {
                     model.groups.insert(g.id, g);
                 }
                 Some("ws") => {
-                    let w = decode_workspace(&bytes)
-                        .ok_or_else(|| SessionError::Corrupt("malformed workspace record".into()))?;
+                    let w = decode_workspace(&bytes).ok_or_else(|| {
+                        SessionError::Corrupt("malformed workspace record".into())
+                    })?;
                     model.workspaces.insert(w.id, w);
                 }
                 Some("closed") => {
@@ -653,7 +656,10 @@ fn validate(model: &TabModel) -> Result<(), String> {
                 }
                 WorkspaceItem::Group(g) => match model.groups.get(g) {
                     None => {
-                        return Err(format!("workspace {} references missing group {}", ws.id, g))
+                        return Err(format!(
+                            "workspace {} references missing group {}",
+                            ws.id, g
+                        ))
                     }
                     Some(group) => {
                         *group_placed.entry(*g).or_insert(0) += 1;
@@ -703,7 +709,9 @@ mod tests {
     fn sample_model() -> TabModel {
         let mut model = TabModel::new();
         let ws = model.create_workspace("Work");
-        let g = model.create_group(ws, "Research", GroupColor::Blue).unwrap();
+        let g = model
+            .create_group(ws, "Research", GroupColor::Blue)
+            .unwrap();
         let t1 = model.create_tab(ws, "https://a.example/", "A", 10).unwrap();
         let t2 = model.create_tab(ws, "https://b.example/", "B", 20).unwrap();
         model.move_tab_to_group(t1, g, 0).unwrap();

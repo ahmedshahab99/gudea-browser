@@ -32,7 +32,9 @@ fn bookmarks_tree_ops() {
     assert_eq!(b.get(root).unwrap().title, "Bookmarks Bar");
 
     let f1 = b.add_folder(root, "News", 100).unwrap();
-    let b1 = b.add_bookmark(root, "GUDEA", "https://gu.dea", 110).unwrap();
+    let b1 = b
+        .add_bookmark(root, "GUDEA", "https://gu.dea", 110)
+        .unwrap();
     let f2 = b.add_folder(root, "Dev", 120).unwrap();
     let b2 = b
         .add_bookmark(f1, "Rust Blog", "https://blog.rust", 130)
@@ -98,7 +100,7 @@ fn bookmarks_move_and_cycle_rejection() {
     assert!(b.move_node(root, f1).is_err()); // root is immovable
     assert!(b.move_node(f1, 9999).is_err()); // missing target
     assert!(b.move_node(9999, f1).is_err()); // missing node
-    // Nothing moved: f2's subtree is untouched.
+                                             // Nothing moved: f2's subtree is untouched.
     assert_eq!(b.get(sub).unwrap().parent, Some(f2));
 
     // Moved nodes append to the end of the new parent's children.

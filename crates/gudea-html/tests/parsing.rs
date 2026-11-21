@@ -7,7 +7,7 @@
 //! tokenizer.
 
 use gudea_dom::{Document, NodeData, NodeId};
-use gudea_html::parse;
+use gudea_html::{parse, parse_traced, Token};
 
 // ---- small helpers ---------------------------------------------------------
 
@@ -68,6 +68,58 @@ fn doctype_of(doc: &Document, root: NodeId) -> (String, String, String) {
 // ---- structure tests -------------------------------------------------------
 
 #[test]
+fn traced_parse_records_the_tree_builders_token_stream() {
+    let trace = parse_traced("<!DOCTYPE html><script>a < b &amp;</script><p>x</p>");
+    // RAWTEXT is one character token (not decoded) followed by its end tag;
+    // the final EndOfFile is part of the stream but not of corpus summaries.
+    let kinds: Vec<String> = trace
+        .tokens
+        .iter()
+        .map(|t| match t {
+            Token::Doctype { .. } => "doctype".to_string(),
+            Token::StartTag { name, .. } => format!("start:{name}"),
+            Token::EndTag { name } => format!("end:{name}"),
+            Token::Character(data) => format!("char:{data}"),
+            Token::Comment(data) => format!("comment:{data}"),
+            Token::EndOfFile => "eof".to_string(),
+        })
+        .collect();
+    assert_eq!(
+        kinds,
+        vec![
+            "doctype",
+            "start:script",
+            "char:a < b &amp;",
+            "end:script",
+            "start:p",
+            "char:x",
+            "end:p",
+            "eof"
+        ]
+    );
+    assert!(trace.errors.is_empty(), "{:?}", trace.errors);
+    assert!(
+        trace.tokenize_errors.is_empty(),
+        "{:?}",
+        trace.tokenize_errors
+    );
+    let body = child(
+        &trace.document,
+        child(&trace.document, trace.document.root(), "html"),
+        "body",
+    );
+    assert_eq!(doc_text_find(&trace.document, body), Some("a < b &amp;"));
+}
+
+/// First non-empty text descendant, used by the trace test above.
+fn doc_text_find(doc: &Document, root: NodeId) -> Option<&str> {
+    doc.walk(root).find_map(|id| match doc.data(id) {
+        Some(NodeData::Text(t)) if !t.is_empty() => Some(t.as_str()),
+        _ => None,
+    })
+}
+
+#[test]
 fn full_document_exact_structure() {
     let input = "<!DOCTYPE html><html><head><title>T</title></head><body><p>Hi</p></body></html>";
     let result = parse(input);
@@ -109,7 +161,11 @@ fn implied_html_and_body_from_fragment() {
     // Creating the body implies an empty `head` first (real browsers always
     // emit `<head></head>` before the body — verified against Edge), so a
     // pure body fragment still has html > head + body.
-    assert_eq!(element_children(doc, html).len(), 2, "html has implied head + body");
+    assert_eq!(
+        element_children(doc, html).len(),
+        2,
+        "html has implied head + body"
+    );
     let body = child(doc, html, "body");
     let kids = element_children(doc, body);
     assert_eq!(kids.len(), 2, "second <p> implicitly closes the first");
@@ -439,14 +495,22 @@ fn duplicate_doctype_records_error() {
 
 #[test]
 fn body_end_closes_open_elements() {
+    // Strict WHATWG: `</body>` only switches to "after body"; it does not pop
+    // the stack. The trailing character is a parse error and is reprocessed
+    // in "in body", so it lands inside the still-open <p>.
     let result = parse("<body><p>x</body>y");
     let doc = &result.document;
     let body = child(doc, child(doc, doc.root(), "html"), "body");
     let kids = element_children(doc, body);
-    assert_eq!(kids.len(), 1, "p is closed by </body>");
+    assert_eq!(kids.len(), 1, "p remains open across </body>");
     assert_eq!(doc.tag_name(kids[0]), Some("p"));
-    assert_eq!(doc.text_content(kids[0]), "x");
-    assert_eq!(text_children(doc, body), vec!["y".to_string()]);
+    assert_eq!(doc.text_content(kids[0]), "xy");
+    assert!(text_children(doc, body).is_empty());
+    assert_eq!(
+        result.errors.len(),
+        1,
+        "trailing character is a parse error"
+    );
 }
 
 #[test]
@@ -488,24 +552,51 @@ fn stray_end_tags_record_errors_and_are_ignored() {
 }
 
 #[test]
+fn stray_p_end_tag_inserts_empty_p() {
+    // Strict WHATWG: a `</p>` with no open p is a parse error and inserts an
+    // empty <p> element (html5lib/parse5 behaviour).
+    let result = parse("<!DOCTYPE html><div>x</p>y</div>");
+    assert_eq!(
+        result.document.serialize(result.document.root()),
+        "<!DOCTYPE html><html><head></head><body><div>x<p></p>y</div></body></html>"
+    );
+    assert_eq!(result.errors.len(), 1, "stray </p> is a parse error");
+    assert!(
+        result.errors[0].message.contains("</p>"),
+        "{:?}",
+        result.errors
+    );
+}
+
+#[test]
 fn end_tag_closes_nearest_matching_element() {
-    // Formatting elements crossing close tags nest (no adoption agency).
+    // Misnested formatting elements now go through the adoption agency
+    // algorithm. `</b>` closes the inner `i` too and removes `b` from the
+    // active formatting list; the following text reconstructs a new `i`.
+    // (Non-formatting end tags still use the simple nearest-match rule.)
     let result = parse("<b><i>x</b>y</i>");
     let doc = &result.document;
     let body = child(doc, child(doc, doc.root(), "html"), "body");
     let kids = element_children(doc, body);
-    // One element child (<b>, with <i>x</i> nested inside) plus the trailing
-    // text "y" — the end tag </i> is stray and inserts nothing.
-    assert_eq!(kids.len(), 1);
+    assert_eq!(kids.len(), 2);
     assert_eq!(doc.children(body).len(), 2);
     assert_eq!(doc.tag_name(kids[0]), Some("b"));
+    assert_eq!(doc.tag_name(kids[1]), Some("i"));
     let inner = child(doc, kids[0], "i");
     assert_eq!(doc.text_content(inner), "x");
     assert_eq!(doc.text_content(kids[0]), "x");
-    assert_eq!(text_children(doc, body), vec!["y".to_string()]);
+    assert_eq!(doc.text_content(kids[1]), "y");
+    assert!(text_children(doc, body).is_empty());
+    assert_eq!(
+        doc.serialize(doc.root()),
+        "<html><head></head><body><b><i>x</i></b><i>y</i></body></html>"
+    );
     assert!(
-        result.errors.iter().any(|e| e.message.contains("stray")),
-        "the unmatched </i> is a stray end tag: {:?}",
+        result
+            .errors
+            .iter()
+            .any(|e| e.message.contains("misnested")),
+        "the crossing </b> must record a misnesting parse error: {:?}",
         result.errors
     );
 }
@@ -590,4 +681,80 @@ fn serialization_reaches_fixed_point() {
         let s2 = r2.document.serialize(r2.document.root());
         assert_eq!(s1, s2, "parse/serialize not a fixed point for {input:?}");
     }
+}
+
+// ---- AFE reconstruction call sites (strict WHATWG) -------------------------
+
+fn body_html(input: &str) -> String {
+    let result = parse(input);
+    result.document.serialize(result.document.root())
+}
+
+#[test]
+fn formatting_reconstructs_on_text_not_heading_start_tag() {
+    // <h1> has its own "in body" rule with no reconstruction step; the
+    // following Character token reconstructs <b> *inside* the heading.
+    assert_eq!(
+        body_html("<!DOCTYPE html><p>one<b>bold<h1>head</h1>"),
+        "<!DOCTYPE html><html><head></head><body><p>one<b>bold</b></p><h1><b>head</b></h1></body></html>"
+    );
+}
+
+#[test]
+fn formatting_reconstructs_on_text_not_li_dd_or_dt_start_tag() {
+    assert_eq!(
+        body_html("<!DOCTYPE html><ul><li class=\"first\"><b>bold<li class=\"second\">second</ul>"),
+        "<!DOCTYPE html><html><head></head><body><ul><li class=\"first\"><b>bold</b></li><li class=\"second\"><b>second</b></li></ul></body></html>"
+    );
+    // The <i> start tag does reconstruct (formatting element), so <b> wraps
+    // <i>; <dd> itself does not reconstruct.
+    assert_eq!(
+        body_html("<!DOCTYPE html><dl><dt><b>term<dd><i>desc</dl>"),
+        "<!DOCTYPE html><html><head></head><body><dl><dt><b>term</b></dt><dd><b><i>desc</i></b></dd></dl></body></html>"
+    );
+}
+
+#[test]
+fn in_select_ignores_formatting_tags() {
+    // Strict WHATWG "in select": formatting tags are parse errors and are
+    // ignored, so options contain only text (html5lib/parse5 behaviour).
+    let result = parse("<!DOCTYPE html><select><optgroup label=\"A\"><option><b>one</option><option>two</optgroup><option>three</select>");
+    assert_eq!(
+        result.document.serialize(result.document.root()),
+        "<!DOCTYPE html><html><head></head><body><select><optgroup label=\"A\"><option>one</option><option>two</option></optgroup><option>three</option></select></body></html>"
+    );
+    assert_eq!(result.errors.len(), 1, "ignored <b> is a parse error");
+    assert!(
+        result.errors[0].message.contains("<b>"),
+        "{:?}",
+        result.errors
+    );
+}
+
+#[test]
+fn formatting_reconstructs_on_text_not_block_start_tag() {
+    // The `</p>` is stray (the <div> already closed the p): strict WHATWG
+    // inserts an empty <p></p> as a sibling.
+    assert_eq!(
+        body_html("<!DOCTYPE html><div><p>a<b>bold<div>c</div></p></div>"),
+        "<!DOCTYPE html><html><head></head><body><div><p>a<b>bold</b></p><div><b>c</b></div><p></p></div></body></html>"
+    );
+}
+
+#[test]
+fn whitespace_after_body_does_not_reconstruct_formatting() {
+    // `</body>`/`</html>` do not pop the stack: both newlines land inside the
+    // still-open <b>. No *new* <b> elements are reconstructed.
+    let result = parse("<!DOCTYPE html><b>bold</body>\n</html>\n");
+    assert_eq!(
+        result.document.serialize(result.document.root()),
+        "<!DOCTYPE html><html><head></head><body><b>bold\n\n</b></body></html>"
+    );
+    let mut saw_b = 0;
+    for id in result.document.walk(result.document.root()) {
+        if result.document.tag_name(id) == Some("b") {
+            saw_b += 1;
+        }
+    }
+    assert_eq!(saw_b, 1, "whitespace must not reconstruct <b>");
 }

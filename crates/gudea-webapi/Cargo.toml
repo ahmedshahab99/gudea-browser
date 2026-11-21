@@ -1,0 +1,14 @@
+[package]
+name = "gudea-webapi"
+description = "GUDEA WebAPI - real JavaScript to DOM bindings over the arena DOM: document, elements, console, deterministic timers and events."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+gudea-javascript = { path = "../gudea-javascript" }
+gudea-dom = { path = "../gudea-dom" }
+gudea-engine = { path = "../gudea-engine" }
+gudea-css = { path = "../gudea-css" }
+gudea-html = { path = "../gudea-html" }

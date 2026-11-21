@@ -1,0 +1,286 @@
+//! Pure navigation helpers: address-entry buffer, URL detection, and loading
+//! page bytes through `gudea-network`'s audited fetch layer.
+//!
+//! There is no widget-toolkit address bar in this milestone: typed text is
+//! echoed in the native window title. Keeping the buffer logic here (free of
+//! winit types) makes it fully deterministic and unit-testable.
+
+use std::path::PathBuf;
+
+use crate::options::PageSource;
+
+/// A normalized key intent, independent of any windowing toolkit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InputKey {
+    Char(char),
+    Backspace,
+    Enter,
+    Escape,
+    Reload,
+    Other,
+}
+
+/// What the window should do after a key is applied to the buffer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InputAction {
+    None,
+    Navigate(String),
+    Reload,
+    Exit,
+}
+
+/// The typed address buffer. Printable characters append, Backspace pops one
+/// Unicode scalar, and Enter hands the buffer to the loader and clears it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AddressInput {
+    buffer: String,
+}
+
+impl AddressInput {
+    pub fn new() -> Self {
+        AddressInput {
+            buffer: String::new(),
+        }
+    }
+
+    pub fn buffer(&self) -> &str {
+        &self.buffer
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.buffer.is_empty()
+    }
+
+    /// Append a printable character. Control characters are ignored, so a
+    /// stray newline can never enter a navigation target.
+    pub fn push_char(&mut self, c: char) {
+        if !c.is_control() {
+            self.buffer.push(c);
+        }
+    }
+
+    /// Remove the last Unicode scalar (no-op on an empty buffer).
+    pub fn backspace(&mut self) {
+        self.buffer.pop();
+    }
+
+    pub fn clear(&mut self) {
+        self.buffer.clear();
+    }
+
+    /// Apply a key and return the resulting action.
+    pub fn process(&mut self, key: InputKey) -> InputAction {
+        match key {
+            InputKey::Char(c) => {
+                self.push_char(c);
+                InputAction::None
+            }
+            InputKey::Backspace => {
+                self.backspace();
+                InputAction::None
+            }
+            InputKey::Enter => {
+                if self.buffer.is_empty() {
+                    InputAction::None
+                } else {
+                    InputAction::Navigate(std::mem::take(&mut self.buffer))
+                }
+            }
+            InputKey::Escape => InputAction::Exit,
+            InputKey::Reload => InputAction::Reload,
+            InputKey::Other => InputAction::None,
+        }
+    }
+}
+
+/// True for an absolute HTTP(S) URL; anything else is a local file path.
+pub fn is_url(location: &str) -> bool {
+    let lower = location.to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
+/// Human-readable label for the currently displayed source (used in the
+/// window title because there is no address-bar widget).
+pub fn source_label(source: &PageSource) -> String {
+    match source {
+        PageSource::Welcome => "about:welcome (built-in)".to_string(),
+        PageSource::File(path) => path.display().to_string(),
+        PageSource::Url(url) => url.clone(),
+    }
+}
+
+/// Title text: show the live typed buffer while editing, otherwise the
+/// current location.
+pub fn title_for(location: &str, input: &AddressInput) -> String {
+    if input.is_empty() {
+        format!("GUDEA Browser — {location}")
+    } else {
+        format!("GUDEA Browser — {}", input.buffer())
+    }
+}
+
+/// Load HTML for a user-entered location: fetch URLs through
+/// `gudea_network::fetch::fetch_url`, decode bytes as UTF-8 with replacement
+/// for invalid sequences, and read local paths from disk.
+pub fn load_location(location: &str) -> Result<String, String> {
+    if is_url(location) {
+        let response = gudea_network::fetch::fetch_url(location)
+            .map_err(|error| format!("gudea-window: cannot fetch {location}: {error}"))?;
+        Ok(String::from_utf8_lossy(&response.body).into_owned())
+    } else {
+        std::fs::read_to_string(location)
+            .map_err(|error| format!("gudea-window: cannot read {location}: {error}"))
+    }
+}
+
+/// Convert a typed location into the [`PageSource`] used for reloads.
+pub fn source_for_location(location: &str) -> PageSource {
+    if is_url(location) {
+        PageSource::Url(location.to_string())
+    } else {
+        PageSource::File(PathBuf::from(location))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_http_and_https_urls_case_insensitively() {
+        assert!(is_url("http://example.com/a"));
+        assert!(is_url("HTTPS://example.com/a"));
+        assert!(is_url("HtTp://example.com"));
+    }
+
+    #[test]
+    fn treats_everything_else_as_a_path() {
+        for path in ["index.html", "C:\\tmp\\a.html", "./local", "ftp://x/y"] {
+            assert!(!is_url(path), "expected path: {path}");
+        }
+    }
+
+    #[test]
+    fn source_for_location_classifies_urls_and_files() {
+        assert_eq!(
+            source_for_location("http://example.com/a"),
+            PageSource::Url("http://example.com/a".to_string())
+        );
+        assert_eq!(
+            source_for_location("page.html"),
+            PageSource::File(PathBuf::from("page.html"))
+        );
+    }
+
+    #[test]
+    fn typing_appends_printable_characters() {
+        let mut input = AddressInput::new();
+        assert_eq!(input.process(InputKey::Char('h')), InputAction::None);
+        input.process(InputKey::Char('i'));
+        assert_eq!(input.buffer(), "hi");
+    }
+
+    #[test]
+    fn push_ignores_control_characters() {
+        let mut input = AddressInput::new();
+        input.push_char('a');
+        input.push_char('\n');
+        input.push_char('\r');
+        input.push_char('\t');
+        assert_eq!(input.buffer(), "a");
+    }
+
+    #[test]
+    fn backspace_removes_one_scalar_and_stops_at_empty() {
+        let mut input = AddressInput::new();
+        input.process(InputKey::Char('a'));
+        input.process(InputKey::Char('b'));
+        input.process(InputKey::Backspace);
+        assert_eq!(input.buffer(), "a");
+        input.process(InputKey::Backspace);
+        assert!(input.is_empty());
+        input.process(InputKey::Backspace);
+        assert!(input.is_empty());
+    }
+
+    #[test]
+    fn backspace_handles_multibyte_unicode() {
+        let mut input = AddressInput::new();
+        for c in "café".chars() {
+            input.push_char(c);
+        }
+        assert_eq!(input.buffer(), "café");
+        input.backspace();
+        assert_eq!(input.buffer(), "caf");
+    }
+
+    #[test]
+    fn enter_navigates_and_clears_the_buffer() {
+        let mut input = AddressInput::new();
+        for c in "https://a.test".chars() {
+            input.push_char(c);
+        }
+        assert_eq!(
+            input.process(InputKey::Enter),
+            InputAction::Navigate("https://a.test".to_string())
+        );
+        assert!(input.is_empty());
+    }
+
+    #[test]
+    fn enter_on_empty_buffer_is_a_noop() {
+        let mut input = AddressInput::new();
+        assert_eq!(input.process(InputKey::Enter), InputAction::None);
+        input.push_char('x');
+        input.clear();
+        assert_eq!(input.process(InputKey::Enter), InputAction::None);
+    }
+
+    #[test]
+    fn escape_exits_and_five_reloads() {
+        let mut input = AddressInput::new();
+        assert_eq!(input.process(InputKey::Escape), InputAction::Exit);
+        assert_eq!(input.process(InputKey::Reload), InputAction::Reload);
+    }
+
+    #[test]
+    fn unknown_keys_are_ignored() {
+        let mut input = AddressInput::new();
+        input.push_char('a');
+        assert_eq!(input.process(InputKey::Other), InputAction::None);
+        assert_eq!(input.buffer(), "a");
+    }
+
+    #[test]
+    fn title_shows_typed_buffer_then_current_location() {
+        let mut input = AddressInput::new();
+        assert_eq!(
+            title_for("index.html", &input),
+            "GUDEA Browser — index.html"
+        );
+        input.push_char('h');
+        input.push_char('i');
+        assert_eq!(title_for("index.html", &input), "GUDEA Browser — hi");
+        input.clear();
+        assert_eq!(
+            title_for("https://a.test", &input),
+            "GUDEA Browser — https://a.test"
+        );
+    }
+
+    #[test]
+    fn source_labels_are_explicit() {
+        assert_eq!(
+            source_label(&PageSource::Welcome),
+            "about:welcome (built-in)"
+        );
+        assert_eq!(
+            source_label(&PageSource::Url("https://a.test/x".into())),
+            "https://a.test/x"
+        );
+        assert_eq!(
+            source_label(&PageSource::File(PathBuf::from("p.html"))),
+            "p.html"
+        );
+    }
+}

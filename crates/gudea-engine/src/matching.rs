@@ -325,10 +325,7 @@ fn nth_index(
     of: &Option<SelectorList>,
 ) -> Option<i32> {
     match of {
-        None => siblings
-            .iter()
-            .position(|&s| s == id)
-            .map(|p| p as i32 + 1),
+        None => siblings.iter().position(|&s| s == id).map(|p| p as i32 + 1),
         Some(list) => {
             let mut count = 0;
             for &s in siblings {

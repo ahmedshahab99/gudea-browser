@@ -145,9 +145,7 @@ impl HttpConnection {
         let mut chunk = [0u8; 8 * 1024];
         loop {
             if buf.len() > MAX_MESSAGE {
-                return Err(ConnectionError::MessageTooLarge {
-                    limit: MAX_MESSAGE,
-                });
+                return Err(ConnectionError::MessageTooLarge { limit: MAX_MESSAGE });
             }
             match http::message_completeness(&buf, MessageKind::Response)? {
                 Completeness::Complete(n) => return Ok(http::parse_response(&buf[..n])?),

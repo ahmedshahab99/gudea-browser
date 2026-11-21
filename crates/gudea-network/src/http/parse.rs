@@ -14,9 +14,7 @@
 use super::framing::{request_framing, response_framing};
 use super::headers::Headers;
 use super::message::{Request, Response};
-use super::{
-    BodyFraming, Completeness, HttpError, HttpVersion, MessageKind, Method,
-};
+use super::{BodyFraming, Completeness, HttpError, HttpVersion, MessageKind, Method};
 
 /// RFC 7230 `tchar` predicate.
 pub(crate) fn is_tchar(b: u8) -> bool {
@@ -224,15 +222,19 @@ fn parse_request_line(line: &str) -> Result<(Method, String, HttpVersion), HttpE
 /// Parse `HTTP/x.y SP status SP reason`.
 fn parse_status_line(line: &str) -> Result<(HttpVersion, u16, String), HttpError> {
     let mut parts = line.splitn(3, ' ');
-    let version = parts.next().filter(|s| !s.is_empty()).ok_or(HttpError::MalformedStartLine)?;
-    let status = parts.next().filter(|s| !s.is_empty()).ok_or(HttpError::MalformedStartLine)?;
+    let version = parts
+        .next()
+        .filter(|s| !s.is_empty())
+        .ok_or(HttpError::MalformedStartLine)?;
+    let status = parts
+        .next()
+        .filter(|s| !s.is_empty())
+        .ok_or(HttpError::MalformedStartLine)?;
     let reason = parts.next().unwrap_or("");
     if status.len() != 3 || !status.bytes().all(|b| b.is_ascii_digit()) {
         return Err(HttpError::InvalidStatusCode);
     }
-    let code: u16 = status
-        .parse()
-        .map_err(|_| HttpError::InvalidStatusCode)?;
+    let code: u16 = status.parse().map_err(|_| HttpError::InvalidStatusCode)?;
     if !(100..=599).contains(&code) {
         return Err(HttpError::InvalidStatusCode);
     }

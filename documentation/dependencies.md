@@ -28,19 +28,47 @@ Related documents: [ADR 0004](adr/0004-std-only-first-party.md),
 
 ## 2. Current dependencies (this milestone)
 
-**None.** Verified facts from the workspace as it stands:
+The **engine crates remain std-only**: all web-content semantics (HTML, CSS,
+layout, rendering policy, JS, networking messaging, privacy, storage) are
+first-party code. The optional native UI adopts two approved infrastructure
+crates from §3. Nothing from the absolute deny list (§4) is present.
 
 | Crate | Third-party dependencies | Verification |
 | --- | --- | --- |
-| `gudea-dom` | none (`[dependencies]` empty) | `Cargo.toml` + `Cargo.lock` |
-| `gudea-html` | none (first-party path dep only: `gudea-dom`) | `Cargo.toml` + `Cargo.lock` |
-| `gudea-css` | none (`[dependencies]` empty) | `Cargo.toml` + `Cargo.lock` |
-| `gudea-browser` | none (first-party path deps only: `gudea-dom`, `gudea-html`) | `Cargo.toml` + `Cargo.lock` |
+| all engine crates (`gudea-dom`, `-html`, `-css`, `-engine`, `-layout`, `-renderer`, `-javascript`, `-network`, `-privacy`, `-storage`, `-tabs`, `-security`, `-tests`, `-browser`, `-benchmarks`) | none — first-party path deps only | `Cargo.toml` + `Cargo.lock` |
+| `gudea-ui` | `winit 0.29.15`, `wgpu 0.19.4` (see below) | `Cargo.toml` + `Cargo.lock` + audits |
+| `gudea-network` | `rustls 0.23.46`, `webpki-roots 0.26.11` (see below) | `Cargo.toml` + `Cargo.lock` + audits |
 
-`Cargo.lock` contains exactly four packages — the four workspace members —
-and no `source =` entries, i.e. zero third-party crates in the entire
-dependency graph. Workspace metadata: edition 2021, `rust-version = "1.74"`,
-license MIT.
+### Adoption record: native UI infrastructure
+
+| Crate | Role | Justification | Features enabled |
+| --- | --- | --- | --- |
+| `winit 0.29.15` | OS window creation and input events | Portable windowing across Windows/Linux/macOS is infrastructure; writing OS-specific FFI for three platforms is out of scope. No web content is rendered by winit | default features (X11/Wayland on Linux, no-op elsewhere) |
+| `wgpu 0.19.4` | Present the engine's RGBA canvas on screen | Portable GPU presentation is infrastructure; the display list, rasterizer and all drawing decisions remain first-party. No browser engine or WebView is involved | `wgsl`, `dx12`, `metal`, `vulkan-portability` (minimal set for native targets; `webgpu` disabled) |
+
+### Adoption record: TLS for HTTPS navigation
+
+| Crate | Role | Justification | Features enabled |
+| --- | --- | --- | --- |
+| `rustls 0.23.46` | TLS 1.2/1.3 client for `gudea_network::fetch` | TLS is security-critical; hand-rolling it is rejected by policy. `rustls` is a reviewed, memory-safe implementation | `ring`, `std`, `tls12`, `logging` (default features, including AWS-LC/quantum features, disabled) |
+| `webpki-roots 0.26.11` | Trust anchors for certificate validation | Audited root set; no platform-specific code in the engine crate | default |
+
+`webpki-roots` is a data-only crate licensed `CDLA-Permissive-2.0`. It is
+permissive and MIT-compatible (no copyleft, no field-of-use restriction) and
+is added to `deny.toml`'s explicit license allow-list with a review note; it
+supplies only root-CA data to rustls, not code.
+
+TLS is **never hand-rolled**. The connection layer still uses `std::net`
+plus rustls' `ClientConnection` over `TcpStream`; certificate validation is
+delegated to rustls/webpki. No claim is made about HSTS, revocation,
+certificate pinning, or proxy support — all remain Planned.
+
+Audit result for this milestone: `cargo audit` — 0 vulnerabilities, 2
+allowed *unmaintained* warnings; `cargo deny check` — **advisories ok, bans
+ok, licenses ok, sources ok** (two documented unmaintained exceptions in
+`deny.toml`: `paste` via wgpu's macOS-only backend, `ttf-parser` via winit's
+Wayland decorations). Both tools were run locally on the committed lockfile.
+Workspace metadata: edition 2021, `rust-version = "1.74"`, license MIT.
 
 ## 3. Approved future infrastructure crates
 
@@ -112,8 +140,8 @@ the rule is enforced by review and by `cargo-deny` license/source checks.
 
 | Question | Answer |
 | --- | --- |
-| Third-party dependencies today | **None** (verified via `Cargo.lock`) |
-| First-party code policy | Rust, std-only, zero `unsafe` (measured count in `crates/`: **0**) |
+| Third-party dependencies today | `winit` + `wgpu` for the optional native UI only; all engine crates std-only (verified via `Cargo.lock`) |
+| First-party code policy | Rust; engine crates std-only; zero `unsafe` in first-party code (measured count in `crates/`: **0**) |
 | Allowed future deps | Approved infrastructure categories in §3 only |
 | Forbidden deps | Anything embedding/bridging an existing browser engine (§4) |
 | Audit tooling | `cargo-deny`, `cargo-audit` |

@@ -113,15 +113,16 @@ Expected DOM outline (indented, one node per line, text in double quotes, attrib
           b
             "term"
         dd
-          i
-            "desc"
+          b
+            i
+              "desc"
 ```
 Expected serialization (the fixed point):
 ```html
-<!DOCTYPE html><html><head></head><body><dl><dt><b>term</b></dt><dd><i>desc</i></dd></dl></body></html>
+<!DOCTYPE html><html><head></head><body><dl><dt><b>term</b></dt><dd><b><i>desc</i></b></dd></dl></body></html>
 ```
 Expected parse errors: none
-Rules applied: 1, 2, 5, 6 (closing the open `dt` truncates the stack through the open `b`, so `b` ends inside `dt` and the `dd` becomes `dt`'s sibling; the `</dl>` then truncates through `i` and `dd`), 9 (each of `b` and `i` has a single text child and serializes inline)
+Rules applied: 1, 2, 5, 6 (closing the open `dt` truncates the stack through the open `b`, which remains active; the `dd` start tag has no reconstruction step, but the following `<i>` start tag does, so `b` is reconstructed inside the `dd` and `i` nests inside it; the `</dl>` then truncates through `i`, `b` and `dd`), 9 (each of `b` and `i` has a single text child and serializes inline)
 
 ### dt-dd-mutual-close-outside-dl
 Input (HTML):

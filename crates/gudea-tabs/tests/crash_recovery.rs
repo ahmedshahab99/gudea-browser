@@ -24,7 +24,7 @@ fn crash_after_save_is_detected_and_loses_no_tabs() {
         let mut store = SessionStore::open(&path).unwrap();
         store.save(&model).unwrap();
         assert!(store.is_dirty()); // save-on-change marks dirty
-        // Process dies here: shutdown_clean is never reached.
+                                   // Process dies here: shutdown_clean is never reached.
     }
 
     let mut store = SessionStore::open(&path).unwrap();
@@ -84,9 +84,7 @@ fn save_then_clean_shutdown_then_crash_recovers_latest_state() {
     }
     // Second run: mutate + save-on-change, then crash.
     let ws = model.workspaces().next().unwrap().id;
-    model
-        .create_tab(ws, "https://d.example/", "D", 40)
-        .unwrap();
+    model.create_tab(ws, "https://d.example/", "D", 40).unwrap();
     {
         let mut store = SessionStore::open(&path).unwrap();
         store.save(&model).unwrap();

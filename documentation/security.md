@@ -19,7 +19,7 @@ planned defense and its status.
 | Threat | Examples | Defense | Status |
 | --- | --- | --- | --- |
 | Malicious websites | Exploits targeting the parser, layout, renderer, or JS engine; drive-by downloads | Site isolation + per-OS sandboxing of content processes; safe parsers (no `unsafe`); safe download handling | **Planned** (multi-process/sandbox phases); parser safety posture **Implemented and tested** for current scope |
-| XSS / injection | Script injection, DOM clobbering, HTML/CSS parser confusion | CSP enforcement; strict parsing with documented subsets; output escaping in serialization (implemented in `gudea-dom`) | Escaping **Implemented and tested**; CSP **Planned** |
+| XSS / injection | Script injection, DOM clobbering, HTML/CSS parser confusion | CSP enforcement; strict parsing with documented subsets; output escaping in serialization (implemented in `gudea-dom`) | Escaping **Implemented and tested**; CSP parsing/decision model **Implemented and tested** in `gudea-security` (43 tests) but **not wired to content loading** yet — live enforcement **Planned** |
 | Network attackers | MITM, TLS downgrade, DNS spoofing, SSL stripping | HTTPS-first; certificate validation via audited TLS (`rustls`, [dependencies.md](dependencies.md) §3); no fallback to cleartext after HTTPS | **Planned** (Phase 6/8) |
 | Malicious downloads | Weaponized files, deceptive file types | Download isolation; explicit user confirmation; type/extension mismatch warnings; scanning hooks | **Planned** (Phase 7/8) |
 | Malicious extensions | Over-broad permissions, silent data exfiltration | Permissioned extension API; capability grants shown to the user; no ambient authority | **Planned** (Phase 9) |
@@ -93,15 +93,21 @@ verified" until then); the GPU process and network service are sandboxed too
 - **Profile data** (history, bookmarks) stays local by default; no
   browsing-data collection by default (§10).
 
-## 7. Certificates, HTTPS-first, and content policy (Planned)
+## 7. Certificates, HTTPS-first, and content policy (Partially implemented)
 
 - **Certificate validation** is performed by the audited TLS stack
   (`rustls`-class; [dependencies.md](dependencies.md) §3) with platform root
   stores; revocation policy documented at implementation time.
 - **HTTPS-first:** HTTPS is attempted first; HTTP requires a user-visible
   downgrade indication; no silent fallback from HTTPS to HTTP.
-- **CSP:** Content Security Policy enforced as a first-class security header;
-  `gudea-security` evaluates policy before content execution.
+- **CSP:** `gudea-security` implements a real parser + allow/deny decision
+  model (default-src, script-src, style-src, img-src, connect-src, nonces,
+  hashes, host sources, violations as data) with 43 tests. **It is not yet
+  connected to the fetch/render pipeline**, so no "CSP enforced" claim is
+  made. Report-only, full CSP Level 3 and header delivery remain **Planned**.
+- **Origin/site model and IPC capabilities:** `gudea-security` provides
+  same-origin/same-site comparisons and deny-by-default capability tokens as
+  data; no OS-enforced isolation or process boundary exists yet.
 - **Mixed content** blocked by default (active content), passive content
   warned.
 

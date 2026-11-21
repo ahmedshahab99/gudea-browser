@@ -98,7 +98,10 @@ fn client_decodes_chunked_response_with_trailers() {
     assert_eq!(res.status, 200);
     assert_eq!(res.body, b"hello world");
     assert_eq!(res.trailers.get("x-checksum"), Some("abc"));
-    assert_eq!(res.body_framing().unwrap(), crate::http::BodyFraming::Chunked);
+    assert_eq!(
+        res.body_framing().unwrap(),
+        crate::http::BodyFraming::Chunked
+    );
     server.join().expect("server thread");
 }
 
@@ -158,7 +161,10 @@ fn request_round_trips_over_tcp() {
     assert_eq!(res.status, 204);
     assert!(res.body.is_empty());
     let received = server.join().expect("server thread");
-    assert_eq!(received, expected, "bytes on the wire must equal write_request");
+    assert_eq!(
+        received, expected,
+        "bytes on the wire must equal write_request"
+    );
 }
 
 #[test]
@@ -173,7 +179,8 @@ fn read_timeout_is_enforced() {
 
     let mut conn =
         HttpConnection::connect(&addr.to_string(), Duration::from_secs(2)).expect("connect");
-    conn.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+    conn.set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
     let mut req = Request::new(Method::Get, "/slow", Vec::new());
     req.headers.append("Host", "example.test");
     conn.send_request(&req).expect("send");
@@ -182,7 +189,10 @@ fn read_timeout_is_enforced() {
     match err {
         ConnectionError::Io(e) => {
             assert!(
-                matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut),
+                matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ),
                 "unexpected io error kind: {:?}",
                 e.kind()
             );
@@ -212,7 +222,9 @@ fn eof_before_complete_message_is_an_error() {
     req.headers.append("Host", "example.test");
     conn.send_request(&req).expect("send");
 
-    let err = conn.read_response().expect_err("truncated message must error");
+    let err = conn
+        .read_response()
+        .expect_err("truncated message must error");
     assert!(matches!(err, ConnectionError::Eof), "got {err:?}");
     server.join().expect("server thread");
 }

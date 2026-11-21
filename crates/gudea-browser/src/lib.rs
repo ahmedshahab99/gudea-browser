@@ -16,6 +16,12 @@
 //! * `gudea render <file.html> <out.png|out.ppm> [--width N]` — run the
 //!   full engine pipeline and write an image (default viewport width 800
 //!   CSS px).
+//! * `gudea run <file.js>` — evaluate a JavaScript file and print the
+//!   completion value as one exact line (nothing when it is `undefined`).
+//! * `gudea eval <expr>` — evaluate a one-line JavaScript expression with
+//!   the same output rules as `run`.
+//! * `gudea script <file.html> <file.js>` — evaluate a script against the
+//!   parsed page through `gudea-webapi` (DOM bindings, console, timers).
 //! * `gudea --version` / `gudea --help`.
 //!
 //! ## The `render` pipeline, stage by stage
@@ -23,6 +29,7 @@
 //! | # | Stage | Driven by | Status |
 //! | --- | --- | --- | --- |
 //! | 1 | HTML parse | `gudea_html::parse` | *Implemented and tested* (gudea-html) |
+//! | 1a | Page scripts | DOM walk of every `<script>` element in document order, each evaluated through `gudea_webapi::Runtime` against the same document **before** style collection ([`run_page_scripts`], [`run_page_scripts_in`]) | *Implemented and tested* (this crate) |
 //! | 2 | `<style>` extraction | DOM walk; the text of every `<style>` element, concatenated in document order ([`collect_style_text`]) | *Implemented and tested* (this crate) |
 //! | 3 | CSS parse | `gudea_css::parse_stylesheet` | *Implemented and tested* (gudea-css) |
 //! | 4 | Cascade + compute | `gudea_engine::style::StyleEngine::add_stylesheet` (registration order = source order), then per-element `StyleEngine::compute` through gudea-layout's `StyleSource` impl for `StyleEngine` | *Implemented and tested* (gudea-engine); the wiring is *Implemented and tested* here |
@@ -38,8 +45,22 @@
 //! width; it only affects percentage heights and `position: fixed`
 //! placement, because the image height itself is content-driven.
 //!
+//! ## The `run` / `eval` pipeline, stage by stage
+//!
+//! | # | Stage | Driven by | Status |
+//! | --- | --- | --- | --- |
+//! | 1 | JavaScript parse + evaluate (classic script) | `gudea_javascript::eval_program` | *Implemented and tested* (gudea-javascript) |
+//! | 2 | Completion value → stdout | one exact `Value::to_debug_string` line, printed **only** when the completion value is not `undefined` ([`run_javascript`]) | *Implemented and tested* (this crate) |
+//! | 3 | Errors → stderr + exit 1 | `error: <message> at line L column C`, built from `gudea_javascript::JsError` (message + line/column) | *Implemented and tested* (this crate) |
+//!
 //! ## Honest gaps in this milestone
 //!
+//! * **Page scripts are classic, inline, synchronous and deterministic.**
+//!   Only the text of `<script>` elements that exist in the parsed document
+//!   runs, in document order, before CSS collection/layout/raster. `src=`
+//!   scripts, `async`/`defer`, `document.write`, module scripts and timers
+//!   advanced by wall-clock time are *Planned* (never faked). A script error
+//!   is reported on stderr and the next script (and the render) continues.
 //! * **Inline `style=""` attributes: not applied** (*Planned*). The style
 //!   engine's cascade consumes stylesheet rules only; attributes take part
 //!   in selector matching only. `style="color: red"` has no effect on the
@@ -74,8 +95,10 @@ use std::time::{Duration, Instant};
 
 use gudea_dom::Document;
 use gudea_engine::style::StyleEngine;
+use gudea_javascript::JsError;
 use gudea_layout::{FixedWidthMeasurer, LayoutBox, StyleSource};
 use gudea_renderer::{render_to_canvas, write_png, write_ppm, Canvas, Color, DisplayListBuilder};
+use gudea_webapi::Runtime;
 
 /// The package version, reported by `gudea --version`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -110,6 +133,12 @@ pub enum Command {
         output: String,
         width: u32,
     },
+    /// `gudea run <file.js>`
+    Run { path: String },
+    /// `gudea eval <expr>`
+    Eval { expr: String },
+    /// `gudea script <file.html> <file.js>`
+    Script { html: String, js: String },
     /// `gudea --version`
     Version,
     /// `gudea --help`, or no arguments at all.
@@ -134,6 +163,33 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
         },
         Some("bench") => parse_bench_args(&args[1..]),
         Some("render") => parse_render_args(&args[1..]),
+        Some("run") => match args.get(1) {
+            Some(path) => Ok(Command::Run { path: path.clone() }),
+            None => Err("gudea run: missing <file.js>".to_string()),
+        },
+        Some("eval") => {
+            if args.len() < 2 {
+                return Err("gudea eval: missing <expr>".to_string());
+            }
+            // A one-liner expression; extra words are joined with single
+            // spaces so both `gudea eval "1+2"` and `gudea eval 1 + 2`
+            // evaluate the same program.
+            Ok(Command::Eval {
+                expr: args[1..].join(" "),
+            })
+        }
+        Some("script") => {
+            let html = args
+                .get(1)
+                .ok_or_else(|| "gudea script: missing <file.html>".to_string())?;
+            let js = args
+                .get(2)
+                .ok_or_else(|| "gudea script: missing <file.js>".to_string())?;
+            Ok(Command::Script {
+                html: html.clone(),
+                js: js.clone(),
+            })
+        }
         Some(other) => Ok(Command::Unknown {
             name: other.to_string(),
         }),
@@ -211,30 +267,52 @@ fn parse_render_args(args: &[String]) -> Result<Command, String> {
 
 /// Executes a parsed [`Command`] and returns the process exit code.
 ///
-/// All process I/O happens here; [`parse_args`] is pure.
+/// All process I/O happens here (via [`run_with_io`] with the real stdout
+/// and stderr); [`parse_args`] is pure.
 pub fn run(cmd: &Command) -> ExitCode {
+    let stdout = std::io::stdout();
+    let stderr = std::io::stderr();
+    let mut out = stdout.lock();
+    let mut err = stderr.lock();
+    ExitCode::from(run_with_io(cmd, &mut out, &mut err))
+}
+
+/// Executes a parsed [`Command`] against explicit output sinks and
+/// returns the process exit code as `u8` (0 = success).
+///
+/// [`run`] delegates here with the real stdout/stderr; tests call it with
+/// buffers to capture the exact bytes the `gudea` binary prints without
+/// spawning a process. The written bytes are identical either way.
+pub fn run_with_io(
+    cmd: &Command,
+    out: &mut dyn std::io::Write,
+    err: &mut dyn std::io::Write,
+) -> u8 {
     match cmd {
         Command::Version => {
-            println!("gudea {VERSION}");
-            ExitCode::SUCCESS
+            let _ = writeln!(out, "gudea {VERSION}");
+            0
         }
         Command::Help => {
-            print!("{}", help_text());
-            ExitCode::SUCCESS
+            let _ = write!(out, "{}", help_text());
+            0
         }
         Command::Unknown { name } => {
-            eprintln!("gudea: unknown command {name:?}\n");
-            print!("{}", help_text());
-            ExitCode::FAILURE
+            let _ = writeln!(err, "gudea: unknown command {name:?}\n");
+            let _ = write!(out, "{}", help_text());
+            1
         }
-        Command::Parse { path } => cmd_parse(path),
-        Command::Tokens { path } => cmd_tokens(path),
-        Command::Bench { path, iterations } => cmd_bench(path, *iterations),
+        Command::Parse { path } => cmd_parse(path, out, err),
+        Command::Tokens { path } => cmd_tokens(path, out, err),
+        Command::Bench { path, iterations } => cmd_bench(path, *iterations, out, err),
         Command::Render {
             input,
             output,
             width,
-        } => cmd_render(input, output, *width),
+        } => cmd_render(input, output, *width, out, err),
+        Command::Run { path } => cmd_run(path, out, err),
+        Command::Eval { expr } => cmd_eval(expr, out, err),
+        Command::Script { html, js } => cmd_script(html, js, out, err),
     }
 }
 
@@ -250,55 +328,64 @@ pub fn help_text() -> String {
          \x20                                     Parse repeatedly and report real timings\n\
          \x20 gudea render <file.html> <out.png|out.ppm> [--width N]\n\
          \x20                                     Render HTML to a PNG/PPM image (default width 800)\n\
+         \x20 gudea run <file.js>                 Evaluate a JavaScript file and print its value\n\
+         \x20 gudea eval <expr>                   Evaluate a JavaScript expression and print its value\n\
+         \x20 gudea script <file.html> <file.js>  Run a script against the page's DOM (Web APIs)\n\
          \x20 gudea --version                      Print the version"
     )
 }
 
-fn read_input(path: &str) -> Result<String, ExitCode> {
-    std::fs::read_to_string(path).map_err(|err| {
-        eprintln!("gudea: cannot read {path}: {err}");
-        ExitCode::FAILURE
+fn read_input(path: &str, err: &mut dyn std::io::Write) -> Result<String, u8> {
+    std::fs::read_to_string(path).map_err(|error| {
+        let _ = writeln!(err, "gudea: cannot read {path}: {error}");
+        1
     })
 }
 
-fn cmd_parse(path: &str) -> ExitCode {
-    let source = match read_input(path) {
+fn cmd_parse(path: &str, out: &mut dyn std::io::Write, err: &mut dyn std::io::Write) -> u8 {
+    let source = match read_input(path, err) {
         Ok(s) => s,
         Err(code) => return code,
     };
     let result = gudea_html::parse(&source);
     for error in &result.errors {
-        eprintln!("parse error: {}", error.message);
+        let _ = writeln!(err, "parse error: {}", error.message);
     }
     let root = result.document.root();
-    println!("{}", result.document.serialize_pretty(root));
+    let _ = writeln!(out, "{}", result.document.serialize_pretty(root));
     if result.errors.is_empty() {
-        ExitCode::SUCCESS
+        0
     } else {
-        ExitCode::from(2)
+        2
     }
 }
 
-fn cmd_tokens(path: &str) -> ExitCode {
-    let source = match read_input(path) {
+fn cmd_tokens(path: &str, out: &mut dyn std::io::Write, err: &mut dyn std::io::Write) -> u8 {
+    let source = match read_input(path, err) {
         Ok(s) => s,
         Err(code) => return code,
     };
     let (tokens, errors) = gudea_html::tokenize(&source);
     for token in &tokens {
-        println!("{token:?}");
+        let _ = writeln!(out, "{token:?}");
     }
     for error in &errors {
-        eprintln!(
+        let _ = writeln!(
+            err,
             "tokenize error at byte {}: {}",
             error.position, error.message
         );
     }
-    ExitCode::SUCCESS
+    0
 }
 
-fn cmd_bench(path: &str, iterations: u32) -> ExitCode {
-    let source = match read_input(path) {
+fn cmd_bench(
+    path: &str,
+    iterations: u32,
+    out: &mut dyn std::io::Write,
+    err: &mut dyn std::io::Write,
+) -> u8 {
+    let source = match read_input(path, err) {
         Ok(s) => s,
         Err(code) => return code,
     };
@@ -330,8 +417,118 @@ fn cmd_bench(path: &str, iterations: u32) -> ExitCode {
     let _ = writeln!(report, "mean:        {mean:?}");
     let _ = writeln!(report, "max:         {max:?}");
     let _ = writeln!(report, "total:       {total:?}");
-    print!("{report}");
-    ExitCode::SUCCESS
+    let _ = write!(out, "{report}");
+    0
+}
+
+// ---------------------------------------------------------------------------
+// run / eval: JavaScript execution
+// ---------------------------------------------------------------------------
+
+/// The exact stdout bytes, stderr bytes and exit code of one `gudea run` /
+/// `gudea eval` invocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JsCommandOutput {
+    /// Bytes written to stdout (the completion value line, or empty).
+    pub stdout: String,
+    /// Bytes written to stderr (the error line, or empty).
+    pub stderr: String,
+    /// Process exit code: 0 on success, 1 on error.
+    pub exit_code: u8,
+}
+
+/// Evaluates JavaScript `source` exactly the way `gudea run` / `gudea
+/// eval` do and returns the bytes each stream receives plus the exit code
+/// ([`run_with_io`] prints exactly these bytes).
+///
+/// * Success: the completion value's `Value::to_debug_string` as one exact
+///   machine-friendly line on stdout — and nothing at all when the
+///   completion value is `undefined`.
+/// * Failure: `error: <message> at line L column C` on stderr (from
+///   `gudea_javascript::JsError`'s message + line/column) and exit code 1.
+///
+/// Status: *Implemented and tested* (this crate) over `gudea_javascript`'s
+/// *Implemented and tested* `eval_program`.
+pub fn run_javascript(source: &str) -> JsCommandOutput {
+    match gudea_javascript::eval_program(source) {
+        Ok(value) => {
+            if value.is_undefined() {
+                JsCommandOutput {
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    exit_code: 0,
+                }
+            } else {
+                JsCommandOutput {
+                    stdout: format!("{}\n", value.to_debug_string()),
+                    stderr: String::new(),
+                    exit_code: 0,
+                }
+            }
+        }
+        Err(error) => JsCommandOutput {
+            stdout: String::new(),
+            stderr: format!(
+                "error: {} at line {} column {}\n",
+                error.message, error.line, error.column
+            ),
+            exit_code: 1,
+        },
+    }
+}
+
+fn cmd_run(path: &str, out: &mut dyn std::io::Write, err: &mut dyn std::io::Write) -> u8 {
+    let source = match read_input(path, err) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    let result = run_javascript(&source);
+    let _ = write!(out, "{}", result.stdout);
+    let _ = write!(err, "{}", result.stderr);
+    result.exit_code
+}
+
+fn cmd_eval(expr: &str, out: &mut dyn std::io::Write, err: &mut dyn std::io::Write) -> u8 {
+    let result = run_javascript(expr);
+    let _ = write!(out, "{}", result.stdout);
+    let _ = write!(err, "{}", result.stderr);
+    result.exit_code
+}
+
+/// Runs `script` against the DOM parsed from `html` through `gudea-webapi`.
+///
+/// The exact stdout is every captured `console` line in order, followed by
+/// the compact serialization of the (possibly mutated) document. Errors go
+/// to stderr with the JS message and line/column when available.
+fn cmd_script(
+    html_path: &str,
+    js_path: &str,
+    out: &mut dyn std::io::Write,
+    err: &mut dyn std::io::Write,
+) -> u8 {
+    let html = match read_input(html_path, err) {
+        Ok(source) => source,
+        Err(code) => return code,
+    };
+    let js = match read_input(js_path, err) {
+        Ok(source) => source,
+        Err(code) => return code,
+    };
+    let doc = gudea_html::parse(&html).document;
+    let mut runtime = Runtime::from_document(doc);
+    // Inline page scripts run first, in document order. Their errors are
+    // reported but do not abort the external `file.js` evaluation.
+    let script_errors = run_page_scripts_in(&mut runtime);
+    report_page_script_errors(&script_errors, err);
+    if let Err(error) = runtime.eval(&js) {
+        let _ = writeln!(err, "gudea script: {error}");
+        return 1;
+    }
+    for line in runtime.take_console() {
+        let _ = writeln!(out, "{line}");
+    }
+    let _ = writeln!(out, "{}", runtime.serialized_document());
+    0
 }
 
 // ---------------------------------------------------------------------------
@@ -359,10 +556,7 @@ pub struct RenderSummary {
 #[derive(Debug)]
 pub enum RenderError {
     /// The input HTML file could not be read.
-    ReadInput {
-        path: String,
-        error: std::io::Error,
-    },
+    ReadInput { path: String, error: std::io::Error },
     /// The output file's extension is neither `.png` nor `.ppm`.
     UnsupportedExtension { path: String },
     /// Layout produced nothing (the document root is `display: none`).
@@ -370,10 +564,7 @@ pub enum RenderError {
     /// The requested image exceeds [`MAX_OUTPUT_PIXELS`].
     TooLarge { width: u32, height: u64 },
     /// The image file could not be written.
-    WriteOutput {
-        path: String,
-        error: std::io::Error,
-    },
+    WriteOutput { path: String, error: std::io::Error },
 }
 
 impl RenderError {
@@ -383,9 +574,9 @@ impl RenderError {
             RenderError::ReadInput { path, error } => {
                 format!("gudea render: cannot read {path}: {error}")
             }
-            RenderError::UnsupportedExtension { path } => format!(
-                "gudea render: unsupported output extension for {path} (use .png or .ppm)"
-            ),
+            RenderError::UnsupportedExtension { path } => {
+                format!("gudea render: unsupported output extension for {path} (use .png or .ppm)")
+            }
             RenderError::NoLayout => {
                 "gudea render: nothing to lay out (the document root is display: none)".to_string()
             }
@@ -447,6 +638,115 @@ pub fn collect_style_text(doc: &Document) -> String {
     css
 }
 
+// ---------------------------------------------------------------------------
+// page scripts: extract → evaluate through gudea-webapi → report
+// ---------------------------------------------------------------------------
+
+/// One page-script failure, kept so callers can report it without aborting
+/// the render pipeline.
+#[derive(Debug, Clone)]
+pub struct PageScriptError {
+    /// 1-based position of the failing `<script>` in document order.
+    pub index: usize,
+    /// The JavaScript error raised by `Runtime::eval`.
+    pub error: JsError,
+}
+
+impl std::fmt::Display for PageScriptError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "script #{}: {} at line {} column {}",
+            self.index,
+            page_script_error_message(&self.error),
+            self.error.line,
+            self.error.column
+        )
+    }
+}
+
+/// `throw new Error("x")` is a `Thrown` value in the JS engine; its default
+/// display is `[object Object]`. Read the error object's own `message` (and
+/// `name`) property when available so stderr carries the useful text.
+fn page_script_error_message(error: &JsError) -> String {
+    use gudea_javascript::value::{Property, Value};
+    if let gudea_javascript::JsErrorKind::Thrown(Value::Object(object)) = &error.kind {
+        let guard = object.borrow();
+        let message = match guard.props.get("message") {
+            Some(Property::Data(Value::String(text))) => Some(text.to_string()),
+            _ => None,
+        };
+        let name = match guard.props.get("name") {
+            Some(Property::Data(Value::String(text))) => Some(text.to_string()),
+            _ => None,
+        };
+        if let Some(message) = message {
+            return match name {
+                Some(name) => format!("{name}: {message}"),
+                None => message,
+            };
+        }
+    }
+    error.message.clone()
+}
+
+/// Concatenated text of every `<script>` element in document order.
+///
+/// Script text comes from the parsed arena DOM via `Document::text_content`,
+/// so a `<script>` produced by an earlier script's DOM mutation is *not*
+/// picked up (scripts are extracted once, before evaluation).
+pub fn collect_script_text(doc: &Document) -> Vec<String> {
+    let mut out = Vec::new();
+    for id in doc.walk(doc.root()) {
+        if doc
+            .tag_name(id)
+            .is_some_and(|tag| tag.eq_ignore_ascii_case("script"))
+        {
+            out.push(doc.text_content(id));
+        }
+    }
+    out
+}
+
+fn run_script_sources(sources: &[String], runtime: &mut Runtime) -> Vec<PageScriptError> {
+    let mut errors = Vec::new();
+    for (position, source) in sources.iter().enumerate() {
+        if let Err(error) = runtime.eval(source) {
+            errors.push(PageScriptError {
+                index: position + 1,
+                error,
+            });
+        }
+    }
+    errors
+}
+
+/// Extracts page scripts from `doc` and evaluates them in `runtime`.
+///
+/// The caller is responsible for creating `runtime` from that same document
+/// (`Runtime::from_document`); `doc` is used only as the source of script
+/// text. Errors are returned, never propagated, so later scripts and the
+/// render still run.
+pub fn run_page_scripts(doc: &Document, runtime: &mut Runtime) -> Vec<PageScriptError> {
+    run_script_sources(&collect_script_text(doc), runtime)
+}
+
+/// Like [`run_page_scripts`], but reads the scripts from the document already
+/// owned by `runtime`. This is the form used by the render pipeline and the
+/// native UI, which only hold the runtime after `from_document`.
+pub fn run_page_scripts_in(runtime: &mut Runtime) -> Vec<PageScriptError> {
+    let sources = collect_script_text(&runtime.document());
+    run_script_sources(&sources, runtime)
+}
+
+/// Writes script failures to a sink, one per line. Used by the `script` CLI
+/// command and by [`render_html_source`] (which targets stderr).
+pub fn report_page_script_errors(errors: &[PageScriptError], err: &mut dyn std::io::Write) {
+    for error in errors {
+        let _ = writeln!(err, "gudea: page script error: {error}");
+    }
+}
+
 /// The laid-out content extent (max content right/bottom, CSS px) across
 /// the box tree, and the number of element nodes that produced boxes.
 fn content_extent(doc: &Document, root: &LayoutBox) -> (f32, f32, usize) {
@@ -455,8 +755,7 @@ fn content_extent(doc: &Document, root: &LayoutBox) -> (f32, f32, usize) {
     let mut elements = 0usize;
     let mut stack: Vec<&LayoutBox> = vec![root];
     while let Some(b) = stack.pop() {
-        if b
-            .node
+        if b.node
             .map_or(false, |id| doc.data(id).map_or(false, |d| d.is_element()))
         {
             elements += 1;
@@ -484,34 +783,63 @@ fn content_extent(doc: &Document, root: &LayoutBox) -> (f32, f32, usize) {
     (max_right, max_bottom, elements)
 }
 
-/// Renders an HTML source string to an image file — the full pipeline
-/// documented in the module docs. `width` is the viewport width in CSS
-/// pixels; the image height follows the laid-out content.
-pub fn render_html_file(
-    input: &Path,
-    output: &Path,
-    width: u32,
-) -> Result<RenderSummary, RenderError> {
-    // Validate the output extension before doing any work.
-    let format = output_format(output)?;
-    let source =
-        std::fs::read_to_string(input).map_err(|error| RenderError::ReadInput {
-            path: input.display().to_string(),
-            error,
-        })?;
+/// The in-memory result of rendering an HTML source string: the rasterized
+/// RGBA canvas plus the real layout figures measured during the run.
+///
+/// This is the front end shared by `gudea render` (which encodes it to a
+/// file) and the native UI (which uploads it to a GPU texture).
+pub struct RenderedPage {
+    /// Rasterized RGBA pixels, `width * height * 4` bytes.
+    pub canvas: Canvas,
+    /// Element nodes that produced laid-out boxes.
+    pub elements: usize,
+    /// Laid-out content extent, CSS px (rounded up).
+    pub content_width: u32,
+    pub content_height: u32,
+}
 
+/// Renders an HTML source string to an in-memory canvas — the full pipeline
+/// documented in the module docs, without any file I/O.
+///
+/// `width` is the viewport width in CSS pixels; the image height follows
+/// the laid-out content. Every stage is the same one `gudea render` uses.
+/// Page scripts run **before** style collection/layout/raster; their errors
+/// are printed to stderr and never abort the render.
+pub fn render_html_source(source: &str, width: u32) -> Result<RenderedPage, RenderError> {
+    let (page, script_errors) = render_html_source_with_scripts(source, width)?;
+    let mut stderr = std::io::stderr();
+    report_page_script_errors(&script_errors, &mut stderr);
+    Ok(page)
+}
+
+/// The same pipeline as [`render_html_source`], but also returns the errors
+/// raised by page scripts so a caller (e.g. the native UI) can report them
+/// through its own stderr sink. Nothing is written to stderr here.
+pub fn render_html_source_with_scripts(
+    source: &str,
+    width: u32,
+) -> Result<(RenderedPage, Vec<PageScriptError>), RenderError> {
     // Stage 1: HTML parse.
-    let parsed = gudea_html::parse(&source);
+    let parsed = gudea_html::parse(source);
     for error in &parsed.errors {
         eprintln!("parse error: {}", error.message);
     }
-    let doc = parsed.document;
+
+    // Stage 1a: run page scripts against this very document BEFORE any CSS
+    // collection, cascade, layout or raster. Scripts share one interpreter,
+    // so globals declared by an earlier script are visible to later ones.
+    let mut runtime = Runtime::from_document(parsed.document);
+    let script_errors = run_page_scripts_in(&mut runtime);
+    let doc = runtime.document();
 
     // Stage 2 + 3: <style> text in source order, then CSS parse.
     let css = collect_style_text(&doc);
     let parsed_css = gudea_css::parse_stylesheet(&css);
     for error in &parsed_css.errors {
-        eprintln!("css parse error at byte {}: {}", error.position, error.message);
+        eprintln!(
+            "css parse error at byte {}: {}",
+            error.position, error.message
+        );
     }
 
     // Stage 4: cascade. Registration order = <style> source order (the
@@ -555,12 +883,38 @@ pub fn render_html_file(
 
     // Stage 6 + 7: display list, then raster onto a white canvas.
     let list = DisplayListBuilder::build(&layout.root);
-    let canvas: Canvas = render_to_canvas(
-        &list,
-        width as usize,
-        image_height as usize,
-        Some(WHITE),
-    );
+    let canvas: Canvas =
+        render_to_canvas(&list, width as usize, image_height as usize, Some(WHITE));
+
+    Ok((
+        RenderedPage {
+            canvas,
+            elements,
+            content_width,
+            content_height,
+        },
+        script_errors,
+    ))
+}
+
+/// Renders an HTML source string to an image file — the full pipeline
+/// documented in the module docs. `width` is the viewport width in CSS
+/// pixels; the image height follows the laid-out content.
+pub fn render_html_file(
+    input: &Path,
+    output: &Path,
+    width: u32,
+) -> Result<RenderSummary, RenderError> {
+    // Validate the output extension before doing any work.
+    let format = output_format(output)?;
+    let source = std::fs::read_to_string(input).map_err(|error| RenderError::ReadInput {
+        path: input.display().to_string(),
+        error,
+    })?;
+
+    let page = render_html_source(&source, width)?;
+    let image_width = page.canvas.width() as u32;
+    let image_height = page.canvas.height() as u32;
 
     // Stage 8: encode + write by extension.
     let write_err = |error: std::io::Error| RenderError::WriteOutput {
@@ -568,34 +922,41 @@ pub fn render_html_file(
         error,
     };
     match format {
-        OutputFormat::Png => write_png(&canvas, output).map_err(write_err)?,
-        OutputFormat::Ppm => write_ppm(&canvas, output).map_err(write_err)?,
+        OutputFormat::Png => write_png(&page.canvas, output).map_err(write_err)?,
+        OutputFormat::Ppm => write_ppm(&page.canvas, output).map_err(write_err)?,
     }
     let output_bytes = std::fs::metadata(output).map_err(write_err)?.len();
 
     Ok(RenderSummary {
-        elements,
+        elements: page.elements,
         viewport_width: width,
-        content_width,
-        content_height,
-        image_width: width,
+        content_width: page.content_width,
+        content_height: page.content_height,
+        image_width,
         image_height,
         output_bytes,
     })
 }
 
-fn cmd_render(input: &str, output: &str, width: u32) -> ExitCode {
+fn cmd_render(
+    input: &str,
+    output: &str,
+    width: u32,
+    out: &mut dyn std::io::Write,
+    err: &mut dyn std::io::Write,
+) -> u8 {
     match render_html_file(Path::new(input), Path::new(output), width) {
         Ok(s) => {
-            println!(
+            let _ = writeln!(
+                out,
                 "gudea render: {} elements laid out, content {}x{} px, {} bytes written to {}",
                 s.elements, s.content_width, s.content_height, s.output_bytes, output
             );
-            ExitCode::SUCCESS
+            0
         }
-        Err(err) => {
-            eprintln!("{}", err.message());
-            ExitCode::FAILURE
+        Err(error) => {
+            let _ = writeln!(err, "{}", error.message());
+            1
         }
     }
 }
@@ -757,6 +1118,73 @@ mod tests {
         );
     }
 
+    // --- new run/eval subcommand dispatch ---
+
+    #[test]
+    fn run_dispatches_with_path() {
+        assert_eq!(
+            parse_args(&args(&["run", "app.js"])),
+            Ok(Command::Run {
+                path: "app.js".to_string()
+            })
+        );
+    }
+
+    #[test]
+    fn run_missing_file_errors() {
+        assert_eq!(
+            parse_args(&args(&["run"])),
+            Err("gudea run: missing <file.js>".to_string())
+        );
+    }
+
+    #[test]
+    fn eval_dispatches_with_expression() {
+        assert_eq!(
+            parse_args(&args(&["eval", "1+2"])),
+            Ok(Command::Eval {
+                expr: "1+2".to_string()
+            })
+        );
+    }
+
+    #[test]
+    fn eval_joins_unquoted_arguments() {
+        assert_eq!(
+            parse_args(&args(&["eval", "1", "+", "2"])),
+            Ok(Command::Eval {
+                expr: "1 + 2".to_string()
+            })
+        );
+    }
+
+    #[test]
+    fn eval_missing_expression_errors() {
+        assert_eq!(
+            parse_args(&args(&["eval"])),
+            Err("gudea eval: missing <expr>".to_string())
+        );
+    }
+
+    #[test]
+    fn script_dispatches_and_validates_paths() {
+        assert_eq!(
+            parse_args(&args(&["script", "page.html", "app.js"])),
+            Ok(Command::Script {
+                html: "page.html".to_string(),
+                js: "app.js".to_string(),
+            })
+        );
+        assert_eq!(
+            parse_args(&args(&["script"])),
+            Err("gudea script: missing <file.html>".to_string())
+        );
+        assert_eq!(
+            parse_args(&args(&["script", "page.html"])),
+            Err("gudea script: missing <file.js>".to_string())
+        );
+    }
+
     #[test]
     fn help_text_documents_all_commands() {
         let help = help_text();
@@ -765,6 +1193,9 @@ mod tests {
             "gudea tokens <file.html>",
             "gudea bench <file.html> [--iterations N]",
             "gudea render <file.html> <out.png|out.ppm> [--width N]",
+            "gudea run <file.js>",
+            "gudea eval <expr>",
+            "gudea script <file.html> <file.js>",
             "gudea --version",
         ] {
             assert!(help.contains(needle), "help text missing {needle:?}");
@@ -794,7 +1225,55 @@ mod tests {
         )
         .document;
         let css = collect_style_text(&doc);
-        assert!(!css.contains("nope{}"), "script text must not be treated as CSS");
-        assert!(!css.contains("not: css"), "element text must not be treated as CSS");
+        assert!(
+            !css.contains("nope{}"),
+            "script text must not be treated as CSS"
+        );
+        assert!(
+            !css.contains("not: css"),
+            "element text must not be treated as CSS"
+        );
+    }
+
+    #[test]
+    fn script_command_mutates_the_parsed_page() {
+        let dir = std::env::temp_dir();
+        let html = dir.join(format!("gudea-script-{}.html", std::process::id()));
+        let js = dir.join(format!("gudea-script-{}.js", std::process::id()));
+        std::fs::write(
+            &html,
+            "<!DOCTYPE html><html><head></head><body><p id=\"target\">old</p></body></html>",
+        )
+        .unwrap();
+        std::fs::write(
+            &js,
+            "var el = document.getElementById('target'); \
+             console.log(el.textContent); \
+             el.textContent = 'new'; \
+             el.setAttribute('class', 'changed');",
+        )
+        .unwrap();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = cmd_script(
+            &html.to_string_lossy(),
+            &js.to_string_lossy(),
+            &mut out,
+            &mut err,
+        );
+        let stdout = String::from_utf8(out).unwrap();
+        let stderr = String::from_utf8(err).unwrap();
+        assert_eq!(code, 0, "{stderr}");
+        assert!(
+            stdout.starts_with("old\n"),
+            "console output first: {stdout}"
+        );
+        assert!(stdout.contains(">new<"), "textContent changed: {stdout}");
+        assert!(
+            stdout.contains("class=\"changed\""),
+            "attribute set: {stdout}"
+        );
+        let _ = std::fs::remove_file(&html);
+        let _ = std::fs::remove_file(&js);
     }
 }

@@ -1,0 +1,10 @@
+[package]
+name = "gudea-security"
+description = "GUDEA Security — origin/site model, CSP policy enforcement, and typed IPC capability tokens; std-only, no unsafe."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+# std-only per workspace dependency policy: no dependencies, no unsafe.

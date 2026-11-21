@@ -3,9 +3,10 @@
 //! This binary is the first executable front end of the GUDEA browser. It
 //! is deliberately thin: [`gudea_browser::parse_args`] maps `argv` to a
 //! [`gudea_browser::Command`] and [`gudea_browser::run`] executes it. All
-//! behavior — `parse`, `tokens`, `bench`, `render`, `--version`, `--help`
-//! — lives in the library so it is unit-testable without spawning a
-//! process. The native desktop interface replaces this shell in Phase 7 of
+//! behavior — `parse`, `tokens`, `bench`, `render`, `run`, `eval`,
+//! `--version`, `--help` — lives in the library so it is unit-testable
+//! without spawning a process. The native desktop interface replaces this
+//! shell in Phase 7 of
 //! the roadmap without changing the engine crates.
 
 use std::process::ExitCode;

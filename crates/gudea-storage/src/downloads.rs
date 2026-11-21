@@ -23,7 +23,7 @@
 use std::io;
 use std::path::Path;
 
-use crate::codec::{Dec, enc_str, enc_u64};
+use crate::codec::{enc_str, enc_u64, Dec};
 use crate::kv::{KvEngine, KvStore};
 use crate::memory::MemoryKv;
 
@@ -208,7 +208,10 @@ impl<S: KvStore> Downloads<S> {
 
     /// Records in exactly `state`, most recently started first.
     pub fn list_by_state(&self, state: DownloadState) -> Vec<DownloadRecord> {
-        self.list().into_iter().filter(|r| r.state == state).collect()
+        self.list()
+            .into_iter()
+            .filter(|r| r.state == state)
+            .collect()
     }
 
     /// Records whose `started_ms` falls in `start_ms..=end_ms` (inclusive),

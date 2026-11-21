@@ -11,7 +11,7 @@ use gudea_engine::style::SizeValue;
 use crate::geometry::{
     resolve_or_zero, shrink_to_fit, specified_content_height, specified_content_width, Rect,
 };
-use crate::model::LayoutBox;
+use crate::model::{BoxKind, LayoutBox};
 use crate::text::TextMeasurer;
 
 /// The containing block a box is laid out against (content-box coordinates).
@@ -26,6 +26,7 @@ pub(crate) struct ContainingBlock {
 }
 
 /// How the horizontal size of a box is determined.
+#[derive(Debug, Clone, Copy)]
 pub(crate) enum WidthMode {
     /// Normal flow: `width: auto` fills the containing block; auto margins
     /// absorb leftover space and center when both are auto.
@@ -51,11 +52,15 @@ pub(crate) struct BlockMetrics {
     pub margin_bottom: f32,
     /// Height of the border box.
     pub border_box_height: f32,
-    /// Width of the margin box (margins + border + padding + content).
-    pub margin_box_width: f32,
     /// `true` when the box has no content and its top and bottom margins are
     /// adjoining: they collapse through the box entirely.
     pub collapsible: bool,
+    /// Lowest bottom edge of left floats in this formatting context,
+    /// relative to this box's border-box top (`0.0` when none). Used by
+    /// siblings' `clear: left|both`.
+    pub float_bottom_left: f32,
+    /// Lowest bottom edge of right floats in this formatting context.
+    pub float_bottom_right: f32,
 }
 
 /// Lays out a block-level box with its border-box top-left at `(border_x, 0)`.
@@ -89,7 +94,7 @@ pub(crate) fn layout_block(
         _ => None,
     };
     let shrink = matches!(width_mode, WidthMode::ShrinkToFit);
-    let (content_width, margin_left, margin_right, border_x) = match explicit {
+    let (content_width, _margin_left, _margin_right, border_x) = match explicit {
         Some(e) => e,
         None => {
             let specified = specified_content_width(&style, cb.width, border_pad_h);
@@ -119,7 +124,12 @@ pub(crate) fn layout_block(
                 None if shrink => {
                     let avail = (cb.width - ml_spec - mr_spec - border_pad_h).max(0.0);
                     let (min_c, max_c) = crate::inline::preferred_widths(b, measurer, cb.width);
-                    (shrink_to_fit(min_c, max_c, avail), ml_spec, mr_spec, cb.x + ml_spec)
+                    (
+                        shrink_to_fit(min_c, max_c, avail),
+                        ml_spec,
+                        mr_spec,
+                        cb.x + ml_spec,
+                    )
                 }
                 None => {
                     // `width: auto` fills the containing block; auto margins
@@ -130,12 +140,9 @@ pub(crate) fn layout_block(
             }
         }
     };
-    let margin_box_width = margin_left + content_width + border_pad_h + margin_right;
-
     // ---- vertical geometry ----
-    let content_h_spec = forced_content_height.or_else(|| {
-        specified_content_height(&style, cb.height, border_pad_v)
-    });
+    let content_h_spec =
+        forced_content_height.or_else(|| specified_content_height(&style, cb.height, border_pad_v));
 
     let content_top = bw.top + pad.top;
     b.border_box = Rect::new(border_x, 0.0, content_width + border_pad_h, 0.0);
@@ -160,14 +167,37 @@ pub(crate) fn layout_block(
         .filter(|&i| !b.children[i].is_out_of_flow())
         .collect();
     let has_block = in_flow.iter().any(|&i| b.children[i].kind.is_block_level());
-    let has_inline = in_flow.iter().any(|&i| b.children[i].kind.is_inline_level());
+    let has_inline = in_flow
+        .iter()
+        .any(|&i| b.children[i].kind.is_inline_level());
 
     let collapse_top_through = allow_margin_collapse && pad.top == 0.0 && bw.top == 0.0;
     let collapse_bottom_through =
         allow_margin_collapse && pad.bottom == 0.0 && bw.bottom == 0.0 && content_h_spec.is_none();
 
-    let (content_bottom, margin_top, margin_bottom, collapsible) = if has_block {
-        let (cursor, mt_used, pending, started) = layout_block_children(
+    // Flex containers establish an independent formatting context: flex item
+    // margins never collapse with the container's own margins.
+    let is_flex_container = matches!(b.kind, BoxKind::Flex | BoxKind::InlineFlex);
+    let (
+        content_bottom,
+        margin_top,
+        margin_bottom,
+        collapsible,
+        float_bottom_left,
+        float_bottom_right,
+    ) = if is_flex_container {
+        let bottom = crate::flex::layout_flex_children(
+            b,
+            &in_flow,
+            content_width,
+            content_top,
+            content_h_spec,
+            measurer,
+        );
+        // Floats do not apply to flex items (documented non-goal).
+        (bottom, spec_margin_top, spec_margin_bottom, false, 0.0, 0.0)
+    } else if has_block {
+        let (cursor, mt_used, pending, started, fbl, fbr) = layout_block_children(
             b,
             &in_flow,
             content_width,
@@ -179,49 +209,80 @@ pub(crate) fn layout_block(
         );
         if started {
             if collapse_bottom_through {
-                (cursor, mt_used, spec_margin_bottom.max(pending), false)
+                (
+                    cursor,
+                    mt_used,
+                    spec_margin_bottom.max(pending),
+                    false,
+                    fbl,
+                    fbr,
+                )
             } else {
-                (cursor + pending, mt_used, spec_margin_bottom, false)
+                (
+                    cursor + pending,
+                    mt_used,
+                    spec_margin_bottom,
+                    false,
+                    fbl,
+                    fbr,
+                )
             }
         } else {
-            empty_content_metrics(
+            let (cb, mt, mb, col) = empty_content_metrics(
                 content_top,
                 mt_used,
                 spec_margin_bottom,
                 pending,
                 collapse_top_through,
                 collapse_bottom_through,
-            )
+            );
+            (cb, mt, mb, col, fbl, fbr)
         }
     } else if has_inline {
-        let content_height = crate::inline::layout_inline(b, content_width, content_top, measurer);
-        if b.lines.is_empty() {
+        let il = crate::inline::layout_inline(b, content_width, content_top, measurer);
+        // Inline float bottoms are relative to the content-box top; convert
+        // to border-top coordinates (0.0 means "no float on that side").
+        let fbl = if il.float_bottom_left > 0.0 {
+            content_top + il.float_bottom_left
+        } else {
+            0.0
+        };
+        let fbr = if il.float_bottom_right > 0.0 {
+            content_top + il.float_bottom_right
+        } else {
+            0.0
+        };
+        if b.lines.is_empty() && fbl == 0.0 && fbr == 0.0 {
             // Whitespace collapsed away to nothing: an empty box.
-            empty_content_metrics(
+            let (cb, mt, mb, col) = empty_content_metrics(
                 content_top,
                 spec_margin_top,
                 spec_margin_bottom,
                 0.0,
                 collapse_top_through,
                 collapse_bottom_through,
-            )
+            );
+            (cb, mt, mb, col, 0.0, 0.0)
         } else {
             (
-                content_top + content_height,
+                content_top + il.height,
                 spec_margin_top,
                 spec_margin_bottom,
                 false,
+                fbl,
+                fbr,
             )
         }
     } else {
-        empty_content_metrics(
+        let (cb, mt, mb, col) = empty_content_metrics(
             content_top,
             spec_margin_top,
             spec_margin_bottom,
             0.0,
             collapse_top_through,
             collapse_bottom_through,
-        )
+        );
+        (cb, mt, mb, col, 0.0, 0.0)
     };
 
     let content_height = if collapsible {
@@ -243,8 +304,9 @@ pub(crate) fn layout_block(
         margin_top,
         margin_bottom,
         border_box_height,
-        margin_box_width,
         collapsible,
+        float_bottom_left,
+        float_bottom_right,
     }
 }
 
@@ -267,15 +329,28 @@ fn layout_block_children(
     spec_margin_top: f32,
     collapse_top_through: bool,
     measurer: &dyn TextMeasurer,
-) -> (f32, f32, f32, bool) {
+) -> (f32, f32, f32, bool, f32, f32) {
+    use gudea_engine::style::Clear;
+
     let mut cursor = 0.0f32;
     let mut pending = 0.0f32;
     let mut started = false;
     let mut margin_top_used = spec_margin_top;
+    // Lowest float edges seen so far, relative to `b`'s border-box top.
+    let mut float_bottom_left = 0.0f32;
+    let mut float_bottom_right = 0.0f32;
+
     for &i in in_flow {
         if !b.children[i].kind.is_block_level() {
             continue;
         }
+        // `clear` pushes this block's border edge below the relevant floats.
+        let clear_limit = match b.children[i].style.clear {
+            Clear::Left => float_bottom_left,
+            Clear::Right => float_bottom_right,
+            Clear::Both => float_bottom_left.max(float_bottom_right),
+            Clear::None => 0.0,
+        };
         let child_cb = ContainingBlock {
             x: b.content_box.x,
             width: content_width,
@@ -293,13 +368,15 @@ fn layout_block_children(
             // Zero-height box whose margins are adjoining: they join the
             // surrounding collapsed margin run.
             pending = pending.max(m.margin_top).max(m.margin_bottom);
-            let y = cursor + pending;
+            let y = (cursor + pending).max(clear_limit);
             let bx = b.children[i].border_box.x;
             b.children[i].place_at(bx, y);
+            float_bottom_left = float_bottom_left.max(y + m.float_bottom_left);
+            float_bottom_right = float_bottom_right.max(y + m.float_bottom_right);
             continue;
         }
         let gap = pending.max(m.margin_top);
-        let y = if !started {
+        let mut y = if !started {
             started = true;
             if collapse_top_through {
                 // The margin escapes above `b`'s border box.
@@ -311,12 +388,26 @@ fn layout_block_children(
         } else {
             cursor + gap
         };
+        if clear_limit > 0.0 {
+            y = y.max(clear_limit);
+        }
         let bx = b.children[i].border_box.x;
         b.children[i].place_at(bx, y);
         cursor = y + m.border_box_height;
         pending = m.margin_bottom;
+        // Floats in this child share our formatting context (anonymous
+        // blocks and non-BFC-establishing blocks do not create a new one).
+        float_bottom_left = float_bottom_left.max(y + m.float_bottom_left);
+        float_bottom_right = float_bottom_right.max(y + m.float_bottom_right);
     }
-    (cursor, margin_top_used, pending, started)
+    (
+        cursor,
+        margin_top_used,
+        pending,
+        started,
+        float_bottom_left,
+        float_bottom_right,
+    )
 }
 
 /// Content state of a box with no real in-flow content: at most collapsible
@@ -349,6 +440,11 @@ fn empty_content_metrics(
             false,
         )
     } else {
-        (content_top + pending, spec_margin_top, spec_margin_bottom, false)
+        (
+            content_top + pending,
+            spec_margin_top,
+            spec_margin_bottom,
+            false,
+        )
     }
 }

@@ -294,8 +294,7 @@ impl<'a> Tokenizer<'a> {
                 }
                 Some(_) => {
                     if let Some(c) = self.peek_char() {
-                        if (first && Self::is_ident_start(c))
-                            || (!first && Self::is_ident_part(c))
+                        if (first && Self::is_ident_start(c)) || (!first && Self::is_ident_part(c))
                         {
                             self.cursor += c.len_utf8();
                             first = false;
@@ -457,7 +456,8 @@ impl<'a> Tokenizer<'a> {
         // BigInt suffix `n` (not allowed on decimals with `.`/exponent or on
         // legacy octal literals).
         if self.peek_byte(0) == Some(b'n') {
-            if legacy_octal || (radix == 10 && self.src[start..self.cursor].contains(['.', 'e', 'E']))
+            if legacy_octal
+                || (radix == 10 && self.src[start..self.cursor].contains(['.', 'e', 'E']))
             {
                 return Err(SyntaxError::new(
                     SyntaxErrorKind::InvalidNumber,
@@ -887,7 +887,10 @@ mod tests {
             one(">>>=", LexGoal::Div),
             TokenKind::Punctuator(Punct::UshrEq)
         );
-        assert_eq!(one("...", LexGoal::Div), TokenKind::Punctuator(Punct::Ellipsis));
+        assert_eq!(
+            one("...", LexGoal::Div),
+            TokenKind::Punctuator(Punct::Ellipsis)
+        );
         assert_eq!(
             one("??=", LexGoal::Div),
             TokenKind::Punctuator(Punct::QuestionQuestionEq)
@@ -896,8 +899,14 @@ mod tests {
 
     #[test]
     fn keyword_resolution() {
-        assert_eq!(one("return", LexGoal::RegExp), TokenKind::Keyword(Keyword::Return));
-        assert!(matches!(one("of", LexGoal::RegExp), TokenKind::Identifier(_)));
+        assert_eq!(
+            one("return", LexGoal::RegExp),
+            TokenKind::Keyword(Keyword::Return)
+        );
+        assert!(matches!(
+            one("of", LexGoal::RegExp),
+            TokenKind::Identifier(_)
+        ));
     }
 
     #[test]
@@ -994,10 +1003,11 @@ impl<'a> Tokenizer<'a> {
                 }
             }
         };
-        let raw_end = self.cursor - match pos {
-            TemplatePos::Tail => 1,
-            _ => 2,
-        };
+        let raw_end = self.cursor
+            - match pos {
+                TemplatePos::Tail => 1,
+                _ => 2,
+            };
         let raw = &self.src[raw_start..raw_end];
         let cooked = match cook_error {
             Some(msg) => Err(msg),
@@ -1110,10 +1120,7 @@ impl<'a> Tokenizer<'a> {
             }
             seen[idx] = true;
         }
-        Ok((
-            TokenKind::Regex { pattern, flags },
-            TokenFlags::empty(),
-        ))
+        Ok((TokenKind::Regex { pattern, flags }, TokenFlags::empty()))
     }
 
     // ---- punctuators ------------------------------------------------
@@ -1207,7 +1214,11 @@ impl<'a> Tokenizer<'a> {
         let kind = match self.peek_byte(0) {
             None => TokenKind::Eof,
             Some(b) => {
-                let c = if b < 0x80 { b as char } else { self.peek_char().unwrap() };
+                let c = if b < 0x80 {
+                    b as char
+                } else {
+                    self.peek_char().unwrap()
+                };
                 if Self::is_ident_start(c) {
                     let (name, escaped) = self.scan_identifier()?;
                     if escaped {
@@ -1238,7 +1249,8 @@ impl<'a> Tokenizer<'a> {
                         }
                     }
                     TokenKind::Identifier(name)
-                } else if b.is_ascii_digit() || (b == b'.' && matches!(self.peek_byte(1), Some(d) if d.is_ascii_digit()))
+                } else if b.is_ascii_digit()
+                    || (b == b'.' && matches!(self.peek_byte(1), Some(d) if d.is_ascii_digit()))
                 {
                     let (kind, nf) = self.scan_number()?;
                     if nf.contains(TokenFlags::LEGACY_OCTAL) {

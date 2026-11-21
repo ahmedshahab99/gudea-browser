@@ -24,7 +24,7 @@
 use std::io;
 use std::path::Path;
 
-use crate::codec::{Dec, enc_str, enc_u64};
+use crate::codec::{enc_str, enc_u64, Dec};
 use crate::kv::{KvEngine, KvStore};
 use crate::memory::MemoryKv;
 

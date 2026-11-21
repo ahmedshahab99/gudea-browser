@@ -265,7 +265,10 @@ impl Env {
             e.bindings
                 .iter()
                 .filter(|(_, b)| {
-                    matches!(b.kind, BindingKind::Let | BindingKind::Const | BindingKind::Param)
+                    matches!(
+                        b.kind,
+                        BindingKind::Let | BindingKind::Const | BindingKind::Param
+                    )
                 })
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect()

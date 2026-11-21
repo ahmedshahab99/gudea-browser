@@ -1,6 +1,6 @@
 # C29 — Tree: `option` and `optgroup` closes
 
-Conformance oracle for the rule-5 implied end tags `option` closes `option` and `optgroup` closes `option` and `optgroup`, exercised against the rule-6 truncation model. Every Expected serialization is a fixed point: re-parsing and re-serializing yields the identical string. Conventions: serializations carry no inter-tag whitespace (whitespace between tags would become text on re-parse) and include the implied `html`/`head`/`body` structure (creating `body` implies an empty `head` first); comments render as `<!--content-->`; text in double quotes; attributes as name=value. Implied closes are not parse errors; only stray end tags are.
+Conformance oracle for the rule-5 implied end tags `option` closes `option` and `optgroup` closes `option` and `optgroup`, exercised against the rule-6 truncation model. Inside `select` the strict WHATWG "in select" insertion mode applies: formatting and other non-option tags are ignored with a parse error, so option trees contain only text (verified against html5lib/parse5). Every Expected serialization is a fixed point: re-parsing and re-serializing yields the identical string. Conventions: serializations carry no inter-tag whitespace (whitespace between tags would become text on re-parse) and include the implied `html`/`head`/`body` structure (creating `body` implies an empty `head` first); comments render as `<!--content-->`; text in double quotes; attributes as name=value. Implied closes are not parse errors; ignored tokens and stray end tags are.
 
 ### consecutive-option-start-tags
 Input (HTML):
@@ -101,8 +101,7 @@ Expected DOM outline (indented, one node per line, text in double quotes, attrib
       select
         optgroup label="A"
           option
-            b
-              "one"
+            "one"
           option
             "two"
         option
@@ -110,10 +109,10 @@ Expected DOM outline (indented, one node per line, text in double quotes, attrib
 ```
 Expected serialization (the fixed point):
 ```html
-<!DOCTYPE html><html><head></head><body><select><optgroup label="A"><option><b>one</b></option><option>two</option></optgroup><option>three</option></select></body></html>
+<!DOCTYPE html><html><head></head><body><select><optgroup label="A"><option>one</option><option>two</option></optgroup><option>three</option></select></body></html>
 ```
-Expected parse errors: none
-Rules applied: 1, 2, 5, 6 (`</option>` truncates the stack through the open `b`, closing it implicitly with no adoption agency, so `b` nests inside `option`; `</optgroup>` truncates through the open second `option`; the third `option` therefore attaches to `select`, not to the already-closed `optgroup`), 9
+Expected parse errors: one stray `<b>` start tag ignored in select insertion mode (parse error)
+Rules applied: 1, 2, 5 (the second `option` start tag closes the open `option`; the `optgroup` end tag closes the open `option` and then the open `optgroup`, so the third `option` attaches directly to `select`), in-select mode (`<b>` is not one of `option`/`optgroup`/`select`, so its start tag is ignored with a parse error and no `b` element is created), 9 (each `option` has a single text child and serializes inline)
 
 ### stray-optgroup-end-tag-dropped
 Input (HTML):
@@ -173,9 +172,7 @@ Expected DOM outline (indented, one node per line, text in double quotes, attrib
     body
       select
         option
-          "a"
-          b
-            "bold"
+          "abold"
         optgroup label="A"
           <!--g-->
           option
@@ -183,9 +180,9 @@ Expected DOM outline (indented, one node per line, text in double quotes, attrib
 ```
 Expected serialization (the fixed point):
 ```html
-<!DOCTYPE html><html><head></head><body><select><option>a<b>bold</b></option><optgroup label="A"><!--g--><option>two</option></optgroup></select></body></html>
+<!DOCTYPE html><html><head></head><body><select><option>abold</option><optgroup label="A"><!--g--><option>two</option></optgroup></select></body></html>
 ```
-Expected parse errors: none
-Rules applied: 1, 2 (the comment attaches to the current node, the new `optgroup`), 5 (the `optgroup` start tag closes the open `option`; no `optgroup` is open yet), 6 (that truncation closes the open `b` implicitly, so `b` stays nested inside the first `option`), 9
+Expected parse errors: one stray `<b>` start tag ignored in select insertion mode (parse error)
+Rules applied: 1, 2 (the comment attaches to the current node, the new `optgroup`), 5 (the `optgroup` start tag closes the open `option`; no `optgroup` is open yet), in-select mode (`<b>` is ignored with a parse error and creates no element, so the adjacent character tokens "a" and "bold" merge into one text node "abold"; "two" is inserted directly into the new `option` under `optgroup`), 9
 
 Status: Design complete

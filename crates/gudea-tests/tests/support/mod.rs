@@ -6,6 +6,7 @@
 
 pub mod allowlist;
 pub mod extract;
+pub mod table;
 pub mod verify;
 
 use std::path::{Path, PathBuf};
@@ -23,8 +24,19 @@ pub struct RunReport {
     pub files_seen: usize,
     /// (file, reason)
     pub files_skipped: Vec<(String, String)>,
+    /// Every `### ` section, of every kind, that the corpus declared.
     pub scenarios_seen: usize,
     pub scenarios_verified: usize,
+    /// Legacy HTML scenarios (the only ones with token/outline/error oracles).
+    pub html_scenarios_seen: usize,
+    /// Newer-kind (c52 onward) scenarios that have a machine oracle.
+    pub table_scenarios_seen: usize,
+    pub table_scenarios_skipped: usize,
+    pub table_scenarios_verified: usize,
+    /// Real engine checks executed for newer-kind scenarios.
+    pub table_checks_run: usize,
+    /// (file, scenario, reason) — explicitly not counted as verified.
+    pub pending_scenarios: Vec<(String, String, String)>,
     /// (file, scenario, reason)
     pub scenarios_skipped: Vec<(String, String, String)>,
     /// (file, scenario, check+detail, reason)
@@ -32,7 +44,11 @@ pub struct RunReport {
     /// Precise multi-line messages for non-allowlisted mismatches.
     pub failures: Vec<String>,
     pub outline_checked: usize,
-    pub outline_partial: usize,
+    pub tokens_checked: usize,
+    pub errors_checked: usize,
+    /// Parse-error prose that could not be fully classified (explicitly
+    /// reported as PARTIAL, never silently treated as a match).
+    pub errors_partial: usize,
     pub outline_warnings: Vec<String>,
     pub allowlist_entries: usize,
     pub notes: Vec<String>,
@@ -47,7 +63,15 @@ impl RunReport {
     /// Prints the full count summary plus every skip/allowlist/warning line.
     pub fn print_summary(&self) {
         println!("=== GUDEA conformance corpus summary ===");
-        println!("corpus dir:     {} ({})", self.corpus_dir, if self.corpus_present { "present" } else { "NOT PRESENT at run time" });
+        println!(
+            "corpus dir:     {} ({})",
+            self.corpus_dir,
+            if self.corpus_present {
+                "present"
+            } else {
+                "NOT PRESENT at run time"
+            }
+        );
         println!("files seen:     {} (*.md)", self.files_seen);
         println!("files skipped:  {}", self.files_skipped.len());
         for (f, r) in &self.files_skipped {
@@ -61,6 +85,16 @@ impl RunReport {
             self.allowlisted.len(),
             self.failing_count()
         );
+        println!(
+            "  by kind:     html {} | newer {} (verified {}, machine checks {})",
+            self.html_scenarios_seen,
+            self.table_scenarios_seen,
+            self.table_scenarios_verified,
+            self.table_checks_run
+        );
+        for (f, s, reason) in &self.pending_scenarios {
+            println!("    PENDING (NOT VERIFIED) \"{s}\" in {f}: {reason}");
+        }
         for (f, s, r) in &self.scenarios_skipped {
             println!("    SKIP scenario \"{s}\" in {f}: {r}");
         }
@@ -72,8 +106,12 @@ impl RunReport {
             println!("    WARN {w}");
         }
         println!(
-            "outline checks: {} (approximate extractor -> PARTIAL verification: {})",
-            self.outline_checked, self.outline_partial
+            "checks:         token streams {} | DOM outlines {} | parse errors {} (PARTIAL {}) | fully verified scenarios {}",
+            self.tokens_checked,
+            self.outline_checked,
+            self.errors_checked,
+            self.errors_partial,
+            self.scenarios_verified
         );
         println!("allowlist:      {} entries", self.allowlist_entries);
         for n in &self.notes {
@@ -109,9 +147,9 @@ pub fn run_conformance() -> RunReport {
     let allow = Allowlist::load(&allowlist_path());
     report.allowlist_entries = allow.len();
     if allow.is_empty() {
-        report.notes.push(
-            "allowlist is empty: every real corpus mismatch will fail the suite".to_string(),
-        );
+        report
+            .notes
+            .push("allowlist is empty: every real corpus mismatch will fail the suite".to_string());
     }
     for w in &allow.warnings {
         report.notes.push(w.clone());
@@ -154,11 +192,35 @@ pub fn run_conformance() -> RunReport {
         let text = match std::fs::read_to_string(path) {
             Ok(t) => t,
             Err(e) => {
-                report.files_skipped.push((rel, format!("file could not be read: {e}")));
+                report
+                    .files_skipped
+                    .push((rel, format!("file could not be read: {e}")));
                 continue;
             }
         };
+        // Newer-kind scenario files (c52 onward, "Scenario kind: ..."), are
+        // dispatched to real engine verifiers instead of the legacy HTML
+        // token/outline/serialization pipeline.
+        if table::file_kind(&text).is_some() {
+            let tr = table::run_table_file(&text, &rel, &allow);
+            report.scenarios_seen += tr.scenarios;
+            report.scenarios_verified += tr.verified;
+            report.table_scenarios_seen += tr.scenarios;
+            report.table_scenarios_verified += tr.verified;
+            report.table_checks_run += tr.checks;
+            report.pending_scenarios.extend(tr.pending);
+            report.allowlisted.extend(tr.allowlisted);
+            report.failures.extend(tr.failures);
+            report.table_scenarios_skipped += tr.skips.len();
+            for (f, s, reason) in tr.skips {
+                report.scenarios_seen += 1;
+                report.scenarios_skipped.push((f, s, reason));
+            }
+            continue;
+        }
+
         let extracted = extract_file(&text);
+        report.html_scenarios_seen += extracted.scenarios.len() + extracted.skipped.len();
         for n in &extracted.notes {
             report.notes.push(format!("{rel}: {n}"));
         }
@@ -183,39 +245,84 @@ pub fn run_conformance() -> RunReport {
                     .push(format!("{rel}: scenario \"{}\": {n}", scenario.name));
             }
 
+            let mut scenario_ok = true;
+            let mut check = |check_name: &str, result: Result<(), String>| match result {
+                Ok(()) => {}
+                Err(fail) => {
+                    scenario_ok = false;
+                    let detail = format!("[{check_name}] {fail}");
+                    match allow.reason_for(&rel, &scenario.name) {
+                        Some(reason) => report.allowlisted.push((
+                            rel.clone(),
+                            scenario.name.clone(),
+                            detail,
+                            reason.to_string(),
+                        )),
+                        None => report.failures.push(format!(
+                            "conformance mismatch\n  file:     {rel}\n  scenario: \"{}\" \
+                                 (heading line {}, input line {}, expected line {}, \
+                                 token lines at {:?}, error lines at {:?})\n  {detail}",
+                            scenario.name,
+                            scenario.heading_line,
+                            scenario.input_line,
+                            scenario.expected_line,
+                            scenario.token_line,
+                            scenario.parse_errors_line
+                        )),
+                    }
+                }
+            };
+
+            if let Some(tokens) = &scenario.tokens {
+                report.tokens_checked += 1;
+                check(
+                    "token stream",
+                    verify::check_tokens(&scenario.input, tokens),
+                );
+            } else {
+                check(
+                    "oracle completeness",
+                    Err("scenario has no extractable Expected token stream summary".to_string()),
+                );
+            }
             if let Some(outline) = &scenario.outline {
                 report.outline_checked += 1;
-                let serialized = verify::serialize_input(&scenario.input);
-                let (warnings, partial) = verify::check_outline(outline, &serialized);
-                if partial {
-                    report.outline_partial += 1;
-                }
-                for w in warnings {
-                    report
-                        .outline_warnings
-                        .push(format!("\"{}\" in {rel}: {w}", scenario.name));
-                }
+                check(
+                    "DOM outline",
+                    verify::check_outline(&scenario.input, outline),
+                );
+            } else {
+                check(
+                    "oracle completeness",
+                    Err("scenario has no extractable Expected DOM outline".to_string()),
+                );
             }
-
-            match verify::check_serialization(&scenario.input, &scenario.expected) {
-                Ok(()) => report.scenarios_verified += 1,
-                Err(fail) => match allow.reason_for(&rel, &scenario.name) {
-                    Some(reason) => report.allowlisted.push((
-                        rel.clone(),
-                        scenario.name.clone(),
-                        fail,
-                        reason.to_string(),
-                    )),
-                    None => report.failures.push(format!(
-                        "conformance mismatch\n  file:     {rel}\n  scenario: \"{}\" \
-                         (heading line {}, input line {}, expected line {})\n  {}",
-                        scenario.name,
-                        scenario.heading_line,
-                        scenario.input_line,
-                        scenario.expected_line,
-                        fail
-                    )),
-                },
+            check(
+                "serialization",
+                verify::check_serialization(&scenario.input, &scenario.expected),
+            );
+            if let Some(errors) = &scenario.parse_errors {
+                report.errors_checked += 1;
+                match verify::check_parse_errors(&scenario.input, errors) {
+                    Ok(partial) => {
+                        if partial {
+                            report.errors_partial += 1;
+                            report.notes.push(format!(
+                                "{rel}: scenario \"{}\": parse-error prose was only partially classifiable",
+                                scenario.name
+                            ));
+                        }
+                    }
+                    Err(fail) => check("parse errors", Err(fail)),
+                }
+            } else {
+                check(
+                    "oracle completeness",
+                    Err("scenario has no extractable Expected parse errors line".to_string()),
+                );
+            }
+            if scenario_ok {
+                report.scenarios_verified += 1;
             }
         }
     }

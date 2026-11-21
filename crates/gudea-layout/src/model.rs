@@ -15,8 +15,12 @@ use crate::geometry::Rect;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BoxKind {
     /// A principal block-level box (`display: block`, also the documented
-    /// fallback for `display: flex`/`grid` and for out-of-flow boxes).
+    /// fallback for `display: grid` and for out-of-flow boxes).
     Block,
+    /// A block-level flex container (`display: flex`).
+    Flex,
+    /// An atomic inline-level flex container (`display: inline-flex`).
+    InlineFlex,
     /// An anonymous block box wrapping stray inline content in a block
     /// container.
     AnonymousBlock,
@@ -26,6 +30,10 @@ pub enum BoxKind {
     Inline,
     /// An atomic inline box (`display: inline-block`).
     InlineBlock,
+    /// A floated box (`float: left|right`). It is an atomic, out-of-normal-flow
+    /// inline-level box: line boxes wrap around it and it stacks with other
+    /// floats on the same side (see `crate::inline`).
+    Float,
     /// A text run (one DOM text node).
     Text,
     /// A list-item marker (simplified: a fixed `"• "` string).
@@ -38,7 +46,7 @@ impl BoxKind {
     pub fn is_block_level(self) -> bool {
         matches!(
             self,
-            BoxKind::Block | BoxKind::AnonymousBlock | BoxKind::ListItem
+            BoxKind::Block | BoxKind::Flex | BoxKind::AnonymousBlock | BoxKind::ListItem
         )
     }
 

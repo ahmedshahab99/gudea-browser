@@ -2,7 +2,7 @@
 //!
 //! GUDEA's layout engine: box-tree construction from a styled DOM and the
 //! layout algorithms (block formatting, inline formatting and line breaking,
-//! positioning, overflow clipping).
+//! floats, positioning, overflow clipping).
 //!
 //! The engine consumes fully computed styles
 //! ([`gudea_engine::style::ComputedStyle`], a frozen contract) through a
@@ -17,8 +17,12 @@
 //!    (anonymous blocks, `display: none` pruning, list-item markers).
 //! 2. Block/inline layout — width/height resolution (auto margins,
 //!    percentages, `box-sizing`), margin collapsing, line building and word
-//!    wrapping. In-tree coordinates: absolute `x`, `y` relative to the box's
-//!    own border top; the parent then places the box.
+//!    wrapping. Floats are placed from the available line and shorten the
+//!    line boxes beside them; `clear` pushes the next block below floats.
+//!    Flex containers use [`flex`] instead (main-axis sizing and
+//!    distribution, cross-axis alignment, wrapping). In-tree coordinates:
+//!    absolute `x`, `y` relative to the box's own border top; the parent then
+//!    places the box.
 //! 3. [`positioning_pass`]-style positioning — relative offsets shift
 //!    subtrees after layout; absolute/fixed boxes are laid out against the
 //!    nearest positioned ancestor's padding box (or the viewport for
@@ -38,8 +42,10 @@
 //!
 //! * List markers are a fixed `"• "` string (counters/`marker-position`
 //!   **Planned**).
-//! * `display: flex`/`grid` boxes fall back to block layout (real flex/grid
-//!   **Planned**); absolutely positioned boxes are blockified.
+//! * `display: grid` boxes fall back to block layout (grid **Planned**);
+//!   absolutely positioned boxes are blockified. Flexbox supports the
+//!   documented subset in [`flex`] (no `align-content`, `baseline`,
+//!   `wrap-reverse`, min/max sizing or fragmentation).
 //! * The static position of an absolute box is the containing block's
 //!   padding-box top-left; `position: fixed` is absolute against the viewport.
 //! * Line breaking happens at collapsed whitespace and around atomic inline
@@ -69,6 +75,15 @@
 //!   viewport width, `white-space: normal`/`pre`/`nowrap`, `text-align:
 //!   left`/`center`/`right`, line-height-driven multi-line heights (n lines
 //!   → n × line-height), line fragments with x/width per line.
+//! * Flexbox: `flex-direction` (incl. reverse), `nowrap`/`wrap`,
+//!   `flex-grow`/`flex-shrink`/`flex-basis`, `justify-content`,
+//!   `align-items`/`align-self`, gaps, nested flex containers.
+//! * Floats (documented subset): `float: left|right` boxes stack from the
+//!   available line, their width/margins form the footprint, line boxes wrap
+//!   on the space left between left and right floats, the footprint is
+//!   clamped inside the containing block, and `clear: left|right|both` moves
+//!   the next block below it. Floats are out of flow (they do not stretch
+//!   their parent) and interact with relative/absolute positioning.
 //! * Positioning: absolute boxes resolved from `top`/`right`/`bottom`/`left`
 //!   with explicit sizes, absolute boxes filling both insets, absolute boxes
 //!   against the nearest positioned ancestor's padding box, `position:
@@ -82,7 +97,7 @@
 //!   [`text::FixedWidthMeasurer`]; approximate min/max-content widths.
 //! * [`style_source::StyleEngine`] as a [`style_source::StyleSource`]
 //!   (integration wiring awaiting the style crate's `compute`).
-//! * `display: flex`/`grid` fallback to block layout.
+//! * `display: grid` fallback to block layout.
 //!
 //! **Partially implemented**:
 //! * Inline boxes: horizontal margin/padding/border affect inline spacing;
@@ -92,15 +107,22 @@
 //!   newline emits an empty final line.
 //!
 //! **Planned** (unsupported — not faked):
-//! * Floats, flexbox layout, grid layout, tables.
+//! * Grid layout, tables, full CSS Box Alignment (`align-content`,
+//!   baseline alignment, `space-evenly`, `wrap-reverse`), intrinsic flex
+//!   sizing and fragmentation (pagination/columns).
+//! * Full CSS 2.1 float rules beyond the documented subset: float
+//!   fragmentation/line wrapping onto a new row, `shape-outside`, floats in
+//!   table formatting contexts, BFC-root float containment via `overflow`,
+//!   float placement against block-level (non-line) boxes, and exact
+//!   margin-collapsing interactions with `clear`.
 //! * `vertical-align`, baseline alignment, font shaping/fallback, real font
 //!   metrics (the fixed-width measurer is a placeholder).
 //! * Line breaking at arbitrary script boundaries (UAX #14), `text-align:
 //!   justify`, bidirectional text.
 //! * Fragmentation (pagination/columns), scrollbars, `overflow: auto/scroll`
 //!   behavior (clip rects are recorded; scrolling is not implemented).
-//! * `min-width`/`max-width`/`min-height`/`max-height`, `clear`, `z-index`
-//!   and painting order.
+//! * `min-width`/`max-width`/`min-height`/`max-height`, `z-index` and
+//!   painting order.
 //!
 //! **Blocked**: none.
 
@@ -112,6 +134,7 @@ pub mod style_source;
 pub mod text;
 
 mod block;
+mod flex;
 mod inline;
 mod position;
 mod tree;
@@ -148,7 +171,14 @@ pub fn layout_document(
         width: viewport_width,
         height: Some(viewport_height),
     };
-    let m = block::layout_block(&mut root_box, &cb, block::WidthMode::Fill, None, true, measurer);
+    let m = block::layout_block(
+        &mut root_box,
+        &cb,
+        block::WidthMode::Fill,
+        None,
+        true,
+        measurer,
+    );
     // Normal flow leaves the root at the viewport origin already; the
     // positioning pass makes everything final absolute.
     let ctx = position::PosCtx {

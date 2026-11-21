@@ -159,11 +159,7 @@ impl<'a> Parser<'a> {
 
     /// Look two tokens ahead (token 1 under `goal1`, token 2 under `goal2`)
     /// without consuming anything.
-    fn lookahead2(
-        &mut self,
-        goal1: LexGoal,
-        goal2: LexGoal,
-    ) -> Result<Token<'a>, SyntaxError> {
+    fn lookahead2(&mut self, goal1: LexGoal, goal2: LexGoal) -> Result<Token<'a>, SyntaxError> {
         self.peek(goal1)?;
         let after = self.peeked.as_ref().unwrap().end_state;
         self.tok.restore(after);
@@ -731,7 +727,11 @@ impl<'a> Parser<'a> {
                         None
                     };
                     let sp = pat_span(&p);
-                    decls.push(Declarator { pat: p, init: i, span: sp });
+                    decls.push(Declarator {
+                        pat: p,
+                        init: i,
+                        span: sp,
+                    });
                 }
                 ForInit::Var(VarDecl {
                     kind,
@@ -1038,7 +1038,10 @@ impl<'a> Parser<'a> {
                         return Err(self.error(
                             SyntaxErrorKind::Misplaced,
                             l.span,
-                            format!("`continue` label {:?} is not an iteration statement", l.name),
+                            format!(
+                                "`continue` label {:?} is not an iteration statement",
+                                l.name
+                            ),
                         ));
                     }
                 }
@@ -1117,7 +1120,12 @@ impl<'a> Parser<'a> {
     /// directive prologue.
     fn parse_function_body(&mut self) -> Result<(Vec<Stmt>, Span), SyntaxError> {
         let open = self.expect_punct(LexGoal::RegExp, Punct::LBrace)?;
-        let saved = (self.in_function, self.in_generator, self.in_async, self.strict);
+        let saved = (
+            self.in_function,
+            self.in_generator,
+            self.in_async,
+            self.strict,
+        );
         let saved_labels = std::mem::take(&mut self.labels);
         let saved_loops = self.loop_depth;
         let saved_switch = self.switch_depth;
@@ -1129,7 +1137,12 @@ impl<'a> Parser<'a> {
         self.labels = saved_labels;
         self.loop_depth = saved_loops;
         self.switch_depth = saved_switch;
-        (self.in_function, self.in_generator, self.in_async, self.strict) = saved;
+        (
+            self.in_function,
+            self.in_generator,
+            self.in_async,
+            self.strict,
+        ) = saved;
         let body = body?;
         let close = self.expect_punct(LexGoal::RegExp, Punct::RBrace)?;
         Ok((body, open.span.merge(close.span)))
@@ -1165,7 +1178,8 @@ impl<'a> Parser<'a> {
             "static",
             "yield",
         ];
-        if self.strict && (STRICT_RESERVED.contains(&name) || name == "eval" || name == "arguments") {
+        if self.strict && (STRICT_RESERVED.contains(&name) || name == "eval" || name == "arguments")
+        {
             return Err(self.error(
                 SyntaxErrorKind::StrictModeViolation,
                 span,
@@ -1362,7 +1376,10 @@ impl<'a> Parser<'a> {
             TokenKind::StringLit { cooked, .. } => {
                 let cooked = cooked.clone();
                 self.advance(LexGoal::RegExp)?;
-                Ok(PropKey::Str { cooked, span: t.span })
+                Ok(PropKey::Str {
+                    cooked,
+                    span: t.span,
+                })
             }
             TokenKind::Numeric { raw, .. } => {
                 let raw = raw.to_string();
@@ -1375,7 +1392,9 @@ impl<'a> Parser<'a> {
                 self.expect_punct(LexGoal::Div, Punct::RBracket)?;
                 Ok(PropKey::Computed {
                     expr,
-                    span: t.span.merge(Span::new(self.prev_end() - 1, self.prev_end())),
+                    span: t
+                        .span
+                        .merge(Span::new(self.prev_end() - 1, self.prev_end())),
                 })
             }
             _ => Err(self.error(
@@ -1435,8 +1454,12 @@ impl<'a> Parser<'a> {
                     || matches!(
                         nt.kind,
                         TokenKind::Punctuator(
-                            Punct::RParen | Punct::RBracket | Punct::RBrace
-                                | Punct::Comma | Punct::Semi | Punct::Colon
+                            Punct::RParen
+                                | Punct::RBracket
+                                | Punct::RBrace
+                                | Punct::Comma
+                                | Punct::Semi
+                                | Punct::Colon
                         ) | TokenKind::Eof
                     );
                 if no_arg {
@@ -1492,7 +1515,10 @@ impl<'a> Parser<'a> {
             if op != AssignOp::Assign {
                 // Compound assignment: destructuring is not allowed.
                 match &target {
-                    Pattern::Ident(_) | Pattern::Member { optional: false, .. } => {}
+                    Pattern::Ident(_)
+                    | Pattern::Member {
+                        optional: false, ..
+                    } => {}
                     Pattern::Member {
                         optional: true,
                         span: ospan,
@@ -1582,11 +1608,7 @@ impl<'a> Parser<'a> {
 
     /// Convert an assignment target expression to a [`Pattern`], forgiving
     /// cover-grammar deferred errors inside the converted spans.
-    fn convert_to_pattern(
-        &mut self,
-        left: Expr,
-        mark: usize,
-    ) -> Result<Pattern, SyntaxError> {
+    fn convert_to_pattern(&mut self, left: Expr, mark: usize) -> Result<Pattern, SyntaxError> {
         let mut forgiven = Vec::new();
         let pat = expr_to_pattern_inner(left, true, true, &mut forgiven)?;
         self.forgive_cover_errors(&forgiven);
@@ -1605,7 +1627,10 @@ impl<'a> Parser<'a> {
                     return Err(self.error(
                         SyntaxErrorKind::StrictModeViolation,
                         id.span,
-                        format!("{:?} is not a valid assignment target in strict mode", id.name),
+                        format!(
+                            "{:?} is not a valid assignment target in strict mode",
+                            id.name
+                        ),
                     ));
                 }
             }
@@ -1739,7 +1764,11 @@ impl<'a> Parser<'a> {
             self.advance(LexGoal::RegExp)?;
             let (arg, _) = self.parse_unary()?;
             check_update_target(&arg).map_err(|m| {
-                self.error(SyntaxErrorKind::InvalidAssignmentTarget, last_expr_span(&arg), m)
+                self.error(
+                    SyntaxErrorKind::InvalidAssignmentTarget,
+                    last_expr_span(&arg),
+                    m,
+                )
             })?;
             let span = start.merge(last_expr_span(&arg));
             return Ok((
@@ -1776,9 +1805,8 @@ impl<'a> Parser<'a> {
                 _ => None,
             };
             if let Some(op) = op {
-                check_update_target(&expr).map_err(|m| {
-                    self.error(SyntaxErrorKind::InvalidAssignmentTarget, t.span, m)
-                })?;
+                check_update_target(&expr)
+                    .map_err(|m| self.error(SyntaxErrorKind::InvalidAssignmentTarget, t.span, m))?;
                 self.advance(LexGoal::Div)?;
                 let span = last_expr_span(&expr).merge(Span::new(t.span.start, self.prev_end()));
                 return Ok((
@@ -1833,7 +1861,8 @@ impl<'a> Parser<'a> {
                     if matches!(after.kind, TokenKind::Punctuator(Punct::LParen)) {
                         let (items, _) = self.parse_paren_cover()?;
                         let args = cover_items_to_args(items)?;
-                        let span = last_expr_span(&expr).merge(Span::new(t.span.start, self.prev_end()));
+                        let span =
+                            last_expr_span(&expr).merge(Span::new(t.span.start, self.prev_end()));
                         expr = Expr::Call {
                             callee: Box::new(expr),
                             args,
@@ -1844,7 +1873,8 @@ impl<'a> Parser<'a> {
                         self.advance(LexGoal::Div)?;
                         let idx = self.parse_expression()?;
                         self.expect_punct(LexGoal::Div, Punct::RBracket)?;
-                        let span = last_expr_span(&expr).merge(Span::new(t.span.start, self.prev_end()));
+                        let span =
+                            last_expr_span(&expr).merge(Span::new(t.span.start, self.prev_end()));
                         expr = Expr::Member {
                             object: Box::new(expr),
                             property: PropKey::Computed {
@@ -1869,7 +1899,8 @@ impl<'a> Parser<'a> {
                     self.advance(LexGoal::Div)?;
                     let idx = self.parse_expression()?;
                     self.expect_punct(LexGoal::Div, Punct::RBracket)?;
-                    let span = last_expr_span(&expr).merge(Span::new(t.span.start, self.prev_end()));
+                    let span =
+                        last_expr_span(&expr).merge(Span::new(t.span.start, self.prev_end()));
                     expr = Expr::Member {
                         object: Box::new(expr),
                         property: PropKey::Computed {
@@ -1890,7 +1921,8 @@ impl<'a> Parser<'a> {
                         return self.finish_arrow(true, params);
                     }
                     let args = cover_items_to_args(items)?;
-                    let span = last_expr_span(&expr).merge(Span::new(t.span.start, self.prev_end()));
+                    let span =
+                        last_expr_span(&expr).merge(Span::new(t.span.start, self.prev_end()));
                     expr = Expr::Call {
                         callee: Box::new(expr),
                         args,
@@ -2020,7 +2052,8 @@ impl<'a> Parser<'a> {
                     self.advance(LexGoal::Div)?;
                     let idx = self.parse_expression()?;
                     self.expect_punct(LexGoal::Div, Punct::RBracket)?;
-                    let span = last_expr_span(&expr).merge(Span::new(t.span.start, self.prev_end()));
+                    let span =
+                        last_expr_span(&expr).merge(Span::new(t.span.start, self.prev_end()));
                     expr = Expr::Member {
                         object: Box::new(expr),
                         property: PropKey::Computed {
@@ -2079,7 +2112,10 @@ impl<'a> Parser<'a> {
     }
 
     /// Cover items → arrow parameters (spread becomes rest).
-    fn cover_items_to_params(&mut self, items: Vec<CoverItem>) -> Result<Vec<Pattern>, SyntaxError> {
+    fn cover_items_to_params(
+        &mut self,
+        items: Vec<CoverItem>,
+    ) -> Result<Vec<Pattern>, SyntaxError> {
         let mut params = Vec::new();
         let n = items.len();
         let mut all_forgiven = Vec::new();
@@ -2087,11 +2123,12 @@ impl<'a> Parser<'a> {
             match item {
                 CoverItem::Expr(e) => {
                     let mut forgiven = Vec::new();
-                    let p = expr_to_pattern_inner(e, false, false, &mut forgiven)
-                        .map_err(|mut err| {
+                    let p = expr_to_pattern_inner(e, false, false, &mut forgiven).map_err(
+                        |mut err| {
                             err.message = format!("invalid arrow parameter: {}", err.message);
                             err
-                        })?;
+                        },
+                    )?;
                     all_forgiven.extend(forgiven);
                     params.push(p);
                 }
@@ -2347,7 +2384,10 @@ impl<'a> Parser<'a> {
                         "empty parenthesized expression",
                     ));
                 }
-                let span = span.merge(Span::new(self.prev_end().saturating_sub(1), self.prev_end()));
+                let span = span.merge(Span::new(
+                    self.prev_end().saturating_sub(1),
+                    self.prev_end(),
+                ));
                 let inner = if exprs.len() == 1 {
                     exprs.pop().unwrap()
                 } else {
@@ -2459,7 +2499,10 @@ impl<'a> Parser<'a> {
         }
         Ok(Expr::Array(Box::new(ArrayLit {
             elements,
-            span: open.span.merge(Span::new(self.prev_end().saturating_sub(1), self.prev_end())),
+            span: open.span.merge(Span::new(
+                self.prev_end().saturating_sub(1),
+                self.prev_end(),
+            )),
         })))
     }
 
@@ -2598,11 +2641,7 @@ impl<'a> Parser<'a> {
                             "shorthand property with initializer is only valid in destructuring patterns",
                         );
                         self.deferred.push((span, err));
-                        props.push(ObjectProp::ShorthandDefault {
-                            name,
-                            value,
-                            span,
-                        });
+                        props.push(ObjectProp::ShorthandDefault { name, value, span });
                     } else {
                         let span = name.span;
                         props.push(ObjectProp::Shorthand { name, span });
@@ -2622,7 +2661,10 @@ impl<'a> Parser<'a> {
         }
         Ok(Expr::Object(Box::new(ObjectLit {
             props,
-            span: open.span.merge(Span::new(self.prev_end().saturating_sub(1), self.prev_end())),
+            span: open.span.merge(Span::new(
+                self.prev_end().saturating_sub(1),
+                self.prev_end(),
+            )),
         })))
     }
 
@@ -2781,8 +2823,8 @@ impl<'a> Parser<'a> {
 
             if self.at_punct(LexGoal::Div, Punct::LParen)? {
                 // Method.
-                let is_ctor = matches!(&key, PropKey::Ident(id) if id.name == "constructor")
-                    && !is_static;
+                let is_ctor =
+                    matches!(&key, PropKey::Ident(id) if id.name == "constructor") && !is_static;
                 let kind = match accessor {
                     Some(MethodKind::Get) => MethodKind::Get,
                     Some(MethodKind::Set) => MethodKind::Set,
@@ -2898,10 +2940,7 @@ impl<'a> Parser<'a> {
         match &t.kind {
             TokenKind::Keyword(Keyword::Import) => {
                 let nxt = self.lookahead2(LexGoal::RegExp, LexGoal::RegExp)?;
-                if matches!(
-                    nxt.kind,
-                    TokenKind::Punctuator(Punct::LParen | Punct::Dot)
-                ) {
+                if matches!(nxt.kind, TokenKind::Punctuator(Punct::LParen | Punct::Dot)) {
                     self.parse_expression_statement()
                 } else {
                     self.parse_import()
@@ -3185,7 +3224,10 @@ impl<'a> Parser<'a> {
             TokenKind::StringLit { cooked, .. } => {
                 let cooked = cooked.clone();
                 self.advance(LexGoal::RegExp)?;
-                Ok(ModuleName::Str { cooked, span: t.span })
+                Ok(ModuleName::Str {
+                    cooked,
+                    span: t.span,
+                })
             }
             _ => Err(self.error(
                 SyntaxErrorKind::UnexpectedToken,
@@ -3327,7 +3369,11 @@ fn expr_to_pattern_inner(
     forgiven: &mut Vec<Span>,
 ) -> Result<Pattern, SyntaxError> {
     let bad = |span: Span, msg: &str| {
-        SyntaxError::new(SyntaxErrorKind::InvalidAssignmentTarget, span, msg.to_string())
+        SyntaxError::new(
+            SyntaxErrorKind::InvalidAssignmentTarget,
+            span,
+            msg.to_string(),
+        )
     };
     match e {
         Expr::Ident(id) => {
@@ -3364,7 +3410,10 @@ fn expr_to_pattern_inner(
                     }
                     Some(other) => {
                         elements.push(Some(expr_to_pattern_inner(
-                            other, allow_member, paren_ok, forgiven,
+                            other,
+                            allow_member,
+                            paren_ok,
+                            forgiven,
                         )?));
                     }
                 }
@@ -3432,8 +3481,12 @@ fn expr_to_pattern_inner(
                     }
                     ObjectProp::Spread { spread } => {
                         let rest_span = spread.span;
-                        let target =
-                            expr_to_pattern_inner(spread.argument, allow_member, paren_ok, forgiven)?;
+                        let target = expr_to_pattern_inner(
+                            spread.argument,
+                            allow_member,
+                            paren_ok,
+                            forgiven,
+                        )?;
                         if i + 1 != n {
                             return Err(bad(rest_span, "rest element must be last"));
                         }
@@ -3442,11 +3495,7 @@ fn expr_to_pattern_inner(
                 }
             }
             forgiven.push(span);
-            Ok(Pattern::Object {
-                props,
-                rest,
-                span,
-            })
+            Ok(Pattern::Object { props, rest, span })
         }
         Expr::Assign {
             op,
@@ -3455,7 +3504,10 @@ fn expr_to_pattern_inner(
             span,
         } => {
             if op != AssignOp::Assign {
-                return Err(bad(span, "invalid destructuring target (compound assignment)"));
+                return Err(bad(
+                    span,
+                    "invalid destructuring target (compound assignment)",
+                ));
             }
             if contains_shorthand_default(&value) {
                 return Err(bad(
@@ -3561,7 +3613,11 @@ fn contains_shorthand_default(e: &Expr) -> bool {
         } => contains_shorthand_default(object) || contains_shorthand_default(expr),
         Expr::Member { object, .. } => contains_shorthand_default(object),
         Expr::TaggedTemplate { tag, template, .. } => {
-            contains_shorthand_default(tag) || template.substitutions.iter().any(contains_shorthand_default)
+            contains_shorthand_default(tag)
+                || template
+                    .substitutions
+                    .iter()
+                    .any(contains_shorthand_default)
         }
         Expr::Arrow(a) => match &a.body {
             ArrowBody::Expr(e) => contains_shorthand_default(e),
@@ -3587,9 +3643,7 @@ fn contains_shorthand_default(e: &Expr) -> bool {
 fn check_update_target(e: &Expr) -> Result<(), &'static str> {
     match e {
         Expr::Ident(_) => Ok(()),
-        Expr::Member { optional: true, .. } => {
-            Err("optional chain cannot be an assignment target")
-        }
+        Expr::Member { optional: true, .. } => Err("optional chain cannot be an assignment target"),
         Expr::Member { .. } => Ok(()),
         _ => Err("invalid target for ++/--"),
     }
@@ -3643,12 +3697,7 @@ fn bin_op_of(t: &Token<'_>, no_in: bool) -> Option<(BinOp, u8, bool)> {
 }
 
 /// `??` may not mix with `||`/`&&` without parentheses.
-fn check_nullish_mix(
-    op: BinOp,
-    left: &Expr,
-    right: &Expr,
-    span: Span,
-) -> Result<(), SyntaxError> {
+fn check_nullish_mix(op: BinOp, left: &Expr, right: &Expr, span: Span) -> Result<(), SyntaxError> {
     let op_coalesce = matches!(op, BinOp::Log(LogicalOp::Coalesce));
     for side in [left, right] {
         if let Expr::Logical { op: o2, .. } = side {
@@ -3677,9 +3726,10 @@ fn cover_items_to_args(items: Vec<CoverItem>) -> Result<Vec<Expr>, SyntaxError> 
         .into_iter()
         .map(|item| match item {
             CoverItem::Expr(e) => e,
-            CoverItem::Spread(arg, span) => {
-                Expr::Spread(Box::new(Spread { argument: arg, span }))
-            }
+            CoverItem::Spread(arg, span) => Expr::Spread(Box::new(Spread {
+                argument: arg,
+                span,
+            })),
         })
         .collect())
 }

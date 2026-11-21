@@ -13,7 +13,10 @@
 //!    AST: qualified rules (selector prelude + declaration block) and
 //!    at-rules (`@media`/`@supports`/`@container` blocks become nested rule
 //!    lists; `@import`/`@charset`/`@namespace` keep raw preludes;
-//!    other blocks such as `@font-face` are kept as verbatim raw text).
+//!    other blocks such as `@font-face` are kept as verbatim raw text). An
+//!    `@media` prelude is additionally parsed into the structured
+//!    [`media::MediaQueryList`] AST (the raw prelude is retained for exact
+//!    serialization).
 //! 3. [`selector`] parses rule preludes into a selector AST with
 //!    combinators, attribute selectors, pseudo-classes and pseudo-elements,
 //!    and computes spec-correct [`selector::Selector::specificity`].
@@ -39,6 +42,11 @@
 //!   semantics — **Implemented and tested**.
 //! - Serialization with fixed-point round-trip — **Implemented and tested**.
 //! - Custom properties preserved verbatim — **Implemented and tested**.
+//! - [`media`]: `@media` prelude → `MediaQueryList` AST + canonical
+//!   serialization (comma lists, `not`/`only`, `all`/`screen`/`print`,
+//!   `min/max-width`, `min/max-height`, `orientation`, `min/max-resolution`,
+//!   `and`) — **Implemented and tested**. Conditions are *evaluated* by
+//!   `gudea-engine`, not here.
 //! - Ident classification per CSS Syntax L3 (ASCII letters, `_`, `-`,
 //!   digits, all non-ASCII `>= U+0080`) — **Implemented and tested**.
 //! - At-rules nested in declaration blocks (CSS Nesting) are dropped with a
@@ -51,9 +59,12 @@
 //! - Selector matching against a DOM tree — **Planned** (future style layer).
 //! - Cascade / computed-style resolution — **Planned**.
 //! - Inheritance — **Planned**.
-//! - Media-query / `@supports` / `@container` condition *evaluation*:
-//!   preludes are parsed and blocks are stored as nested rule lists, but
-//!   conditions are **not evaluated** — **Planned**.
+//! - Media-query condition *evaluation* in this crate: the prelude AST is
+//!   parsed here but evaluation needs a viewport context and happens in
+//!   `gudea-engine` — **Implemented there**.
+//! - `@supports` / `@container` condition parsing and evaluation: blocks are
+//!   stored as nested rule lists, but conditions are **not evaluated** —
+//!   **Planned**.
 //! - Animations / transitions (`@keyframes` bodies are stored as raw
 //!   at-rule blocks only) — **Planned**.
 //! - Flex/grid/any property *value semantics*: every declaration value is
@@ -78,6 +89,7 @@
 #![forbid(unsafe_code)]
 
 pub mod error;
+pub mod media;
 pub mod parser;
 pub mod selector;
 pub mod stylesheet;
@@ -85,6 +97,10 @@ pub mod token;
 pub mod tokenizer;
 
 pub use error::ParseError;
+pub use media::{
+    parse_media_query_list, parse_media_query_list_from_str, MediaCondition, MediaFeature,
+    MediaModifier, MediaParseError, MediaQuery, MediaQueryList, MediaType, MediaValue,
+};
 pub use parser::{parse_stylesheet, ParsedStylesheet};
 pub use selector::{
     parse_selectors, AttrOp, CaseFlag, Combinator, CompoundSelector, NsPrefix, PseudoClass,

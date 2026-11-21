@@ -1,8 +1,9 @@
 # C36 — Tree: stray end tags dropped with errors
 
 Conformance oracle for rule 6 stray-end-tag handling: an end tag whose name matches no
-element on the open-element stack is dropped entirely, records exactly one parse error
-per token, and inserts no node — notably a stray `</p>` does not insert an empty `p`.
+element on the open-element stack is normally dropped with exactly one parse error
+per token and inserts no node — except a stray `</p>`, which per WHATWG inserts an
+empty `p` element and closes it before recording the error.
 A matching end tag is never an error: it truncates the stack through the nearest match,
 closing everything above it (rule 6, no adoption agency). Token streams list one token
 per line (`Doctype html`, `StartTag …`, `Character "…"`); every tree carries the implied
@@ -12,13 +13,13 @@ fixed point of parse∘serialize under rules 1–9.
 
 | Scenario | Stray end tag(s) exercised | Rules |
 | --- | --- | --- |
-| stray-p-end-tag-inserts-nothing | `</p>` at document start | 1, 2, 6, 9 |
+| stray-p-end-tag-inserts-empty-p | `</p>` at document start | 1, 2, 6, 9 |
 | stray-end-tag-after-its-element-closed | `</div>` after the only `div` closed | 1, 2, 6, 9 |
 | stray-end-tag-leaves-open-stack-untouched | `</section>` with `div` and `span` open | 1, 2, 6, 9 |
 | stray-end-tag-after-truncating-close | `</b>` after `</p>` truncated through `b` | 1, 2, 6, 9 |
 | strays-across-head-and-body-creation | `</li>`, `</span>`, `</dt>` around head content | 1, 2, 4, 6, 9 |
 
-### stray-p-end-tag-inserts-nothing
+### stray-p-end-tag-inserts-empty-p
 Input (HTML):
 ```html
 <!DOCTYPE html></p>x
@@ -34,14 +35,15 @@ Expected DOM outline (indented, one node per line, text in double quotes, attrib
   html
     head
     body
+      p
       "x"
 ```
 Expected serialization (the fixed point):
 ```html
-<!DOCTYPE html><html><head></head><body>x</body></html>
+<!DOCTYPE html><html><head></head><body><p></p>x</body></html>
 ```
-Expected parse errors: one — stray end tag `</p>` (no matching open `p`) dropped with a parse error; no empty `p` is inserted
-Rules applied: 1, 2 (text creates body, which implies an empty head first), 6 (stray end tags are dropped with an error and insert nothing; a stray `</p>` specifically does not insert an empty `p`), 9
+Expected parse errors: one — stray end tag `</p>` (no matching open `p`) inserts an empty `p` and records a parse error
+Rules applied: 1, 2 (text creates body, which implies an empty head first), 6 (stray end tags are dropped with an error; a stray `</p>` specifically inserts an empty `p` before the error), 9
 
 ### stray-end-tag-after-its-element-closed
 Input (HTML):

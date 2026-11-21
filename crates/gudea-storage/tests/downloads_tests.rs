@@ -30,7 +30,12 @@ fn downloads_state_transitions() {
     let mut d = Downloads::open(dir.join("dl.log")).unwrap();
 
     let d1 = d
-        .start("https://x.example/file.zip", "downloads/file.zip", 1000, 100)
+        .start(
+            "https://x.example/file.zip",
+            "downloads/file.zip",
+            1000,
+            100,
+        )
         .unwrap();
     assert_eq!(d.get(d1).unwrap().state, DownloadState::InProgress);
 

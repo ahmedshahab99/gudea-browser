@@ -1,7 +1,9 @@
 //! Tokenizer integration tests: token streams, goal switching (regex vs
 //! division), numbers, strings/escapes, templates, punctuators, flags.
 
-use gudea_javascript::token::{LexGoal, NumericValue, Punct, TemplatePos, Token, TokenKind, TokenFlags};
+use gudea_javascript::token::{
+    LexGoal, NumericValue, Punct, TemplatePos, Token, TokenFlags, TokenKind,
+};
 use gudea_javascript::tokenizer::Tokenizer;
 use gudea_javascript::SyntaxErrorKind;
 
@@ -34,7 +36,11 @@ fn lex_auto(src: &str) -> Vec<Token<'_>> {
         ) || matches!(
             &t.kind,
             TokenKind::Punctuator(
-                Punct::RParen | Punct::RBracket | Punct::RBrace | Punct::PlusPlus | Punct::MinusMinus
+                Punct::RParen
+                    | Punct::RBracket
+                    | Punct::RBrace
+                    | Punct::PlusPlus
+                    | Punct::MinusMinus
             )
         );
         let done = matches!(t.kind, TokenKind::Eof);

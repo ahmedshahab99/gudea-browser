@@ -23,7 +23,15 @@ no-default-features = false
 [advisories]
 version = 2
 yanked = "deny"
-ignore = []
+# Two *unmaintained* (not vulnerable) advisories arrive transitively from
+# the approved winit/wgpu infrastructure. Both are documented exceptions,
+# re-reviewed at every dependency upgrade:
+#   * RUSTSEC-2024-0436 paste — pulled by wgpu-hal's macOS `metal` backend
+#     (compile-only on other platforms; no safe upgrade in wgpu 0.19).
+#   * RUSTSEC-2026-0192 ttf-parser — pulled by winit's Wayland `adwaita`
+#     decoration backend (not used on Windows; no safe upgrade available).
+# Neither is a vulnerability and neither is web-content parsing code.
+ignore = ["RUSTSEC-2024-0436", "RUSTSEC-2026-0192"]
 
 # ---------------------------------------------------------------------------
 # Licenses. MIT-licensed project (see ADR 0005); allow only permissive
@@ -45,6 +53,12 @@ allow = [
     "0BSD",
     "CC0-1.0",
     "MPL-2.0", # weak copyleft — tooling OK, review before runtime use
+    # Data-only exception: webpki-roots ships a root-CA data set under the
+    # Community Data License Agreement Permissive 2.0. It is a permissive,
+    # MIT-compatible data license (no copyleft, no field-of-use restriction)
+    # and is used solely as rustls trust anchors. Reviewed at adoption in the
+    # TLS wave; re-review on every upgrade of webpki-roots.
+    "CDLA-Permissive-2.0",
 ]
 
 # ---------------------------------------------------------------------------

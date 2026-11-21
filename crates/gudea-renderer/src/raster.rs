@@ -353,7 +353,13 @@ impl Rasterizer {
     /// Fills the four border edges of `rect` (top/bottom span the full
     /// width; left/right run between them), each in its own color, clipped
     /// to `clip`. Fully transparent edges are skipped.
-    fn draw_border(&mut self, rect: Rect, widths: gudea_engine::style::EdgeF32, colors: gudea_engine::style::BorderColors, clip: Option<Rect>) {
+    fn draw_border(
+        &mut self,
+        rect: Rect,
+        widths: gudea_engine::style::EdgeF32,
+        colors: gudea_engine::style::BorderColors,
+        clip: Option<Rect>,
+    ) {
         let w = rect.width;
         let h = rect.height;
         let t = widths.top.max(0.0);
@@ -362,8 +368,18 @@ impl Rasterizer {
         let l = widths.left.max(0.0);
         let top = Rect::new(rect.x, rect.y, w, t.min(h));
         let bottom = Rect::new(rect.x, rect.bottom() - b.min(h), w, b.min(h));
-        let left = Rect::new(rect.x, rect.y + t.min(h), l.min(w), (h - t.min(h) - b.min(h)).max(0.0));
-        let right = Rect::new(rect.right() - r.min(w), rect.y + t.min(h), r.min(w), (h - t.min(h) - b.min(h)).max(0.0));
+        let left = Rect::new(
+            rect.x,
+            rect.y + t.min(h),
+            l.min(w),
+            (h - t.min(h) - b.min(h)).max(0.0),
+        );
+        let right = Rect::new(
+            rect.right() - r.min(w),
+            rect.y + t.min(h),
+            r.min(w),
+            (h - t.min(h) - b.min(h)).max(0.0),
+        );
         if colors.top.a > 0 {
             self.canvas.fill_rect(top, colors.top, clip);
         }
@@ -382,7 +398,15 @@ impl Rasterizer {
     /// [`crate::font`]): 5×7 glyphs at integer scale
     /// `round(font_size / 7)` (≥ 1), advance 6 × scale, unmapped
     /// characters drawn as the tofu box.
-    fn draw_text(&mut self, x: f32, y: f32, text: &str, font_size: f32, color: Color, clip: Option<Rect>) {
+    fn draw_text(
+        &mut self,
+        x: f32,
+        y: f32,
+        text: &str,
+        font_size: f32,
+        color: Color,
+        clip: Option<Rect>,
+    ) {
         if color.a == 0 {
             return;
         }
@@ -396,8 +420,7 @@ impl Rasterizer {
                     if font::pixel(&glyph, col, row) {
                         let px = pen_x + col as f32 * s;
                         let py = y + row as f32 * s;
-                        self.canvas
-                            .fill_rect(Rect::new(px, py, s, s), color, clip);
+                        self.canvas.fill_rect(Rect::new(px, py, s, s), color, clip);
                     }
                 }
             }

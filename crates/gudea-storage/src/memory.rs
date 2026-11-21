@@ -114,7 +114,10 @@ mod tests {
         kv.put(b"a", b"3").unwrap();
         assert_eq!(kv.get(b"a"), Some(b"3".as_slice()));
         assert_eq!(kv.get(b"ab"), Some(b"2".as_slice()));
-        assert_eq!(kv.keys_with_prefix(b"a"), vec![b"a".to_vec(), b"ab".to_vec()]);
+        assert_eq!(
+            kv.keys_with_prefix(b"a"),
+            vec![b"a".to_vec(), b"ab".to_vec()]
+        );
         assert!(kv.delete(b"a").unwrap());
         assert!(!kv.delete(b"a").unwrap());
         assert_eq!(kv.get(b"a"), None);

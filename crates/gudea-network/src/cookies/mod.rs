@@ -149,8 +149,7 @@ pub fn domain_matches(host: &str, domain: &str) -> bool {
         return false;
     }
     let split = host.len() - domain.len();
-    host.as_bytes()[split - 1] == b'.'
-        && host[split..].eq_ignore_ascii_case(domain)
+    host.as_bytes()[split - 1] == b'.' && host[split..].eq_ignore_ascii_case(domain)
 }
 
 /// RFC 6265 §5.1.4 `path-matches`.
@@ -282,10 +281,7 @@ fn parse_max_age(value: &str) -> Option<i64> {
 
 /// Compute the cookie expiry at creation time per §5.3 step 3: `Max-Age`
 /// beats `Expires`; neither means a session cookie.
-pub(crate) fn expiry_at(
-    set: &SetCookie,
-    now: SystemTime,
-) -> (bool, Option<SystemTime>) {
+pub(crate) fn expiry_at(set: &SetCookie, now: SystemTime) -> (bool, Option<SystemTime>) {
     if let Some(max_age) = set.max_age {
         if max_age <= 0 {
             // Already expired at creation: the storage model treats this as

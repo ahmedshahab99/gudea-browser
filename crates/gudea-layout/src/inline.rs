@@ -12,7 +12,7 @@
 //! * `vertical-align` is **Planned**: items are top-aligned in the line box.
 
 use gudea_dom::NodeId;
-use gudea_engine::style::{TextAlign, WhiteSpaceMode};
+use gudea_engine::style::{Float, TextAlign, WhiteSpaceMode};
 
 use crate::block::{self, ContainingBlock, WidthMode};
 use crate::geometry::{resolve_or_zero, Rect};
@@ -24,6 +24,9 @@ struct Item {
     path: Vec<usize>,
     text: Option<String>,
     atomic: bool,
+    /// `Some(side)` for a floated atomic box (it is taken out of the line
+    /// flow and placed beside the content); `None` otherwise.
+    float_side: Option<Float>,
     before: f32,
     after: f32,
     line_height: f32,
@@ -47,6 +50,41 @@ struct LineBuild {
     pieces: Vec<Placed>,
     width: f32,
     line_height: f32,
+    /// Horizontal band reserved by floats on this line, relative to the
+    /// content-box left edge. Line content starts after this offset.
+    left_offset: f32,
+    /// Usable width for this line after subtracting float intrusions.
+    avail_width: f32,
+}
+
+/// A placed float, measured in content-box coordinates (`x` relative to the
+/// content-box left edge, `y` relative to the content-box top).
+#[derive(Clone, Copy)]
+struct PlacedFloat {
+    side: Float,
+    left: f32,
+    right: f32,
+    top: f32,
+    bottom: f32,
+}
+
+/// Where a float's border box must be placed (content-box x coordinate plus
+/// its border offset, y already includes the used top margin).
+struct FloatPlacement {
+    item: usize,
+    border_x: f32,
+    border_y: f32,
+}
+
+/// Result of an inline formatting context with float support.
+pub(crate) struct InlineLayout {
+    /// Used content height (including any floats taller than the lines).
+    pub height: f32,
+    /// Lowest bottom edge of left floats, relative to the content-box top
+    /// (`0.0` when there are none).
+    pub float_bottom_left: f32,
+    /// Lowest bottom edge of right floats, relative to the content-box top.
+    pub float_bottom_right: f32,
 }
 
 /// A pre-measured segment of a text item: a word or a collapsed space.
@@ -85,6 +123,7 @@ fn flatten_list(
                     path: prefix.clone(),
                     text: Some(child.text.clone().unwrap_or_default()),
                     atomic: false,
+                    float_side: None,
                     before,
                     after,
                     line_height: child.style.line_height,
@@ -96,7 +135,8 @@ fn flatten_list(
             BoxKind::Inline => {
                 let s = child.style;
                 let l = resolve_or_zero(s.margin.left, cw) + s.padding.left + s.border_width.left;
-                let r = resolve_or_zero(s.margin.right, cw) + s.padding.right + s.border_width.right;
+                let r =
+                    resolve_or_zero(s.margin.right, cw) + s.padding.right + s.border_width.right;
                 flatten_list(&child.children, prefix, before + l, after + r, cw, out);
             }
             _ => {
@@ -105,6 +145,11 @@ fn flatten_list(
                     path: prefix.clone(),
                     text: None,
                     atomic: true,
+                    float_side: if child.kind == BoxKind::Float {
+                        Some(child.style.float)
+                    } else {
+                        None
+                    },
                     before,
                     after,
                     line_height: child.style.line_height,
@@ -128,40 +173,106 @@ pub(crate) fn layout_inline(
     content_width: f32,
     content_top: f32,
     measurer: &dyn TextMeasurer,
-) -> f32 {
+) -> InlineLayout {
     let content_x = b.content_box.x;
-    let container_line_height = b.style.line_height;
+    let strut = b.style.line_height;
     let text_align = b.style.text_align;
     let items = flatten(&b.children, content_width);
     if items.is_empty() {
-        return 0.0;
+        return InlineLayout {
+            height: 0.0,
+            float_bottom_left: 0.0,
+            float_bottom_right: 0.0,
+        };
     }
 
-    // ---- phase 1: greedy line assembly ----
+    // Float state, in content-box coordinates (x relative to the content-box
+    // left edge, y relative to its top). Floats are placed at the line where
+    // they appear in document order and shorten the bands of that line and
+    // the lines below (see `intrusions`).
+    let mut floats: Vec<PlacedFloat> = Vec::new();
+    let mut float_placements: Vec<FloatPlacement> = Vec::new();
+
+    // ---- phase 1: greedy line assembly with float-aware widths ----
     let mut lines: Vec<LineBuild> = Vec::new();
     let mut cur = LineBuild::default();
     let mut pending_space: Option<(f32, usize)> = None;
     let mut forced_open = false;
     let mut atomics: Vec<(usize, usize, f32, f32)> = Vec::new(); // (item, line, x_rel, margin_top)
+    let mut y = 0.0f32; // current line top, relative to the content-box top
 
     for (idx, item) in items.iter().enumerate() {
-        if item.atomic {
-            let width_avail = content_width;
-            let child = box_at_mut(&mut b.children, &item.path)
-                .expect("inline item path must resolve");
+        // --- a float is taken out of the line flow and placed beside it ---
+        if let Some(side) = item.float_side {
+            let child =
+                box_at_mut(&mut b.children, &item.path).expect("float item path must resolve");
             let cb = ContainingBlock {
                 x: 0.0,
-                width: width_avail,
+                width: content_width,
+                height: None,
+            };
+            let m = block::layout_block(child, &cb, WidthMode::ShrinkToFit, None, true, measurer);
+            // Compute the float's outer size from its *specified* margins:
+            // `margin_box_width` can include leftover space that
+            // `layout_block` assigns to an auto-like right margin when the
+            // width is explicit, which must not widen the float's footprint.
+            let ml = resolve_or_zero(child.style.margin.left, content_width);
+            let mr = resolve_or_zero(child.style.margin.right, content_width);
+            let outer_w = ml + child.border_box.width + mr;
+            let outer_h = m.margin_top + m.border_box_height + m.margin_bottom;
+            let (left_intr, right_intr) = intrusions(&floats, y, strut, content_width);
+            // Stack on the chosen side from the currently available line;
+            // clamp the margin box inside the containing block.
+            let margin_x = match side {
+                Float::Left => left_intr.min((content_width - outer_w).max(0.0)).max(0.0),
+                Float::Right => (content_width - right_intr - outer_w).max(0.0),
+                Float::None => 0.0,
+            };
+            floats.push(PlacedFloat {
+                side,
+                left: margin_x,
+                right: margin_x + outer_w,
+                top: y,
+                bottom: y + outer_h,
+            });
+            float_placements.push(FloatPlacement {
+                item: idx,
+                border_x: content_x + margin_x + child.border_box.x,
+                border_y: y + m.margin_top,
+            });
+            forced_open = false;
+            continue;
+        }
+
+        // Capture the available band once per line so all its pieces agree.
+        let (left_intr, right_intr) = intrusions(&floats, y, strut, content_width);
+        if cur.pieces.is_empty() {
+            cur.left_offset = left_intr;
+            cur.avail_width = (content_width - left_intr - right_intr).max(0.0);
+        }
+        let avail = cur.avail_width;
+
+        if item.atomic {
+            let child =
+                box_at_mut(&mut b.children, &item.path).expect("inline item path must resolve");
+            let cb = ContainingBlock {
+                x: 0.0,
+                width: avail,
                 height: None,
             };
             let m = block::layout_block(child, &cb, WidthMode::ShrinkToFit, None, true, measurer);
             let border_offset = item.before + child.border_box.x;
-            let outer_w = m.margin_box_width + item.before + item.after;
-            let outer_h = (m.margin_top + m.border_box_height + m.margin_bottom)
-                .max(item.line_height);
-            if !cur.pieces.is_empty() && cur.width + outer_w > content_width {
-                finish_line(&mut lines, &mut cur, false);
+            let aml = resolve_or_zero(child.style.margin.left, avail);
+            let amr = resolve_or_zero(child.style.margin.right, avail);
+            let outer_w = aml + child.border_box.width + amr + item.before + item.after;
+            let outer_h =
+                (m.margin_top + m.border_box_height + m.margin_bottom).max(item.line_height);
+            if !cur.pieces.is_empty() && cur.width + outer_w > avail {
+                finish_line_at(&mut lines, &mut cur, &mut y, strut, false);
                 pending_space = None;
+                let (li, ri) = intrusions(&floats, y, strut, content_width);
+                cur.left_offset = li;
+                cur.avail_width = (content_width - li - ri).max(0.0);
             }
             if let Some((sw, _)) = pending_space.take() {
                 if !cur.pieces.is_empty() {
@@ -190,9 +301,12 @@ pub(crate) fn layout_inline(
                 let last = segments.len() - 1;
                 for (si, segment) in segments.iter().enumerate() {
                     if si > 0 {
-                        finish_line(&mut lines, &mut cur, true);
+                        finish_line_at(&mut lines, &mut cur, &mut y, strut, true);
                         pending_space = None;
                         forced_open = true;
+                        let (li, ri) = intrusions(&floats, y, strut, content_width);
+                        cur.left_offset = li;
+                        cur.avail_width = (content_width - li - ri).max(0.0);
                     }
                     if !segment.is_empty() {
                         let mut w = measurer.measure(segment, item.font_size);
@@ -234,10 +348,12 @@ pub(crate) fn layout_inline(
                     }
                     let pending_w = pending_space.map(|(w, _)| w).unwrap_or(0.0);
                     let can_wrap = breakable && pending_space.is_some();
-                    if can_wrap && !cur.pieces.is_empty() && cur.width + pending_w + w > content_width
-                    {
-                        finish_line(&mut lines, &mut cur, false);
+                    if can_wrap && !cur.pieces.is_empty() && cur.width + pending_w + w > avail {
+                        finish_line_at(&mut lines, &mut cur, &mut y, strut, false);
                         pending_space = None;
+                        let (li, ri) = intrusions(&floats, y, strut, content_width);
+                        cur.left_offset = li;
+                        cur.avail_width = (content_width - li - ri).max(0.0);
                     } else if let Some((sw, _)) = pending_space.take() {
                         if !cur.pieces.is_empty() {
                             push_text(&mut cur, idx, String::from(" "), sw);
@@ -250,10 +366,58 @@ pub(crate) fn layout_inline(
             }
         }
     }
-    finish_line(&mut lines, &mut cur, forced_open);
+    finish_line_at(&mut lines, &mut cur, &mut y, strut, forced_open);
 
     // ---- phase 2: line geometry, alignment, fragments ----
-    finalize(b, &items, &lines, &atomics, content_x, content_top, content_width, text_align, container_line_height)
+    let lines_height = finalize(
+        b,
+        &items,
+        &lines,
+        &atomics,
+        &float_placements,
+        content_x,
+        content_top,
+        text_align,
+        strut,
+    );
+
+    let mut float_bottom_left = 0.0f32;
+    let mut float_bottom_right = 0.0f32;
+    for f in &floats {
+        match f.side {
+            Float::Left => float_bottom_left = float_bottom_left.max(f.bottom),
+            Float::Right => float_bottom_right = float_bottom_right.max(f.bottom),
+            Float::None => {}
+        }
+    }
+    InlineLayout {
+        // A float is out of flow: it does not stretch its containing block's
+        // content height (only in-flow line boxes do). Its bottom is still
+        // reported so a sibling's `clear` can move below it.
+        height: lines_height,
+        float_bottom_left,
+        float_bottom_right,
+    }
+}
+
+/// Horizontal space taken by floats whose vertical band overlaps `[y, y+h]`.
+/// Returns `(left_intrusion, right_intrusion)` relative to the content box;
+/// the width available to line boxes is `content_width - left - right`.
+fn intrusions(floats: &[PlacedFloat], y: f32, h: f32, content_width: f32) -> (f32, f32) {
+    let mut left = 0.0f32;
+    let mut right = 0.0f32;
+    let bottom = y + h;
+    for f in floats {
+        if f.bottom <= y || f.top >= bottom {
+            continue;
+        }
+        match f.side {
+            Float::Left => left = left.max(f.right.max(0.0)),
+            Float::Right => right = right.max((content_width - f.left).max(0.0)),
+            Float::None => {}
+        }
+    }
+    (left, right)
 }
 
 fn push_text(cur: &mut LineBuild, item: usize, text: String, width: f32) {
@@ -267,11 +431,19 @@ fn push_text(cur: &mut LineBuild, item: usize, text: String, width: f32) {
     cur.width += width;
 }
 
-fn finish_line(lines: &mut Vec<LineBuild>, cur: &mut LineBuild, keep_empty: bool) {
+fn finish_line_at(
+    lines: &mut Vec<LineBuild>,
+    cur: &mut LineBuild,
+    y: &mut f32,
+    strut: f32,
+    keep_empty: bool,
+) {
     if cur.pieces.is_empty() && !keep_empty {
         return;
     }
+    let height = cur.line_height.max(strut);
     lines.push(std::mem::take(cur));
+    *y += height;
 }
 
 /// Collapses whitespace and splits `text` into word/space segments.
@@ -320,34 +492,35 @@ fn box_at_mut<'a>(boxes: &'a mut [LayoutBox], path: &[usize]) -> Option<&'a mut 
     }
 }
 
-/// Writes line geometry, fragments and atomic placements into the tree.
-/// Returns the content height (sum of line heights).
+/// Writes line geometry, fragments and atomic/float placements into the tree.
+/// Returns the content height (sum of line heights), before float extension.
 #[allow(clippy::too_many_arguments)]
 fn finalize(
     b: &mut LayoutBox,
     items: &[Item],
     lines: &[LineBuild],
     atomics: &[(usize, usize, f32, f32)],
+    float_placements: &[FloatPlacement],
     content_x: f32,
     content_top: f32,
-    content_width: f32,
     text_align: TextAlign,
-    container_line_height: f32,
+    strut: f32,
 ) -> f32 {
     let mut y = content_top;
-    let mut line_geometry: Vec<(f32, f32)> = Vec::new(); // (y, align_dx)
+    let mut line_geometry: Vec<(f32, f32, f32)> = Vec::new(); // (y, align_dx, left_offset)
     let mut line_fragments: Vec<LineFragment> = Vec::new();
     let mut item_frags: Vec<Vec<TextFragment>> = vec![Vec::new(); items.len()];
 
     for (li, line) in lines.iter().enumerate() {
         // The block container's own line-height acts as the CSS "strut":
         // every line box is at least that tall.
-        let height = line.line_height.max(container_line_height);
+        let height = line.line_height.max(strut);
         let align_dx = match text_align {
             TextAlign::Left => 0.0,
-            TextAlign::Center => (content_width - line.width) / 2.0,
-            TextAlign::Right => content_width - line.width,
+            TextAlign::Center => (line.avail_width - line.width) / 2.0,
+            TextAlign::Right => line.avail_width - line.width,
         };
+        let line_start = content_x + line.left_offset + align_dx;
         // Merge adjacent pieces of the same item into one fragment.
         let mut frags: Vec<TextFragment> = Vec::new();
         let mut i = 0;
@@ -367,7 +540,7 @@ fn finalize(
                 j += 1;
             }
             let frag = TextFragment {
-                x: content_x + align_dx + p.x,
+                x: line_start + p.x,
                 y,
                 width,
                 height,
@@ -381,25 +554,33 @@ fn finalize(
         }
         line_fragments.push(LineFragment {
             line_index: li,
-            x: content_x + align_dx,
+            x: line_start,
             y,
             width: line.width,
             height,
             fragments: frags,
         });
-        line_geometry.push((y, align_dx));
+        line_geometry.push((y, align_dx, line.left_offset));
         y += height;
     }
 
     // Place atomic inline boxes (top-aligned in their line box; the exact
     // `vertical-align` model is Planned).
     for (item_idx, line_idx, x_rel, margin_top) in atomics {
-        let (line_y, align_dx) = line_geometry[*line_idx];
-        let target_x = content_x + align_dx + *x_rel;
+        let (line_y, align_dx, left_offset) = line_geometry[*line_idx];
+        let target_x = content_x + left_offset + align_dx + *x_rel;
         let target_y = line_y + *margin_top;
         let item = &items[*item_idx];
         let child = box_at_mut(&mut b.children, &item.path).expect("atomic item path");
         child.place_at(target_x, target_y);
+    }
+
+    // Place floats. Their margin box starts at the line top and their x is
+    // already the margin-box left edge relative to the containing block.
+    for fp in float_placements {
+        let item = &items[fp.item];
+        let child = box_at_mut(&mut b.children, &item.path).expect("float item path");
+        child.place_at(fp.border_x, content_top + fp.border_y);
     }
 
     // Text boxes carry their fragments; their rect is the fragment union.

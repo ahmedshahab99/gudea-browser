@@ -1,0 +1,24 @@
+[package]
+name = "gudea-benchmarks"
+description = "GUDEA benchmark harness — real, measured performance numbers for every engine stage. No numbers are cited in docs; run it yourself."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "gudea_benchmarks"
+path = "src/lib.rs"
+
+[[bin]]
+name = "gudea-bench"
+path = "src/main.rs"
+
+[dependencies]
+gudea-dom = { path = "../crates/gudea-dom" }
+gudea-html = { path = "../crates/gudea-html" }
+gudea-css = { path = "../crates/gudea-css" }
+gudea-engine = { path = "../crates/gudea-engine" }
+gudea-layout = { path = "../crates/gudea-layout" }
+gudea-renderer = { path = "../crates/gudea-renderer" }
+gudea-javascript = { path = "../crates/gudea-javascript" }

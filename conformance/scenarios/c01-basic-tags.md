@@ -134,14 +134,15 @@ Expected DOM outline (indented, one node per line, text in double quotes, attrib
       b
         i
           "x"
-      "y"
+      i
+        "y"
 ```
 Expected serialization (the fixed point):
 ```html
-<!DOCTYPE html><html><head></head><body><b><i>x</i></b>y</body></html>
+<!DOCTYPE html><html><head></head><body><b><i>x</i></b><i>y</i></body></html>
 ```
-Expected parse errors: stray end tag </i> dropped
-Rules applied: 2, 6, 9 — end tag b truncates the stack, closing i first, then b; no adoption agency algorithm, so crossing formatting tags nest; "y" attaches to body; the later </i> matches nothing and is dropped.
+Expected parse errors: 1 adoption-agency misnesting error for the crossing end tag `</b>`
+Rules applied: 2, 6, 9 — the `</b>` end tag runs the WHATWG adoption agency algorithm; with no furthest block the stack is truncated through `b` (closing `i` first) and `b` is removed from the active formatting elements, but `i` remains active and is reconstructed around the trailing "y"; the later `</i>` therefore closes that reconstructed element rather than being dropped.
 
 ### void-and-stray-end-tags
 Input (HTML):

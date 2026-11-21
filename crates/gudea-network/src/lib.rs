@@ -1,9 +1,10 @@
 //! # gudea-network
 //!
-//! GUDEA's networking subsystem: HTTP/1.1 messaging, RFC 6265 cookies, and a
-//! small connection layer over [`std::net::TcpStream`]. Everything in this
-//! crate is first-party Rust using **`std` only** — no third-party
-//! dependencies and no `unsafe` code (workspace policy).
+//! GUDEA's networking subsystem: HTTP/1.1 messaging, RFC 6265 cookies, a
+//! connection layer over [`std::net::TcpStream`], and navigational fetching.
+//! All GUDEA code here is first-party Rust with **no `unsafe`** (workspace
+//! policy). TLS is **not** hand-rolled: [`fetch`] uses the audited `rustls`
+//! crate with the `webpki-roots` CA bundle.
 //!
 //! ## Modules
 //!
@@ -20,6 +21,18 @@
 //!   with timeout, `send_request`, `read_response` with read timeouts,
 //!   exercised against a loopback `TcpListener` in tests. **Status:
 //!   Implemented and tested.**
+//! * [`cache`] — RFC 9111 private-cache subset: `Cache-Control` directives,
+//!   `Age`/`Expires` freshness with injected time, ETag/`Last-Modified`
+//!   conditional requests and 304 revalidation. **Status: Implemented and
+//!   tested.**
+//! * [`https_first`] — HTTPS-first mode (Disabled/Optional/Always) and a
+//!   pure upgrade/fallback decision table with a loopback exemption.
+//!   **Status: Implemented and tested** (decision logic only).
+//! * [`fetch`] — `fetch_url`: URL parsing/normalization, GET with
+//!   `Host`/`User-Agent`/`Connection`, followed relative redirects (limit 10),
+//!   HTTP over TCP and HTTPS via rustls + webpki-roots, reusing the HTTP
+//!   response parser. **Status: Implemented and tested** (loopback tests;
+//!   live-internet test `#[ignore]`d).
 //!
 //! ## Coverage
 //!
@@ -56,6 +69,21 @@
 //!   `set_read_timeout`-based read timeouts, tested deterministically
 //!   against a `std::net::TcpListener` on `127.0.0.1:0` (loopback only, no
 //!   external network).
+//! * RFC 9111 cache subset: the four `Cache-Control` directives, `Age`,
+//!   `Expires`/`Date`, current-age and freshness calculation with an
+//!   injected clock, ETag/`Last-Modified` conditional headers, 304 header
+//!   merging, and an in-memory keyed store. No freshness is guessed from
+//!   `Last-Modified`, and no code path reads the wall clock.
+//! * HTTPS-first decisions for all three modes, including the localhost
+//!   exemption and "fall back to HTTP only on CONNECT failure" for Optional
+//!   mode. The function is pure; it performs no network I/O.
+//! * Navigation fetching: strict URL parsing (including userinfo/IPv6 and
+//!   CRLF rejection), origin-form request targets, required request headers,
+//!   absolute/scheme-relative/relative redirect resolution with dot-segment
+//!   normalization and a fixed limit, rustls client configuration backed by
+//!   the Mozilla root bundle, DNS/IP server-name validation, and real GET
+//!   fetches against a loopback server. No test reads the clock or needs the
+//!   internet.
 //!
 //! ### Documented simplifications (honest scope)
 //!
@@ -75,20 +103,28 @@
 //!
 //! ### Planned (not implemented — never faked)
 //!
-//! * **TLS** (e.g. `rustls`, per `documentation/dependencies.md`; never
-//!   hand-rolled).
 //! * **HTTP/2**, **HTTP/3 (QUIC)**.
 //! * **DNS resolution** (custom resolver; today name resolution uses the
 //!   operating system via `std::net::ToSocketAddrs`).
-//! * **HTTP cache**, **proxy support** (CONNECT tunnels, `Proxy-*`).
+//! * **Proxy support** (CONNECT tunnels, `Proxy-*`), shared-cache directives
+//!   (`s-maxage`, `private`, `public`), heuristic freshness, `Vary` and
+//!   cache persistence — the implemented cache subset is documented in
+//!   [`cache`].
 //! * **WebSocket**.
-//! * **Fetch/CORS semantics** (belongs to `gudea-webapi`/policy layers).
+//! * **HSTS** and CORS/policy enforcement (belongs to `gudea-webapi`/policy
+//!   layers). Cache freshness/304 revalidation and cookie-jar wiring are
+//!   implemented by [`fetch::FetchSession`].
 //! * Cookie jar persistence to disk, `SameSite` *enforcement* (the attribute
 //!   is parsed and stored; enforcement is a browser-policy concern), and
 //!   `HttpOnly` enforcement against script access (a `gudea-webapi` concern).
 //!
 //! See the module docs for per-module coverage sections.
 
+#![forbid(unsafe_code)]
+
+pub mod cache;
 pub mod connection;
 pub mod cookies;
+pub mod fetch;
 pub mod http;
+pub mod https_first;

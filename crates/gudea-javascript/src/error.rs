@@ -195,7 +195,9 @@ impl JsError {
 
     /// User-thrown value.
     pub fn thrown(value: Value, span: Span) -> JsError {
-        let message = value.to_js_string().unwrap_or_else(|_| "<unprintable>".into());
+        let message = value
+            .to_js_string()
+            .unwrap_or_else(|_| "<unprintable>".into());
         JsError::new(JsErrorKind::Thrown(value), message, span)
     }
 
@@ -238,18 +240,20 @@ impl JsError {
 
     /// Convert a parse-time [`SyntaxError`] into a runtime-style error.
     pub fn from_syntax(e: &SyntaxError, src: &str) -> JsError {
-        JsError::new(
-            JsErrorKind::SyntaxError,
-            e.message.clone(),
-            e.span,
-        )
-        .at(src)
+        JsError::new(JsErrorKind::SyntaxError, e.message.clone(), e.span).at(src)
     }
 }
 
 impl fmt::Display for JsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} at {}:{}: {}", self.error_name(), self.line, self.column, self.message)
+        write!(
+            f,
+            "{} at {}:{}: {}",
+            self.error_name(),
+            self.line,
+            self.column,
+            self.message
+        )
     }
 }
 

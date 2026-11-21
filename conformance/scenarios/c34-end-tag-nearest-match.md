@@ -1,6 +1,6 @@
 # Tree: end tag closes nearest matching element (C34)
 
-Scope: subset rule 6 — an end tag closes the nearest matching open element by truncating the open-element stack (no scope boundaries, no adoption agency); an end tag with no matching open element is dropped with a parse error. Every scenario starts with the fixture `<!DOCTYPE html><title>t</title>`, which pins `html`, `head` and `body` in the outline so the expected tree does not depend on implied-structure timing. Token streams list tokenizer output, one token per line. Each Expected serialization is a rule-9 fixed point: re-parsing it and re-serializing returns the identical string.
+Scope: subset rule 6 — a non-formatting end tag closes the nearest matching open element by truncating the open-element stack (no scope boundaries); a formatting end tag runs the adoption agency algorithm; an end tag with no matching open element is dropped with a parse error. Every scenario starts with the fixture `<!DOCTYPE html><title>t</title>`, which pins `html`, `head` and `body` in the outline so the expected tree does not depend on implied-structure timing. Token streams list tokenizer output, one token per line. Each Expected serialization is a rule-9 fixed point: re-parsing it and re-serializing returns the identical string.
 
 ### crossing-formatting-end-tag-truncates-stack
 Input (HTML):
@@ -33,14 +33,15 @@ Expected DOM outline (indented, one node per line, text in double quotes, attrib
         b
           i
             "deep"
-        "tail"
+        i
+          "tail"
 ```
 Expected serialization (the fixed point):
 ```html
-<!DOCTYPE html><html><head><title>t</title></head><body><p><b><i>deep</i></b>tail</p></body></html>
+<!DOCTYPE html><html><head><title>t</title></head><body><p><b><i>deep</i></b><i>tail</i></p></body></html>
 ```
-Expected parse errors: stray end tag i dropped (no matching open element)
-Rules applied: 1, 2, 4, 6, 9 (end tag b truncates the stack, closing i first then b; no adoption agency, so i nests under b and the later </i> is stray)
+Expected parse errors: 1 adoption-agency misnesting error for the crossing end tag `</b>`
+Rules applied: 1, 2, 4, 6, 9 (the `</b>` end tag runs the adoption agency algorithm: with no furthest block the stack is truncated through `b` (closing `i` first), and the still-active `i` is reconstructed around "tail", so the later `</i>` closes that reconstruction instead of being dropped)
 
 ### same-name-end-tag-closes-innermost
 Input (HTML):
@@ -148,14 +149,15 @@ Expected DOM outline (indented, one node per line, text in double quotes, attrib
         p
           b
             "x"
-      "y"
+      b
+        "y"
 ```
 Expected serialization (the fixed point):
 ```html
-<!DOCTYPE html><html><head><title>t</title></head><body><div><p><b>x</b></p></div>y</body></html>
+<!DOCTYPE html><html><head><title>t</title></head><body><div><p><b>x</b></p></div><b>y</b></body></html>
 ```
 Expected parse errors: none
-Rules applied: 1, 2, 4, 5, 6, 9 (one </div> truncates b, p and div together; the trailing text re-enters body)
+Rules applied: 1, 2, 4, 5, 6, 9 (one `</div>` truncates `b`, `p` and `div` together; `b` remains active, so the trailing text is inserted into a reconstructed `b` under `body`)
 
 ### stray-end-tags-dropped-without-insertion
 Input (HTML):
@@ -186,14 +188,15 @@ Expected DOM outline (indented, one node per line, text in double quotes, attrib
     body
       div
         "alpha"
+        p
         span
           "beta"
 ```
 Expected serialization (the fixed point):
 ```html
-<!DOCTYPE html><html><head><title>t</title></head><body><div>alpha<span>beta</span></div></body></html>
+<!DOCTYPE html><html><head><title>t</title></head><body><div>alpha<p></p><span>beta</span></div></body></html>
 ```
-Expected parse errors: stray end tag p dropped (no empty p element inserted); stray end tag i dropped
-Rules applied: 1, 2, 4, 6, 9 (no matching open element for either stray end tag; a stray </p> inserts nothing)
+Expected parse errors: stray end tag p inserts an empty p element and records an error; stray end tag i dropped
+Rules applied: 1, 2, 4, 6, 9 (no matching open element for either stray end tag; a stray </p> inserts an empty p and closes it)
 
 Status: Planned

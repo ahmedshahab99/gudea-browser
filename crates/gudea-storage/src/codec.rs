@@ -77,7 +77,7 @@ impl<'a> Dec<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Dec, enc_str, enc_u32, enc_u64};
+    use super::{enc_str, enc_u32, enc_u64, Dec};
 
     #[test]
     fn round_trip() {

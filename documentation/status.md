@@ -27,19 +27,24 @@ measurement behind it; where a number would go and none exists, the note says
 
 | Component | Crate | Status | Notes |
 | --- | --- | --- | --- |
-| DOM | `gudea-dom` | **Implemented and tested** | Arena-based `Document`/`Node`/`NodeId`/`NodeData`; mutation with cycle rejection; attributes (ASCII case-insensitive); `text_content`; pre-order walk; HTML serialization (void + raw-text elements, escaping per the HTML fragment serialization algorithm); **DOM events** (capture/target/bubble dispatch, listener registry). 39 tests (22 unit + 17 events) |
-| HTML engine (tokenizer + tree builder) | `gudea-html` | **Implemented and tested** (documented subset) | WHATWG tokenizer + tree-building parser producing `gudea_dom::Document`, **full 2231-entry named character reference table**. 57 tests (29 tokenizer, 25 tree construction incl. serialization fixed-point, 3 entity-table). NOT included (Planned): adoption agency algorithm, SVG/MathML foreign content, foster parenting, frameset, template, fragment parsing, incremental parsing |
-| CSS engine (parsing foundation) | `gudea-css` | **Implemented and tested** (parsing foundation) | CSS Syntax L3 tokenizer subset; stylesheet/rule/declaration parsing with error recovery; selector AST; specificity; serialization round-trip. 46 tests. NOT included (Planned): media-query evaluation, animations |
-| Style engine (matching, cascade, computed styles) | `gudea-engine` | **Implemented and tested** | Selector matching vs DOM (combinators, attributes, structural pseudo-classes), cascade (!important > specificity > source order), inheritance, value computation (147 named colors, em/rem/%, shorthands). 31 tests |
-| Layout engine | `gudea-layout` | **Implemented and tested** (core) | Box tree, block formatting + margin collapsing, inline line breaking, white-space/text-align, absolute/relative/fixed positioning, clip rects. 31 tests (114 geometry assertions). Text metrics = documented placeholder measurer |
-| Renderer | `gudea-renderer` | **Implemented and tested** (software reference back end) | Display list + builder (paint order, clips, layers), deterministic software rasterizer (src-over, group opacity), 5x7 bitmap micro-font placeholder, PPM + hand-written PNG output. 33 tests |
-| JavaScript engine | `gudea-javascript` | **Partially implemented** | ES tokenizer + parser + spanned AST (ASI, regex-vs-division, destructuring, classes, modules syntax): **Implemented and tested** (75 tests). Bytecode/interpreter/GC/module evaluation: **Planned** |
-| Networking | `gudea-network` | **Implemented and tested** (foundation) | HTTP/1.1 messaging (parse/serialize/chunked/trailers/round-trips), RFC 6265 cookies, loopback-tested connection layer. 41 tests. TLS/HTTP2/HTTP3/cache: **Planned** |
-| Privacy Shield | `gudea-privacy` | **Partially implemented** | Rule engine + request classifier + precedence ($important > @@ > block) + matched-rule reporting: **Implemented and tested** (49 tests, synthetic rules). Element hiding, full EasyList compat, live header/navigator masking: **Planned** |
-| Storage | `gudea-storage` | **Implemented and tested** | Crash-safe KV (torn-tail recovery, compaction), history, bookmarks (cycle-safe tree), downloads, private-mode memory engine. 19 tests (149 assertions) |
-| CLI front end | `gudea-browser` | **Implemented and tested** | `gudea` binary: `parse`, `tokens`, `bench`, `render` (HTML → PNG/PPM end-to-end through the full engine pipeline), `--version`. 20 tests. `bench` reports real measured timings; no numbers are cited in the docs |
-| Cross-crate tests + conformance harness | `gudea-tests` | **Implemented and tested** | Fixture/round-trip/DOM-contract suites + runtime-driven conformance harness over `conformance/scenarios/` (corpus verification runs as the corpus lands) |
-| First-party dependency policy | workspace | **Implemented and tested** | Std-only first-party code; zero third-party dependencies (verified against `Cargo.lock`); zero `unsafe` occurrences in `crates/` (verified by grep). **Workspace total: 469 tests, 0 failed** |
+| DOM | `gudea-dom` | **Implemented and tested** | Arena DOM, mutation with cycle rejection, attributes, serialization, capture/target/bubble events. 39 tests |
+| HTML engine (tokenizer + tree builder) | `gudea-html` | **Implemented and tested** (documented subset) | WHATWG tokenizer + tree builder, full 2231-entry entity table, active formatting elements + adoption agency with spec-correct reconstruction timing, `in select` mode, strict `</body>`/stray `</p>`, `parse_traced`. 93 tests. Deferred: SVG/MathML, foster parenting, templates, fragments |
+| CSS engine | `gudea-css` | **Implemented and tested** (documented subset) | CSS Syntax L3 subset, rules/declarations, selectors, specificity, `@media` AST, serialization round-trip. 66 tests |
+| Style engine | `gudea-engine` | **Implemented and tested** | Matching, cascade, inheritance, computed values; media queries, custom properties (`var()`), flexbox and float/clear properties. 94 tests |
+| Layout engine | `gudea-layout` | **Implemented and tested** (core) | Block/inline layout, margin collapsing, positioning, clips; flexbox and float subsets with exact-geometry tests. 85 tests. Placeholder text metrics; grid/fragmentation/float row-wrapping Planned |
+| Renderer | `gudea-renderer` | **Implemented and tested** (software reference) | Display lists, deterministic software raster, bitmap micro-font, PPM/PNG writers. 36 tests. GPU/compositing/fonts Planned |
+| JavaScript engine | `gudea-javascript` | **Partially implemented** | Tokenizer/parser/AST, bytecode interpreter, array/string/Object/Math builtins, error locations, host-binding API. 158 tests. GC, modules runtime, JIT, test262 Planned |
+| Web APIs | `gudea-webapi` | **Implemented and tested** (subset) | JS ↔ DOM: `getElementById`, `querySelector`, text/attributes, `classList`, `createElement`/`appendChild`/`removeChild`/`insertBefore`, `innerHTML` subset, `Event`, console, deterministic timers. 89 tests. No fetch/Workers/Canvas yet |
+| Networking | `gudea-network` | **Partially implemented** | HTTP/1.1, cookies, connections; RFC 9111 cache, HTTPS-first policy; rustls `fetch_url` for HTTP(S) with redirects; `FetchSession` integrates cache freshness/304 revalidation and cookie jar into navigation. 151 tests. HTTP2/HTTP3 Planned |
+| Privacy Shield | `gudea-privacy` | **Partially implemented** | Tracker rules with precedence, host anchors/wildcards/domain options, `##` element hiding with combinators, fingerprinting hints. 109 tests. Full EasyList/uBO and live masking Planned |
+| Storage | `gudea-storage` | **Implemented and tested** | Crash-safe KV, history, bookmarks, downloads, versioned envelopes; origin-scoped localStorage/sessionStorage backend with quotas (`WebStorage`). 64 tests |
+| Tabs / Smart Memory | `gudea-tabs` | **Implemented and tested** (model) | Tab tree, workspaces, session persistence, suspension state machine with injectable clock. 51 tests. No real process suspension |
+| Security | `gudea-security` | **Implemented and tested** (data model) | Origin/site model, CSP parser + enforcement, IPC capability checker. 43 tests. No sandboxing/TLS (explicit non-goals) |
+| Native UI | `gudea-ui` | **Implemented but not fully tested** | winit window + wgpu presentation; URL/local-file navigation via rustls fetch, inline page scripts run before paint, keyboard URL entry (title display), F5 reload, Escape/close, resize. 29 tests. No widget address bar or tab strip yet |
+| CLI front end | `gudea-browser` | **Implemented and tested** | `gudea`: `parse`, `tokens`, `bench`, `render`, `run`, `eval`, `script` (JS ↔ DOM via `gudea-webapi`), `--version`; inline page scripts run before paint; in-memory `render_html_source` shared with the UI. 43 tests |
+| Benchmark harness | `gudea-benchmarks` | **Implemented and tested** | `gudea-bench`: 8 live-measured stages, text/JSON reports, honest gaps. 25 tests. See [benchmarks.md](benchmarks.md) |
+| Cross-crate tests + conformance | `gudea-tests` | **Implemented and tested** | 99 tests + deterministic parser robustness fuzz suite; real run: 68 files, 289 scenarios, 288 verified, 1 allowlisted (pre-existing c18 token line), 0 failing, 0 pending; 54 newer scenarios / 356 machine checks all verified. Parse-error prose is category-based; some adoption-agency/after-body messages are reported PARTIAL (counts still hard-checked) |
+| Dependency policy | workspace | **Implemented and tested** | Engine crates std-only; winit/wgpu for UI and rustls/webpki-roots for TLS adopted per §3 with audit pass; no `unsafe` blocks in first-party code. **Workspace total: 1274 tests, 0 failed** |
 
 ## HTML engine
 
@@ -55,6 +60,13 @@ measurement behind it; where a number would go and none exists, the note says
 | SVG/MathML foreign content | `gudea-html` | **Planned** | Explicitly not included yet |
 | Foster parenting, frameset, template | `gudea-html` | **Planned** | Explicitly not included yet |
 | Fragment parsing, incremental parsing | `gudea-html` | **Planned** | Explicitly not included yet |
+
+The earlier strict-WHATWG divergences (`in select`, `</body>` unwinding, stray
+`</p>`) were fixed against html5lib/parse5; the c29/c33/c43/c34/c36/c18
+oracles were updated to the spec results. The conformance allowlist contains
+one pre-existing token-stream oracle defect in c18 only. Remaining HTML gaps
+are foreign content (SVG/MathML), foster parenting, templates and fragment
+parsing.
 
 ## DOM
 
@@ -75,9 +87,10 @@ measurement behind it; where a number would go and none exists, the note says
 | Tokenizer (CSS Syntax L3 subset) | `gudea-css` | **Implemented and tested** | 12 unit tests |
 | Stylesheet/rule/declaration parsing with error recovery | `gudea-css` | **Implemented and tested** | 13 unit tests + round-trip integration |
 | Selector AST + specificity + serialization round-trip | `gudea-css` | **Implemented and tested** | 11 unit tests + 8 integration round-trip tests |
-| Selector matching against DOM | `gudea-css` / `gudea-engine` | **Planned** | |
-| Cascade / computed styles / inheritance | `gudea-engine` | **Planned** | |
-| Media-query evaluation | `gudea-css` / `gudea-engine` | **Planned** | |
+| Selector matching against DOM | `gudea-css` / `gudea-engine` | **Implemented and tested** | Combinators, attributes, structural pseudo-classes |
+| Cascade / computed styles / inheritance | `gudea-engine` | **Implemented and tested** | !important > specificity > source order; 147 colors; shorthands; flexbox properties |
+| Media-query evaluation | `gudea-css` / `gudea-engine` | **Implemented and tested** (subset) | comma lists, `not`/`only`, types, min/max width/height, orientation, resolution; viewport supplied by caller. No container queries/`@supports`/range syntax |
+| CSS custom properties | `gudea-engine` | **Implemented and tested** (subset) | `--name` cascade/inheritance, `var()` with nested fallbacks, cycle detection (64-level cap). No `@property`/`env()` |
 | Animations / transitions | `gudea-engine` | **Planned** | |
 
 ## Layout
@@ -87,8 +100,8 @@ measurement behind it; where a number would go and none exists, the note says
 | Block formatting (width/height, margins, padding, box-sizing, margin collapsing) | `gudea-layout` | **Implemented and tested** | 31 tests, 114 geometry assertions |
 | Inline formatting / text line breaking | `gudea-layout` | **Implemented and tested** | Greedy breaking at whitespace; `TextMeasurer` trait with documented fixed-width placeholder until the font stack lands |
 | Positioning (absolute/relative/fixed) | `gudea-layout` | **Implemented and tested** | 7-value solve vs nearest positioned ancestor; fixed vs viewport |
-| Floats | `gudea-layout` | **Planned** | |
-| Flexbox | `gudea-layout` | **Planned** | |
+| Floats (`float`, `clear`) | `gudea-layout` / `gudea-engine` | **Implemented and tested** (subset) | left/right floats, line-box intrusion, side stacking, `clear`; 27 geometry tests. No float row-wrapping, `shape-outside`, BFC-via-overflow, or table float rules |
+| Flexbox (documented subset) | `gudea-layout` / `gudea-engine` | **Implemented and tested** | row/column, reverse, wrap, justify/align, grow/shrink/basis, gaps; 27 geometry tests. Not supported: wrap-reverse, space-evenly, baseline, align-content, `order`, intrinsic sizing, fragmentation |
 | Grid | `gudea-layout` | **Planned** | |
 | Tables, vertical-align, UAX #14 line breaking, fragmentation | `gudea-layout` | **Planned** | |
 
@@ -106,18 +119,20 @@ measurement behind it; where a number would go and none exists, the note says
 
 | Feature | Crate | Status | Notes |
 | --- | --- | --- | --- |
-| Tokenizer / parser (AST) | `gudea-javascript` | **Implemented and tested** | 75 tests (~120 assertions): full ES tokenization (regex-vs-division, templates, ASI), expressions/precedence, arrows, destructuring, classes with private fields, modules syntax; spanned SyntaxErrors |
-| Interpreter | `gudea-javascript` | **Planned** | Interpreter before any JIT |
-| Garbage collector | `gudea-javascript` | **Planned** | |
-| Modules | `gudea-javascript` | **Planned** | |
+| Tokenizer / parser (AST) | `gudea-javascript` | **Implemented and tested** | Full ES tokenization (regex-vs-division, templates, ASI), expressions, arrows, destructuring, classes with private fields, modules syntax; spanned SyntaxErrors |
+| Interpreter | `gudea-javascript` | **Implemented and tested** (subset) | Bytecode interpreter with closures, `this`, calls, exceptions; 147 tests total |
+| Builtins | `gudea-javascript` | **Implemented and tested** (subset) | Array map/filter/reduce/forEach/push/pop/join/slice/indexOf/includes; String methods; Object statics; Math abs/min/max/floor/ceil/round/pow/sqrt/sign/trunc; error locations. No prototypes/JSON/RegExp/Map/Set/Promise |
+| Garbage collector | `gudea-javascript` | **Planned** | `Rc` cycles leak today — no GC claim |
+| Modules (runtime) | `gudea-javascript` | **Planned** | Module syntax parses; evaluation Planned |
 | test262 conformance | `gudea-javascript` | **Planned** | No compatibility claims until suites run ("not yet measured") |
 
 ## Web APIs
 
 | Feature | Crate | Status | Notes |
 | --- | --- | --- | --- |
-| DOM bindings from JS | `gudea-webapi` | **Planned** | |
-| Fetch / XHR | `gudea-webapi` | **Planned** | |
+| DOM bindings from JS | `gudea-webapi` | **Implemented and tested** (subset) | `getElementById`, `querySelector`, `textContent`, id/className/tagName, attributes, events; 49 tests. No createElement/appendChild/innerHTML/classList/style yet |
+| `console` / timers | `gudea-webapi` | **Implemented and tested** | console capture; `setTimeout`/`clearTimeout` fire only when Rust pumps an injected clock |
+| Fetch / XHR | `gudea-webapi` | **Planned** | `gudea-network::fetch_url` exists but is not bound into JS yet |
 | WebSocket | `gudea-webapi` | **Planned** | |
 | Web Workers | `gudea-webapi` | **Planned** | |
 | Timers / events | `gudea-webapi` | **Planned** | |
@@ -129,12 +144,13 @@ measurement behind it; where a number would go and none exists, the note says
 | Feature | Crate | Status | Notes |
 | --- | --- | --- | --- |
 | HTTP/1.1 | `gudea-network` | **Implemented and tested** | Parse/serialize round-trips, Content-Length + chunked + trailers, persistence metadata (41 tests) |
+| HTTPS fetch (`fetch_url`) | `gudea-network` | **Implemented and tested** | HTTP + HTTPS via rustls/webpki-roots, redirects with limit, Host/User-Agent headers, HTTPS-first default (loopback exempt). Synchronous; not yet integrated with cache/cookies |
 | HTTP/2 | `gudea-network` | **Planned** | |
 | HTTP/3 (QUIC) | `gudea-network` | **Planned** | |
-| TLS (via audited infrastructure, e.g. rustls) | `gudea-network` | **Planned** | Never hand-rolled ([dependencies.md](dependencies.md)) |
+| TLS | `gudea-network` | **Implemented and tested** (infrastructure) | Handled by audited rustls 0.23 + webpki-roots; never hand-rolled ([dependencies.md](dependencies.md)). HSTS/revocation/pinning Planned |
 | DNS | `gudea-network` | **Partially implemented** | System resolver used by the connection layer; custom resolver Planned |
 | Cookies (RFC 6265) | `gudea-network` | **Implemented and tested** | Set-Cookie parsing, jar storage/retrieval semantics, domain/path matching, expiry, `__Host-`/`__Secure-` prefixes |
-| HTTP cache | `gudea-network` | **Planned** | |
+| HTTP cache | `gudea-network` | **Implemented and tested** (RFC 9111 subset) | Cache-Control/Age/Expires, validators (ETag/Last-Modified), conditional headers, 304 merge; caller-injected clock. No Vary/range/shared-cache/persistence |
 | Connection layer | `gudea-network` | **Implemented and tested** | std::net::TcpStream with timeouts, tested against a loopback listener (no external network) |
 
 ## Privacy Shield
@@ -143,7 +159,7 @@ measurement behind it; where a number would go and none exists, the note says
 | --- | --- | --- | --- |
 | Ad/tracker blocking | `gudea-privacy` | **Partially implemented** | Rule engine + request classifier + precedence ($important > @@ exception > block) + matched-rule reporting: **Implemented and tested** (49 tests, synthetic rules). Element hiding, full EasyList/uBO syntax: **Planned** |
 | Fingerprinting defense | `gudea-privacy` | **Partially implemented** | Header normalization policy + navigator-masking hints as data (deterministic, tested); live application in network/DOM layers: **Planned** |
-| HTTPS-first | `gudea-privacy` / `gudea-network` | **Planned** | |
+| HTTPS-first | `gudea-network` | **Implemented and tested** (policy) | Mode + upgrade/fallback decision table, localhost exemptions; no TLS or connection integration yet |
 | No advertising telemetry / no browsing-data collection by default | policy | **Planned** (policy adopted; enforcement lands with the features) | Stance fixed in [security.md](security.md) |
 
 ## Privacy Capsules
@@ -164,7 +180,7 @@ measurement behind it; where a number would go and none exists, the note says
 | Feature | Crate | Status | Notes |
 | --- | --- | --- | --- |
 | CLI front end (parse/tokens/bench/render) | `gudea-browser` | **Implemented and tested** | The first executable front end; `render` runs HTML → image through the full engine pipeline (20 tests) |
-| Native window/tabs/address bar | `gudea-ui` | **Planned** | Phase 7 |
+| Native window | `gudea-ui` | **Implemented but not fully tested** | winit window + wgpu presentation of engine canvas; F5 reload, resize, Escape/close. Address bar, tabs UI, settings: **Planned** |
 | Vertical tabs | `gudea-ui` / `gudea-tabs` | **Planned** | |
 | Workspaces | `gudea-ui` / `gudea-tabs` | **Planned** | |
 | Command palette / Command Center | `gudea-ui` | **Planned** | |
@@ -186,7 +202,7 @@ measurement behind it; where a number would go and none exists, the note says
 | OS sandboxing (Windows 10/11, Linux, macOS) | `gudea-security` / `gudea-platform` | **Planned** | No isolation claims before per-OS verification |
 | Secure IPC (typed, capability-checked) | `gudea-security` | **Planned** | |
 | Certificate validation / HTTPS-first | `gudea-network` / `gudea-security` | **Planned** | |
-| CSP enforcement | `gudea-security` | **Planned** | |
+| CSP policy model + enforcement decisions | `gudea-security` | **Implemented and tested** (subset) | default-src/script-src/style-src/img-src/connect-src, nonces/hashes/'self'/hosts; report-only, hashed source generation and live blocking Planned |
 | Signed updates | `gudea-security` | **Planned** | |
 | Unsafe-Rust policy (zero unsafe in first-party code) | workspace | **Implemented and tested** | Measured `unsafe` occurrences in `crates/`: **0** (grep-verified) |
 

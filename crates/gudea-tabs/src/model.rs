@@ -35,7 +35,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::suspend::{self, SuspendReason, SuspensionPolicy, MemoryHint, TransitionError};
+use crate::suspend::{self, MemoryHint, SuspendReason, SuspensionPolicy, TransitionError};
 
 /// Wall-clock milliseconds since the Unix epoch, used for all timestamps.
 pub type TimestampMs = u64;
@@ -590,7 +590,10 @@ impl TabModel {
 
     fn detach(&mut self, placement: Placement) {
         match placement {
-            Placement::Loose { workspace, item_index } => {
+            Placement::Loose {
+                workspace,
+                item_index,
+            } => {
                 if let Some(ws) = self.workspaces.get_mut(&workspace) {
                     ws.items.remove(item_index);
                 }
@@ -724,7 +727,11 @@ impl TabModel {
     // ---- simple property updates ----------------------------------------
 
     /// Rename a workspace.
-    pub fn rename_workspace(&mut self, workspace: WorkspaceId, name: &str) -> Result<(), ModelError> {
+    pub fn rename_workspace(
+        &mut self,
+        workspace: WorkspaceId,
+        name: &str,
+    ) -> Result<(), ModelError> {
         let ws = self
             .workspaces
             .get_mut(&workspace)
@@ -757,7 +764,11 @@ impl TabModel {
     }
 
     /// Collapse or expand a group (UI rendering is **Planned**).
-    pub fn set_group_collapsed(&mut self, group: GroupId, collapsed: bool) -> Result<(), ModelError> {
+    pub fn set_group_collapsed(
+        &mut self,
+        group: GroupId,
+        collapsed: bool,
+    ) -> Result<(), ModelError> {
         let g = self
             .groups
             .get_mut(&group)
@@ -784,7 +795,11 @@ impl TabModel {
     }
 
     /// Set a tab's provisional scroll restore point.
-    pub fn set_tab_scroll(&mut self, tab: TabId, scroll: Option<ScrollPosition>) -> Result<(), ModelError> {
+    pub fn set_tab_scroll(
+        &mut self,
+        tab: TabId,
+        scroll: Option<ScrollPosition>,
+    ) -> Result<(), ModelError> {
         let t = self.tabs.get_mut(&tab).ok_or(ModelError::UnknownTab(tab))?;
         t.scroll = scroll;
         self.touch();
@@ -809,10 +824,7 @@ impl TabModel {
         if let Some(id) = tab {
             let placement = self.placement_of(id)?;
             if placement.workspace() != workspace {
-                return Err(ModelError::TabNotInWorkspace {
-                    tab: id,
-                    workspace,
-                });
+                return Err(ModelError::TabNotInWorkspace { tab: id, workspace });
             }
         }
         let ws = self
@@ -867,7 +879,11 @@ impl TabModel {
             Placement::Grouped { group, .. } => group == to_group,
             Placement::Loose { .. } => false,
         };
-        let len_after = if same_group { target_len - 1 } else { target_len };
+        let len_after = if same_group {
+            target_len - 1
+        } else {
+            target_len
+        };
         Self::check_index(to_index, len_after)?;
         // Bounds check for removal side is implied by placement_of.
         self.detach(placement);
@@ -973,6 +989,45 @@ impl TabModel {
         }
         self.touch();
         Ok(())
+    }
+
+    /// Delete a workspace together with every group and tab it contains.
+    /// Returns the number of tabs removed. Ids are never reused. Tabs that
+    /// were closed from this workspace are dropped from `recently_closed` so
+    /// no stale reopen target survives, and any surviving workspace whose
+    /// active tab pointed at a removed tab has that pointer cleared.
+    pub fn delete_workspace(&mut self, workspace: WorkspaceId) -> Result<usize, ModelError> {
+        let ws = self
+            .workspaces
+            .remove(&workspace)
+            .ok_or(ModelError::UnknownWorkspace(workspace))?;
+        let mut removed = Vec::new();
+        for item in &ws.items {
+            match item {
+                WorkspaceItem::Tab(id) => removed.push(*id),
+                WorkspaceItem::Group(gid) => {
+                    if let Some(group) = self.groups.remove(gid) {
+                        removed.extend(group.tab_ids.iter().copied());
+                    }
+                }
+            }
+        }
+        removed.sort();
+        removed.dedup();
+        for id in &removed {
+            self.tabs.remove(id);
+        }
+        self.recently_closed
+            .retain(|r| r.workspace != workspace && !removed.contains(&r.tab.id));
+        for w in self.workspaces.values_mut() {
+            if let Some(active) = w.active_tab {
+                if removed.contains(&active) {
+                    w.active_tab = None;
+                }
+            }
+        }
+        self.touch();
+        Ok(removed.len())
     }
 
     // ---- close / reopen -------------------------------------------------

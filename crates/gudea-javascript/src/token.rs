@@ -363,15 +363,9 @@ pub enum TokenKind<'a> {
     /// Punctuator (including `/` and `/=` under [`LexGoal::Div`]).
     Punctuator(Punct),
     /// Numeric literal: raw source text plus computed value.
-    Numeric {
-        raw: &'a str,
-        value: NumericValue,
-    },
+    Numeric { raw: &'a str, value: NumericValue },
     /// String literal: raw text between the quotes, plus cooked contents.
-    StringLit {
-        raw: &'a str,
-        cooked: String,
-    },
+    StringLit { raw: &'a str, cooked: String },
     /// One template chunk. `cooked` is `Err` when the chunk has escape
     /// errors (legal only for tagged templates).
     Template {
@@ -380,10 +374,7 @@ pub enum TokenKind<'a> {
         pos: TemplatePos,
     },
     /// Regular-expression literal (pattern + flags, uncompiled).
-    Regex {
-        pattern: &'a str,
-        flags: &'a str,
-    },
+    Regex { pattern: &'a str, flags: &'a str },
     /// End of input.
     Eof,
 }

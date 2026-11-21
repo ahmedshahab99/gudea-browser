@@ -2,9 +2,12 @@
 //!
 //! Rules implemented:
 //! * `display: none` drops the element subtree entirely.
-//! * `display: block`/`flex`/`grid` build block-level boxes (flex/grid layout
-//!   modes themselves are **Planned**; those elements currently fall back to
-//!   block layout — documented simplification).
+//! * `display: block` builds a [`BoxKind::Block`] box; `display: flex` builds
+//!   [`BoxKind::Flex`] and `display: inline-flex` builds
+//!   [`BoxKind::InlineFlex`] (the documented Flexbox subset is laid out by
+//!   `crate::flex`; grid still falls back to block layout).
+//! * In a flex container every in-flow child is blockified into a flex item;
+//!   contiguous inline children (text runs) become one anonymous flex item.
 //! * `display: list-item` builds a block-level [`BoxKind::ListItem`] with a
 //!   [`BoxKind::Marker`] child (simplified: a fixed `"• "` string; counters
 //!   and `marker-position` are **Planned**).
@@ -18,7 +21,7 @@
 
 use gudea_dom::{Document, NodeData, NodeId};
 use gudea_engine::style::{
-    ComputedStyle, DisplayMode, EdgeF32, EdgeSizes, PositionMode, SizeValue,
+    ComputedStyle, DisplayMode, EdgeF32, EdgeSizes, Float, PositionMode, SizeValue,
 };
 
 use crate::model::{BoxKind, LayoutBox};
@@ -40,20 +43,13 @@ enum Level {
 /// Returns `None` when the root itself is `display: none`. Text nodes take
 /// the style of their parent element; elements take their computed style from
 /// `styles` (missing entries are initial values).
-pub fn build_box_tree(
-    doc: &Document,
-    root: NodeId,
-    styles: &dyn StyleSource,
-) -> Option<LayoutBox> {
+pub fn build_box_tree(doc: &Document, root: NodeId, styles: &dyn StyleSource) -> Option<LayoutBox> {
     let initial = ComputedStyle::default();
     build_node(doc, root, styles, &initial).map(|(b, _level)| b)
 }
 
 fn is_out_of_flow(style: &ComputedStyle) -> bool {
-    matches!(
-        style.position,
-        PositionMode::Absolute | PositionMode::Fixed
-    )
+    matches!(style.position, PositionMode::Absolute | PositionMode::Fixed)
 }
 
 fn build_node(
@@ -85,11 +81,19 @@ fn build_node(
             let out_of_flow = is_out_of_flow(&style);
             let kind = if out_of_flow {
                 // Absolutely/fixed positioned boxes are blockified
-                // (documented simplification).
+                // (documented simplification). Out-of-flow wins over float:
+                // `float` is ignored on absolutely positioned boxes.
                 BoxKind::Block
+            } else if style.float != Float::None {
+                // Floats are blockified by CSS, but this engine models them
+                // as atomic inline-level boxes so surrounding line boxes can
+                // wrap around them (documented float subset).
+                BoxKind::Float
             } else {
                 match style.display {
-                    DisplayMode::Block | DisplayMode::Flex | DisplayMode::Grid => BoxKind::Block,
+                    DisplayMode::Block | DisplayMode::Grid => BoxKind::Block,
+                    DisplayMode::Flex => BoxKind::Flex,
+                    DisplayMode::InlineFlex => BoxKind::InlineFlex,
                     DisplayMode::ListItem => BoxKind::ListItem,
                     DisplayMode::Inline => BoxKind::Inline,
                     DisplayMode::InlineBlock => BoxKind::InlineBlock,
@@ -137,12 +141,13 @@ fn build_children(
         }
     }
 
+    let flex_container = matches!(parent_kind, BoxKind::Flex | BoxKind::InlineFlex);
     let block_container = matches!(
         parent_kind,
         BoxKind::Block | BoxKind::AnonymousBlock | BoxKind::ListItem | BoxKind::InlineBlock
     );
     let has_block = raw.iter().any(|(_, l)| *l == Level::Block);
-    if !block_container || !has_block {
+    if !flex_container && (!block_container || !has_block) {
         // Inline context (or block container with only inline-level content):
         // children stay as they are; out-of-flow boxes are skipped by layout.
         return raw.into_iter().map(|(b, _)| b).collect();

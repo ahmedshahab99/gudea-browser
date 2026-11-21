@@ -10,7 +10,9 @@ fn creation_order_is_stable_and_indices_are_bounded() {
     let ws = m.create_workspace("Main");
     let a = m.create_tab(ws, "https://a.example/", "A", 1).unwrap();
     let b = m.create_tab(ws, "https://b.example/", "B", 2).unwrap();
-    let c = m.create_tab_at(ws, "https://c.example/", "C", 3, 0).unwrap();
+    let c = m
+        .create_tab_at(ws, "https://c.example/", "C", 3, 0)
+        .unwrap();
     assert_eq!(m.workspace_tab_ids(ws), vec![c, a, b]);
 
     // Insertion index must be <= items.len() (= 3 here).
@@ -28,7 +30,7 @@ fn creation_order_is_stable_and_indices_are_bounded() {
         Err(ModelError::IndexOutOfBounds { index: 7, len: 2 })
     ));
     assert_eq!(m.workspace_tab_ids(ws), vec![b, c, a]); // unchanged
-    // Append position is valid (to_index == len after removal).
+                                                        // Append position is valid (to_index == len after removal).
     m.move_tab_in_workspace(b, 2).unwrap();
     assert_eq!(m.workspace_tab_ids(ws), vec![c, a, b]);
 }
@@ -156,7 +158,9 @@ fn grouped_tabs_and_groups_move_in_workspace_items() {
 fn close_and_reopen_restore_session_data_with_a_new_id() {
     let mut m = TabModel::new();
     let ws = m.create_workspace("Main");
-    let t = m.create_tab(ws, "https://example.org/", "Example", 10).unwrap();
+    let t = m
+        .create_tab(ws, "https://example.org/", "Example", 10)
+        .unwrap();
     m.finish_load_tab(t, 20).unwrap();
     m.set_tab_scroll(t, Some(ScrollPosition::new(0.0, 480.0)))
         .unwrap();
@@ -170,10 +174,7 @@ fn close_and_reopen_restore_session_data_with_a_new_id() {
     assert_eq!(m.recently_closed()[0].tab.url, "https://example.org/");
 
     // Closing again is the terminal-state error.
-    assert!(matches!(
-        m.close_tab(t),
-        Err(ModelError::Transition(_))
-    ));
+    assert!(matches!(m.close_tab(t), Err(ModelError::Transition(_))));
 
     // Reopen = a NEW tab restoring the session data, in Loading state.
     let t2 = m.reopen_tab(t, 30).unwrap();
@@ -188,8 +189,5 @@ fn close_and_reopen_restore_session_data_with_a_new_id() {
     assert_eq!(m.recently_closed().len(), 0); // record consumed
 
     // The consumed record cannot be reopened twice.
-    assert!(matches!(
-        m.reopen_tab(t, 40),
-        Err(ModelError::NotClosed(_))
-    ));
+    assert!(matches!(m.reopen_tab(t, 40), Err(ModelError::NotClosed(_))));
 }

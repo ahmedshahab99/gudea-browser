@@ -95,7 +95,8 @@ fn content_length_rules() {
     let req = parse_request(raw).unwrap();
     assert_eq!(req.body, b"hello");
     // Content-Length + Transfer-Encoding is always rejected
-    let raw = b"POST / HTTP/1.1\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
+    let raw =
+        b"POST / HTTP/1.1\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
     assert_eq!(parse_request(raw).unwrap_err(), HttpError::AmbiguousFraming);
     // unsupported transfer coding
     let raw = b"POST / HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n";
@@ -142,7 +143,10 @@ fn chunked_errors_are_typed() {
     ));
     // chunk data not followed by CRLF
     let raw = b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabcXX0\r\n\r\n";
-    assert_eq!(parse_request(raw).unwrap_err(), HttpError::ChunkDataMismatch);
+    assert_eq!(
+        parse_request(raw).unwrap_err(),
+        HttpError::ChunkDataMismatch
+    );
     // unterminated chunked body
     let raw = b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello";
     assert_eq!(parse_request(raw).unwrap_err(), HttpError::Incomplete);
@@ -190,7 +194,10 @@ fn no_body_statuses_have_no_body() {
 #[test]
 fn start_line_errors() {
     let raw = b"NOTAVERSION\r\n\r\n";
-    assert_eq!(parse_request(raw).unwrap_err(), HttpError::MalformedStartLine);
+    assert_eq!(
+        parse_request(raw).unwrap_err(),
+        HttpError::MalformedStartLine
+    );
     let raw = b"GET / HTTP/2.0\r\n\r\n";
     assert_eq!(
         parse_request(raw).unwrap_err(),
@@ -202,11 +209,20 @@ fn start_line_errors() {
         HttpError::InvalidMethod(_)
     ));
     let raw = b"GET /a b HTTP/1.1\r\n\r\n";
-    assert_eq!(parse_request(raw).unwrap_err(), HttpError::MalformedStartLine);
+    assert_eq!(
+        parse_request(raw).unwrap_err(),
+        HttpError::MalformedStartLine
+    );
     let raw = b"HTTP/1.1 20 OK\r\n\r\n";
-    assert_eq!(parse_response(raw).unwrap_err(), HttpError::InvalidStatusCode);
+    assert_eq!(
+        parse_response(raw).unwrap_err(),
+        HttpError::InvalidStatusCode
+    );
     let raw = b"HTTP/1.1 999 Weird\r\n\r\n";
-    assert_eq!(parse_response(raw).unwrap_err(), HttpError::InvalidStatusCode);
+    assert_eq!(
+        parse_response(raw).unwrap_err(),
+        HttpError::InvalidStatusCode
+    );
 }
 
 #[test]

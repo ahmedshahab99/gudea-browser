@@ -77,10 +77,8 @@ fn paint_box(b: &LayoutBox, out: &mut DisplayList) {
     let has_border =
         widths.top > 0.0 || widths.right > 0.0 || widths.bottom > 0.0 || widths.left > 0.0;
     let colors = b.style.border_color;
-    let any_visible = colors.top.a > 0
-        || colors.right.a > 0
-        || colors.bottom.a > 0
-        || colors.left.a > 0;
+    let any_visible =
+        colors.top.a > 0 || colors.right.a > 0 || colors.bottom.a > 0 || colors.left.a > 0;
     if has_border && any_visible {
         out.push(DisplayCommand::DrawBorder {
             rect: b.border_box,

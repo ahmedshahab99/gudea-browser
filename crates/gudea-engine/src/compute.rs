@@ -6,7 +6,10 @@
 //!    the CSS initial values of the frozen contract
 //!    ([`crate::style::ComputedStyle::default`]),
 //! 2. overridden by cascade winners per property (invalid values fall
-//!    through to the next candidate, per CSS),
+//!    through to the next candidate, per CSS), with `@media` conditions
+//!    evaluated against the caller's viewport ([`crate::media`]) and
+//!    `var()` substituted from the inherited custom-property environment
+//!    ([`crate::variables`]),
 //! 3. with inherited properties falling back to the parent's computed
 //!    value and everything else to its initial value.
 //!
@@ -34,6 +37,13 @@
 //! - `font-weight` `bolder`/`lighter` resolve with the CSS Fonts 4
 //!   threshold table (bolder: <350→400, 350–549→700, ≥550→900;
 //!   lighter: ≤550→100, 551–749→400, ≥750→700).
+//! - Flexbox properties are non-inherited (explicit `inherit` works);
+//!   `flex-basis` and `row-gap`/`column-gap` keep percentages in
+//!   [`SizeValue`] so layout resolves them against the flex container's
+//!   content box — **Implemented and tested**.
+//! - `float` and `clear` are non-inherited enum properties (initial `none`
+//!   each); explicit `inherit` reaches the parent's computed value —
+//!   **Implemented and tested**.
 //! - Colors: see [`crate::values::parse_color`]; `currentcolor` resolves to
 //!   the element's computed `color` (for `color` itself: the inherited
 //!   color). Per-side border colors (`border-color`, `border-*-color`, the
@@ -53,8 +63,9 @@
 use gudea_css::Stylesheet;
 use gudea_dom::{Document, NodeData, NodeId};
 
-use crate::cascade::{self, Candidates};
+use crate::cascade::{self, Candidates, Collected};
 use crate::matching;
+use crate::media::Viewport;
 use crate::style::{
     BorderColors, Color, ComputedStyle, DisplayMode, EdgeF32, EdgeSizes, SizeValue,
 };
@@ -62,6 +73,7 @@ use crate::values::{
     self, AbsFontSize, ColorSpec, FontSizeSpec, FontWeightSpec, GlobalKeyword, LineHeightSpec,
     Property, SizeSpec, SpecValue, INITIAL_FONT_SIZE,
 };
+use crate::variables::{self, CustomEnv};
 
 /// How an inherited `line-height` travels down the tree.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -73,10 +85,41 @@ enum LineHeightComputed {
 }
 
 /// The parent's computed information needed by [`compute_element`].
-#[derive(Debug, Clone, Copy)]
+///
+/// Not `Copy` because it carries the inherited custom-property environment.
+#[derive(Debug, Clone)]
 struct ParentInfo {
     style: ComputedStyle,
     line_height: LineHeightComputed,
+    custom: CustomEnv,
+}
+
+/// Cascade candidate values after `var()` substitution.
+///
+/// Each entry is the resolved text of one declaration candidate; a
+/// declaration whose `var()` could not be resolved is dropped here (it
+/// contributes no candidate, so resolution falls through per CSS).
+struct ExpandedCandidates {
+    lists: Vec<Vec<String>>,
+}
+
+impl ExpandedCandidates {
+    fn from_candidates(candidates: Candidates<'_>, env: &CustomEnv) -> Self {
+        let lists = candidates
+            .into_lists()
+            .into_iter()
+            .map(|list| {
+                list.into_iter()
+                    .filter_map(|raw| variables::expand(raw, env))
+                    .collect()
+            })
+            .collect();
+        ExpandedCandidates { lists }
+    }
+
+    fn get(&self, prop: Property) -> &[String] {
+        &self.lists[prop.index()]
+    }
 }
 
 /// Unit-resolution context for one element.
@@ -141,7 +184,7 @@ fn global_value<T: Copy>(kw: GlobalKeyword, inherited: bool, parent_val: T, init
 /// falls back to the parent's value (inherited properties) or the initial
 /// value.
 fn resolve_with<T: Copy>(
-    cands: &Candidates<'_>,
+    cands: &ExpandedCandidates,
     prop: Property,
     parent_val: T,
     initial: T,
@@ -170,11 +213,7 @@ fn resolve_with<T: Copy>(
 }
 
 /// Parent's field value, or `initial` at the top of the tree.
-fn pv<T: Copy>(
-    parent: Option<&ParentInfo>,
-    f: impl FnOnce(&ComputedStyle) -> T,
-    initial: T,
-) -> T {
+fn pv<T: Copy>(parent: Option<&ParentInfo>, f: impl FnOnce(&ComputedStyle) -> T, initial: T) -> T {
     match parent {
         Some(p) => f(&p.style),
         None => initial,
@@ -186,7 +225,12 @@ fn pv<T: Copy>(
 ///
 /// Works for elements at any depth and for detached element subtrees (a
 /// detached top element is treated as a root).
-pub(crate) fn compute_for_node(sheets: &[Stylesheet], doc: &Document, id: NodeId) -> ComputedStyle {
+pub(crate) fn compute_for_node(
+    sheets: &[Stylesheet],
+    doc: &Document,
+    id: NodeId,
+    viewport: Viewport,
+) -> ComputedStyle {
     let elem = match doc.data(id) {
         Some(NodeData::Element { .. }) => id,
         _ => return ComputedStyle::default(),
@@ -208,7 +252,7 @@ pub(crate) fn compute_for_node(sheets: &[Stylesheet], doc: &Document, id: NodeId
     let mut root_font = INITIAL_FONT_SIZE;
     let mut style = ComputedStyle::default();
     for (i, &e) in chain.iter().enumerate() {
-        let info = compute_element(sheets, doc, e, parent.as_ref(), root_font);
+        let info = compute_element(sheets, doc, e, parent.as_ref(), root_font, viewport);
         if i == 0 {
             // The root element's font-size is the `rem` base for the tree;
             // its own `rem` values resolve against the initial font-size.
@@ -227,8 +271,16 @@ fn compute_element(
     id: NodeId,
     parent: Option<&ParentInfo>,
     root_font: f32,
+    viewport: Viewport,
 ) -> ParentInfo {
-    let cands = cascade::collect(sheets, doc, id);
+    let Collected { candidates, custom } = cascade::collect(sheets, doc, id, viewport);
+    // Custom properties inherit from the parent's resolved environment; own
+    // declarations override inherited ones at the same name.
+    let empty: CustomEnv = Vec::new();
+    let inherited = parent.map(|p| &p.custom).unwrap_or(&empty);
+    let env = variables::build_env(inherited, custom);
+    // Substitute var() once, before any property value parsing.
+    let cands = ExpandedCandidates::from_candidates(candidates, &env);
     let tag = doc.tag_name(id).unwrap_or("").to_ascii_lowercase();
     let init = ComputedStyle::default();
 
@@ -406,6 +458,27 @@ fn compute_element(
             _ => None,
         },
     );
+    // `float` / `clear` are non-inherited (explicit `inherit` works).
+    out.float = resolve_with(
+        &cands,
+        Property::Float,
+        pv(parent, |s| s.float, init.float),
+        init.float,
+        |spec| match spec {
+            SpecValue::Float(v) => Some(v),
+            _ => None,
+        },
+    );
+    out.clear = resolve_with(
+        &cands,
+        Property::Clear,
+        pv(parent, |s| s.clear, init.clear),
+        init.clear,
+        |spec| match spec {
+            SpecValue::Clear(v) => Some(v),
+            _ => None,
+        },
+    );
     out.text_align = resolve_with(
         &cands,
         Property::TextAlign,
@@ -447,13 +520,103 @@ fn compute_element(
         },
     );
 
-    // Fonts.
-    out.font_weight = resolve_font_weight(
+    // Flexbox properties (all non-inherited; percentages on flex-basis and
+    // gaps stay in SizeValue for layout to resolve against the content box).
+    out.flex_direction = resolve_with(
         &cands,
-        pv(parent, |s| s.font_weight, init.font_weight),
+        Property::FlexDirection,
+        pv(parent, |s| s.flex_direction, init.flex_direction),
+        init.flex_direction,
+        |spec| match spec {
+            SpecValue::FlexDirection(v) => Some(v),
+            _ => None,
+        },
     );
-    let (line_height_px, line_height) =
-        resolve_line_height(&cands, parent, font_size, root_font);
+    out.flex_wrap = resolve_with(
+        &cands,
+        Property::FlexWrap,
+        pv(parent, |s| s.flex_wrap, init.flex_wrap),
+        init.flex_wrap,
+        |spec| match spec {
+            SpecValue::FlexWrap(v) => Some(v),
+            _ => None,
+        },
+    );
+    out.justify_content = resolve_with(
+        &cands,
+        Property::JustifyContent,
+        pv(parent, |s| s.justify_content, init.justify_content),
+        init.justify_content,
+        |spec| match spec {
+            SpecValue::JustifyContent(v) => Some(v),
+            _ => None,
+        },
+    );
+    out.align_items = resolve_with(
+        &cands,
+        Property::AlignItems,
+        pv(parent, |s| s.align_items, init.align_items),
+        init.align_items,
+        |spec| match spec {
+            SpecValue::AlignItems(v) => Some(v),
+            _ => None,
+        },
+    );
+    out.align_self = resolve_with(
+        &cands,
+        Property::AlignSelf,
+        pv(parent, |s| s.align_self, init.align_self),
+        init.align_self,
+        |spec| match spec {
+            SpecValue::AlignSelf(v) => Some(v),
+            _ => None,
+        },
+    );
+    out.flex_grow = resolve_with(
+        &cands,
+        Property::FlexGrow,
+        pv(parent, |s| s.flex_grow, init.flex_grow),
+        init.flex_grow,
+        |spec| match spec {
+            SpecValue::Number(v) => Some(v),
+            _ => None,
+        },
+    );
+    out.flex_shrink = resolve_with(
+        &cands,
+        Property::FlexShrink,
+        pv(parent, |s| s.flex_shrink, init.flex_shrink),
+        init.flex_shrink,
+        |spec| match spec {
+            SpecValue::Number(v) => Some(v),
+            _ => None,
+        },
+    );
+    out.flex_basis = resolve_size(
+        &cands,
+        Property::FlexBasis,
+        pv(parent, |s| s.flex_basis, init.flex_basis),
+        init.flex_basis,
+        &ctx,
+    );
+    out.row_gap = resolve_size(
+        &cands,
+        Property::RowGap,
+        pv(parent, |s| s.row_gap, init.row_gap),
+        init.row_gap,
+        &ctx,
+    );
+    out.column_gap = resolve_size(
+        &cands,
+        Property::ColumnGap,
+        pv(parent, |s| s.column_gap, init.column_gap),
+        init.column_gap,
+        &ctx,
+    );
+
+    // Fonts.
+    out.font_weight = resolve_font_weight(&cands, pv(parent, |s| s.font_weight, init.font_weight));
+    let (line_height_px, line_height) = resolve_line_height(&cands, parent, font_size, root_font);
     out.line_height = line_height_px;
 
     // Colors (`currentcolor` resolves to the element's computed color).
@@ -507,6 +670,7 @@ fn compute_element(
     ParentInfo {
         style: out,
         line_height,
+        custom: env,
     }
 }
 
@@ -516,7 +680,7 @@ fn compute_element(
 
 /// `width`/`height`/margins/insets: percentages stay in [`SizeValue`].
 fn resolve_size(
-    cands: &Candidates<'_>,
+    cands: &ExpandedCandidates,
     prop: Property,
     parent_val: SizeValue,
     initial: SizeValue,
@@ -530,7 +694,7 @@ fn resolve_size(
 
 /// Padding/border widths: resolved pixels (`auto` → 0 per the contract).
 fn resolve_edge(
-    cands: &Candidates<'_>,
+    cands: &ExpandedCandidates,
     prop: Property,
     parent_val: f32,
     initial: f32,
@@ -544,7 +708,7 @@ fn resolve_edge(
 
 /// `color`/`background-color`, with `currentcolor` resolution.
 fn resolve_color(
-    cands: &Candidates<'_>,
+    cands: &ExpandedCandidates,
     prop: Property,
     parent_val: Color,
     initial: Color,
@@ -563,7 +727,7 @@ fn resolve_color(
 /// computed `color` — so with no declaration borders keep painting in
 /// `color`, exactly as before the contract extension.
 fn resolve_border_color(
-    cands: &Candidates<'_>,
+    cands: &ExpandedCandidates,
     prop: Property,
     parent_val: Color,
     computed_color: Color,
@@ -573,7 +737,7 @@ fn resolve_border_color(
 
 /// `display`: no declaration → the UA default table entry.
 fn resolve_display(
-    cands: &Candidates<'_>,
+    cands: &ExpandedCandidates,
     tag: &str,
     parent: Option<&ParentInfo>,
     initial: DisplayMode,
@@ -594,11 +758,7 @@ fn resolve_display(
 }
 
 /// `font-size` is computed before everything else (inherited).
-fn resolve_font_size(
-    cands: &Candidates<'_>,
-    parent_font: f32,
-    root_font: f32,
-) -> f32 {
+fn resolve_font_size(cands: &ExpandedCandidates, parent_font: f32, root_font: f32) -> f32 {
     for raw in cands.get(Property::FontSize) {
         let spec = match values::parse_value(Property::FontSize, raw) {
             Some(s) => s,
@@ -634,7 +794,7 @@ fn compute_font_size(spec: FontSizeSpec, parent_font: f32, root_font: f32) -> f3
 }
 
 /// `font-weight` (inherited), with the CSS Fonts 4 bolder/lighter table.
-fn resolve_font_weight(cands: &Candidates<'_>, parent_weight: u16) -> u16 {
+fn resolve_font_weight(cands: &ExpandedCandidates, parent_weight: u16) -> u16 {
     for raw in cands.get(Property::FontWeight) {
         let spec = match values::parse_value(Property::FontWeight, raw) {
             Some(s) => s,
@@ -680,7 +840,7 @@ fn lighter_than(w: u16) -> u16 {
 /// `line-height` with factor-vs-length inheritance; returns the used
 /// pixels and the abstract value passed to children.
 fn resolve_line_height(
-    cands: &Candidates<'_>,
+    cands: &ExpandedCandidates,
     parent: Option<&ParentInfo>,
     font_size: f32,
     root_font: f32,

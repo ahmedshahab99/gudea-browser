@@ -79,14 +79,23 @@ fn combinator_matching() {
     assert!(!m(&doc, p, "p ~ span"));
     // Selector list.
     assert!(matches_selector_list(&doc, em, &sel_list("nope, span em")));
-    assert!(!matches_selector_list(&doc, em, &sel_list("nope, also-nope")));
+    assert!(!matches_selector_list(
+        &doc,
+        em,
+        &sel_list("nope, also-nope")
+    ));
 }
 
 #[test]
 fn type_universal_id_class_matching() {
     let mut doc = Document::new();
     let root = doc.root();
-    let div = el(&mut doc, "div", &[("id", "Main"), ("class", "alpha beta")], root);
+    let div = el(
+        &mut doc,
+        "div",
+        &[("id", "Main"), ("class", "alpha beta")],
+        root,
+    );
     assert!(m(&doc, div, "div"));
     assert!(m(&doc, div, "*"));
     assert!(!m(&doc, div, "span"));
@@ -252,7 +261,12 @@ fn cascade_specificity_beats_source_order() {
     let style = engine.compute(&doc, div);
     assert_eq!(
         style.color,
-        Color { r: 1, g: 0, b: 0, a: 255 },
+        Color {
+            r: 1,
+            g: 0,
+            b: 0,
+            a: 255
+        },
         "id selector must beat class selector even in an earlier sheet"
     );
 }
@@ -266,15 +280,28 @@ fn cascade_source_order_breaks_specificity_ties() {
     let style = engine.compute(&doc, div);
     assert_eq!(
         style.color,
-        Color { r: 0, g: 1, b: 0, a: 255 },
+        Color {
+            r: 0,
+            g: 1,
+            b: 0,
+            a: 255
+        },
         "same specificity: the later registered sheet wins"
     );
     // Within one sheet the later rule wins too.
     let mut engine = StyleEngine::new();
-    add_sheet(&mut engine, "#x { color: rgb(1, 0, 0) } #x { color: rgb(0, 0, 3) }");
+    add_sheet(
+        &mut engine,
+        "#x { color: rgb(1, 0, 0) } #x { color: rgb(0, 0, 3) }",
+    );
     assert_eq!(
         engine.compute(&doc, div).color,
-        Color { r: 0, g: 0, b: 3, a: 255 }
+        Color {
+            r: 0,
+            g: 0,
+            b: 3,
+            a: 255
+        }
     );
 }
 
@@ -288,7 +315,12 @@ fn cascade_important_beats_specificity_and_order() {
     add_sheet(&mut engine, "* { color: rgb(2, 2, 2) !important }");
     assert_eq!(
         engine.compute(&doc, div).color,
-        Color { r: 2, g: 2, b: 2, a: 255 },
+        Color {
+            r: 2,
+            g: 2,
+            b: 2,
+            a: 255
+        },
         "!important beats specificity"
     );
     // Two !important declarations resolve by specificity, then order.
@@ -297,7 +329,12 @@ fn cascade_important_beats_specificity_and_order() {
     add_sheet(&mut engine, ".c { color: rgb(2, 2, 2) !important }");
     assert_eq!(
         engine.compute(&doc, div).color,
-        Color { r: 1, g: 0, b: 0, a: 255 },
+        Color {
+            r: 1,
+            g: 0,
+            b: 0,
+            a: 255
+        },
         "among !important declarations specificity decides"
     );
 }
@@ -310,7 +347,12 @@ fn cascade_selector_list_uses_most_specific_matching_selector() {
     add_sheet(&mut engine, ".nope, .c { color: rgb(0, 3, 0) }");
     assert_eq!(
         engine.compute(&doc, div).color,
-        Color { r: 3, g: 0, b: 0, a: 255 },
+        Color {
+            r: 3,
+            g: 0,
+            b: 0,
+            a: 255
+        },
         "the matching selector `.c` has specificity (0,1,0) and loses to `#x`"
     );
 }
@@ -321,7 +363,10 @@ fn invalid_values_fall_through_the_cascade() {
     let mut engine = StyleEngine::new();
     // First declaration has an unsupported value (`justify` is not
     // representable): it must not win; the next candidate applies.
-    add_sheet(&mut engine, "#x { text-align: justify; text-align: center }");
+    add_sheet(
+        &mut engine,
+        "#x { text-align: justify; text-align: center }",
+    );
     assert_eq!(engine.compute(&doc, div).text_align, TextAlign::Center);
     // If every candidate is invalid, the initial value applies.
     let mut engine = StyleEngine::new();
@@ -351,7 +396,12 @@ fn shorthand_declarations_expand_into_longhands() {
     assert_eq!(s.border_width.top, 2.0);
     assert_eq!(s.border_width.left, 2.0);
     // The `border` shorthand's color component reaches border_color too.
-    let red = Color { r: 255, g: 0, b: 0, a: 255 };
+    let red = Color {
+        r: 255,
+        g: 0,
+        b: 0,
+        a: 255,
+    };
     assert_eq!(s.border_color.top, red);
     assert_eq!(s.border_color.right, red);
     assert_eq!(s.border_color.bottom, red);
@@ -372,7 +422,12 @@ fn border_shorthand_sets_width_and_color() {
     assert_eq!(s.border_width.right, 2.0);
     assert_eq!(s.border_width.bottom, 2.0);
     assert_eq!(s.border_width.left, 2.0);
-    let blue = Color { r: 0, g: 0, b: 255, a: 255 };
+    let blue = Color {
+        r: 0,
+        g: 0,
+        b: 255,
+        a: 255,
+    };
     assert_eq!(s.border_color.top, blue);
     assert_eq!(s.border_color.right, blue);
     assert_eq!(s.border_color.bottom, blue);
@@ -388,12 +443,33 @@ fn border_color_per_side_longhands_override_shorthand() {
         "#x { border-color: green; border-top-color: red; border-left-color: rgb(1, 2, 3) }",
     );
     let s = engine.compute(&doc, div);
-    let red = Color { r: 255, g: 0, b: 0, a: 255 };
-    let green = Color { r: 0, g: 128, b: 0, a: 255 };
-    assert_eq!(s.border_color.top, red, "border-top-color overrides the shorthand");
+    let red = Color {
+        r: 255,
+        g: 0,
+        b: 0,
+        a: 255,
+    };
+    let green = Color {
+        r: 0,
+        g: 128,
+        b: 0,
+        a: 255,
+    };
+    assert_eq!(
+        s.border_color.top, red,
+        "border-top-color overrides the shorthand"
+    );
     assert_eq!(s.border_color.right, green);
     assert_eq!(s.border_color.bottom, green);
-    assert_eq!(s.border_color.left, Color { r: 1, g: 2, b: 3, a: 255 });
+    assert_eq!(
+        s.border_color.left,
+        Color {
+            r: 1,
+            g: 2,
+            b: 3,
+            a: 255
+        }
+    );
 
     // The 1-4 value `border-color` shorthand maps top/right/bottom/left.
     let (doc2, div2) = simple_doc();
@@ -402,8 +478,24 @@ fn border_color_per_side_longhands_override_shorthand() {
     let s2 = engine2.compute(&doc2, div2);
     assert_eq!(s2.border_color.top, red);
     assert_eq!(s2.border_color.right, green);
-    assert_eq!(s2.border_color.bottom, Color { r: 0, g: 0, b: 255, a: 255 });
-    assert_eq!(s2.border_color.left, Color { r: 255, g: 255, b: 0, a: 255 });
+    assert_eq!(
+        s2.border_color.bottom,
+        Color {
+            r: 0,
+            g: 0,
+            b: 255,
+            a: 255
+        }
+    );
+    assert_eq!(
+        s2.border_color.left,
+        Color {
+            r: 255,
+            g: 255,
+            b: 0,
+            a: 255
+        }
+    );
 }
 
 #[test]
@@ -411,9 +503,17 @@ fn border_color_currentcolor_resolves_to_own_color() {
     // 1. An explicit `currentcolor` resolves to the element's own color.
     let (doc, div) = simple_doc();
     let mut engine = StyleEngine::new();
-    add_sheet(&mut engine, "#x { color: rgb(9, 8, 7); border-color: currentcolor }");
+    add_sheet(
+        &mut engine,
+        "#x { color: rgb(9, 8, 7); border-color: currentcolor }",
+    );
     let s = engine.compute(&doc, div);
-    let own = Color { r: 9, g: 8, b: 7, a: 255 };
+    let own = Color {
+        r: 9,
+        g: 8,
+        b: 7,
+        a: 255,
+    };
     assert_eq!(s.border_color.top, own);
     assert_eq!(s.border_color.right, own);
     assert_eq!(s.border_color.bottom, own);
@@ -423,9 +523,17 @@ fn border_color_currentcolor_resolves_to_own_color() {
     //    resolve to the element's computed `color` (pre-extension behavior).
     let (doc2, div2) = simple_doc();
     let mut engine2 = StyleEngine::new();
-    add_sheet(&mut engine2, "#x { color: rgb(3, 4, 5); border-width: 2px }");
+    add_sheet(
+        &mut engine2,
+        "#x { color: rgb(3, 4, 5); border-width: 2px }",
+    );
     let s2 = engine2.compute(&doc2, div2);
-    let own2 = Color { r: 3, g: 4, b: 5, a: 255 };
+    let own2 = Color {
+        r: 3,
+        g: 4,
+        b: 5,
+        a: 255,
+    };
     assert_eq!(s2.border_color.top, own2);
     assert_eq!(s2.border_color.bottom, own2);
 
@@ -433,9 +541,17 @@ fn border_color_currentcolor_resolves_to_own_color() {
     //    `currentcolor`.
     let (doc3, div3) = simple_doc();
     let mut engine3 = StyleEngine::new();
-    add_sheet(&mut engine3, "#x { color: rgb(7, 7, 7); border: 2px solid }");
+    add_sheet(
+        &mut engine3,
+        "#x { color: rgb(7, 7, 7); border: 2px solid }",
+    );
     let s3 = engine3.compute(&doc3, div3);
-    let own3 = Color { r: 7, g: 7, b: 7, a: 255 };
+    let own3 = Color {
+        r: 7,
+        g: 7,
+        b: 7,
+        a: 255,
+    };
     assert_eq!(s3.border_color.left, own3);
     assert_eq!(s3.border_width.left, 2.0);
 
@@ -463,18 +579,42 @@ fn border_color_is_not_inherited() {
         &mut engine,
         "body { border-color: red; color: rgb(1, 1, 1) } span { color: rgb(2, 2, 2) }",
     );
-    let red = Color { r: 255, g: 0, b: 0, a: 255 };
+    let red = Color {
+        r: 255,
+        g: 0,
+        b: 0,
+        a: 255,
+    };
     assert_eq!(engine.compute(&doc, body).border_color.top, red);
     // Children reset to `currentcolor` = their own color, NOT the parent's
     // red border color.
     let s_div = engine.compute(&doc, div);
-    assert_eq!(s_div.border_color.top, Color { r: 1, g: 1, b: 1, a: 255 });
+    assert_eq!(
+        s_div.border_color.top,
+        Color {
+            r: 1,
+            g: 1,
+            b: 1,
+            a: 255
+        }
+    );
     let s_span = engine.compute(&doc, span);
-    assert_eq!(s_span.border_color.left, Color { r: 2, g: 2, b: 2, a: 255 });
+    assert_eq!(
+        s_span.border_color.left,
+        Color {
+            r: 2,
+            g: 2,
+            b: 2,
+            a: 255
+        }
+    );
 
     // An explicit `inherit` still takes the parent's computed value.
     let mut engine2 = StyleEngine::new();
-    add_sheet(&mut engine2, "body { border-color: red } div { border-color: inherit }");
+    add_sheet(
+        &mut engine2,
+        "body { border-color: red } div { border-color: inherit }",
+    );
     assert_eq!(engine2.compute(&doc, div).border_color.bottom, red);
 }
 
@@ -486,7 +626,12 @@ fn border_color_cascade_specificity() {
     add_sheet(&mut engine, "#x { border-color: rgb(1, 0, 0) }");
     add_sheet(&mut engine, ".c { border-color: rgb(0, 1, 0) }");
     let s = engine.compute(&doc, div);
-    let winner = Color { r: 1, g: 0, b: 0, a: 255 };
+    let winner = Color {
+        r: 1,
+        g: 0,
+        b: 0,
+        a: 255,
+    };
     assert_eq!(s.border_color.top, winner);
     assert_eq!(s.border_color.right, winner);
     assert_eq!(s.border_color.bottom, winner);
@@ -500,7 +645,15 @@ fn border_color_cascade_specificity() {
         "#x { border-top-color: rgb(1, 0, 0) } #x { border-top-color: rgb(0, 1, 0) }",
     );
     let s2 = engine2.compute(&doc2, div2);
-    assert_eq!(s2.border_color.top, Color { r: 0, g: 1, b: 0, a: 255 });
+    assert_eq!(
+        s2.border_color.top,
+        Color {
+            r: 0,
+            g: 1,
+            b: 0,
+            a: 255
+        }
+    );
 
     // `!important` beats specificity for border colors like any property.
     let (doc3, div3) = simple_doc();
@@ -510,7 +663,15 @@ fn border_color_cascade_specificity() {
         "#x { border-color: rgb(1, 0, 0) } .c { border-color: rgb(0, 0, 2) !important }",
     );
     let s3 = engine3.compute(&doc3, div3);
-    assert_eq!(s3.border_color.top, Color { r: 0, g: 0, b: 2, a: 255 });
+    assert_eq!(
+        s3.border_color.top,
+        Color {
+            r: 0,
+            g: 0,
+            b: 2,
+            a: 255
+        }
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -534,7 +695,15 @@ fn inheritance_chain() {
     // Inherited properties flow html -> body -> div -> span unchanged.
     for id in [body, div, span] {
         let s = engine.compute(&doc, id);
-        assert_eq!(s.color, Color { r: 9, g: 8, b: 7, a: 255 });
+        assert_eq!(
+            s.color,
+            Color {
+                r: 9,
+                g: 8,
+                b: 7,
+                a: 255
+            }
+        );
         assert_eq!(s.font_size, 20.0);
         assert_eq!(s.font_weight, 200);
         assert_eq!(s.line_height, 60.0, "line-height 3 x 20px");
@@ -578,14 +747,30 @@ fn inherit_initial_unset_keywords() {
         &mut engine,
         "body { color: rgb(1, 2, 3) } span { color: unset }",
     );
-    assert_eq!(engine.compute(&doc, span).color, Color { r: 1, g: 2, b: 3, a: 255 });
+    assert_eq!(
+        engine.compute(&doc, span).color,
+        Color {
+            r: 1,
+            g: 2,
+            b: 3,
+            a: 255
+        }
+    );
     // Explicit `inherit` on an inherited property.
     let mut engine = StyleEngine::new();
     add_sheet(
         &mut engine,
         "body { color: rgb(7, 7, 7) } span { color: inherit }",
     );
-    assert_eq!(engine.compute(&doc, span).color, Color { r: 7, g: 7, b: 7, a: 255 });
+    assert_eq!(
+        engine.compute(&doc, span).color,
+        Color {
+            r: 7,
+            g: 7,
+            b: 7,
+            a: 255
+        }
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -664,24 +849,60 @@ fn computed_colors_forms() {
     );
     assert_eq!(
         engine.compute(&doc, d1).color,
-        Color { r: 255, g: 99, b: 71, a: 255 }
+        Color {
+            r: 255,
+            g: 99,
+            b: 71,
+            a: 255
+        }
     );
     assert_eq!(
         engine.compute(&doc, d1).background_color,
-        Color { r: 0x11, g: 0x22, b: 0x33, a: 255 }
+        Color {
+            r: 0x11,
+            g: 0x22,
+            b: 0x33,
+            a: 255
+        }
     );
     assert_eq!(
         engine.compute(&doc, d2).color,
-        Color { r: 0x11, g: 0x22, b: 0x33, a: 0x44 }
+        Color {
+            r: 0x11,
+            g: 0x22,
+            b: 0x33,
+            a: 0x44
+        }
     );
     let s3 = engine.compute(&doc, d3);
-    assert_eq!(s3.color, Color { r: 10, g: 20, b: 30, a: 255 });
+    assert_eq!(
+        s3.color,
+        Color {
+            r: 10,
+            g: 20,
+            b: 30,
+            a: 255
+        }
+    );
     assert_eq!(
         s3.background_color,
-        Color { r: 10, g: 20, b: 30, a: 255 },
+        Color {
+            r: 10,
+            g: 20,
+            b: 30,
+            a: 255
+        },
         "currentcolor resolves to the computed color"
     );
-    assert_eq!(parse_color("tomato"), Some(Color { r: 255, g: 99, b: 71, a: 255 }));
+    assert_eq!(
+        parse_color("tomato"),
+        Some(Color {
+            r: 255,
+            g: 99,
+            b: 71,
+            a: 255
+        })
+    );
 }
 
 #[test]
@@ -703,10 +924,18 @@ fn computed_font_weight_line_height_modes() {
          #d3 { font-weight: lighter; line-height: 150% }",
     );
     assert_eq!(engine.compute(&doc, d1).font_weight, 700);
-    assert_eq!(engine.compute(&doc, d1).line_height, 24.0, "normal = 1.2 x 20px");
+    assert_eq!(
+        engine.compute(&doc, d1).line_height,
+        24.0,
+        "normal = 1.2 x 20px"
+    );
     assert_eq!(engine.compute(&doc, d2).font_weight, 700, "bolder from 400");
     assert_eq!(engine.compute(&doc, d2).line_height, 10.0);
-    assert_eq!(engine.compute(&doc, d3).font_weight, 100, "lighter from 400");
+    assert_eq!(
+        engine.compute(&doc, d3).font_weight,
+        100,
+        "lighter from 400"
+    );
     assert_eq!(engine.compute(&doc, d3).line_height, 30.0, "150% of 20px");
     // A numeric line-height inherits as a factor against the child's
     // own font-size.
@@ -810,5 +1039,13 @@ fn non_element_nodes_return_default_style() {
     }
     assert_eq!(engine.compute(&doc, ghost), d);
     // The element itself is computed normally.
-    assert_eq!(engine.compute(&doc, el_id).color, Color { r: 1, g: 1, b: 1, a: 255 });
+    assert_eq!(
+        engine.compute(&doc, el_id).color,
+        Color {
+            r: 1,
+            g: 1,
+            b: 1,
+            a: 255
+        }
+    );
 }

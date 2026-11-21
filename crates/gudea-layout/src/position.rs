@@ -155,18 +155,13 @@ fn layout_abspos(b: &mut LayoutBox, cb: &Rect, measurer: &dyn TextMeasurer) {
         (None, l, r) => {
             if let (Some(l), Some(r)) = (l, r) {
                 // Both insets specified: width fills between them.
-                let cw =
-                    (cb.width - l - r - ml_u - mr_u - border_pad_h).max(0.0);
+                let cw = (cb.width - l - r - ml_u - mr_u - border_pad_h).max(0.0);
                 (cw, cb.x + l + ml_u)
             } else {
                 // Shrink-to-fit.
-                let avail = (cb.width
-                    - l.unwrap_or(0.0)
-                    - r.unwrap_or(0.0)
-                    - ml_u
-                    - mr_u
-                    - border_pad_h)
-                    .max(0.0);
+                let avail =
+                    (cb.width - l.unwrap_or(0.0) - r.unwrap_or(0.0) - ml_u - mr_u - border_pad_h)
+                        .max(0.0);
                 let (min_c, max_c) = crate::inline::preferred_widths(b, measurer, avail);
                 let cw = shrink_to_fit(min_c, max_c, avail);
                 let border_w = cw + border_pad_h;
@@ -183,9 +178,7 @@ fn layout_abspos(b: &mut LayoutBox, cb: &Rect, measurer: &dyn TextMeasurer) {
     // ---- vertical solve (height auto + both insets => fill) ----
     let forced_content_height = if content_h_spec.is_none() {
         match (top, bottom) {
-            (Some(t), Some(bt)) => {
-                Some((cb.height - t - bt - mt_u - mb_u - border_pad_v).max(0.0))
-            }
+            (Some(t), Some(bt)) => Some((cb.height - t - bt - mt_u - mb_u - border_pad_v).max(0.0)),
             _ => None,
         }
     } else {
@@ -204,7 +197,14 @@ fn layout_abspos(b: &mut LayoutBox, cb: &Rect, measurer: &dyn TextMeasurer) {
         margin_right: mr_u,
     };
     // Out-of-flow boxes: their own margins never collapse with children.
-    let m = block::layout_block(b, &cb_block, width_mode, forced_content_height, false, measurer);
+    let m = block::layout_block(
+        b,
+        &cb_block,
+        width_mode,
+        forced_content_height,
+        false,
+        measurer,
+    );
 
     let bh = m.border_box_height;
     let border_y = match (top, bottom) {

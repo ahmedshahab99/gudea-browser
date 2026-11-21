@@ -8,12 +8,30 @@
 //!    **Planned**).
 //! 2. **Specificity** of the matching selector (for a selector list, the
 //!    most specific *matching* selector wins the rule's declarations).
-//! 3. **Source order**: stylesheet registration order, then rule order
-//!    within the sheet, then declaration order within the rule.
+//! 3. **Source order**: stylesheet registration order, then rule order,
+//!    then declaration order — expressed as one monotonically increasing
+//!    `order` counter assigned while flattening the rule trees in order.
 //!
 //! The candidate lists returned by [`collect`] are sorted in *descending*
 //! priority; value parsing happens later, and an invalid value falls
 //! through to the next candidate (CSS declaration semantics).
+//!
+//! # Media queries
+//!
+//! Rules inside an `@media` block are flattened into the cascade **only**
+//! when the parsed media query list matches the caller-supplied
+//! [`Viewport`] ([`crate::media`]). Nested `@media` rules compose with `and`
+//! semantics (both the outer and inner condition must match). A rule with a
+//! malformed prelude (`media: None`) is skipped — never applied
+//! unconditionally. Other at-rules (`@supports`, `@container`, …) remain
+//! skipped (documented non-goals).
+//!
+//! # Custom properties
+//!
+//! `--name: value` declarations are collected as [`CustomDecl`] candidates
+//! with the same priority key as normal declarations. [`crate::variables`]
+//! turns them into the element's inherited/resolved custom-property
+//! environment; they do not participate in the frozen property lists.
 //!
 //! # UA default element table
 //!
@@ -38,18 +56,15 @@
 //!
 //! # Documented limitations
 //!
-//! - Rules nested in at-rules (`@media`, `@supports`, `@container`,
-//!   `@layer`, …) are **not applied**: condition evaluation is
-//!   **Planned**, and applying them unconditionally would be wrong.
 //! - `@import` is not fetched/processed — **Planned**.
-//! - Custom properties (`--x`) and `var()` are **Planned**; such
-//!   declarations never participate in the cascade for the frozen set.
 //! - Unknown property names are ignored (normal CSS behavior).
+//! - `@supports` / `@container` conditions are not evaluated — **Planned**.
 
-use gudea_css::{Rule, Stylesheet};
+use gudea_css::{AtRuleBlock, QualifiedRule, Rule, Stylesheet};
 use gudea_dom::{Document, NodeId};
 
 use crate::matching;
+use crate::media::{self, Viewport};
 use crate::values::{self, Property};
 
 /// Per-property declaration candidates for one element, in descending
@@ -66,29 +81,50 @@ impl<'a> Candidates<'a> {
         }
     }
 
-    /// Candidates for `prop`, highest cascade priority first.
-    pub(crate) fn get(&self, prop: Property) -> &[&'a str] {
-        &self.lists[prop.index()]
+    /// Consume into the per-property lists (used to expand `var()` once).
+    pub(crate) fn into_lists(self) -> Vec<Vec<&'a str>> {
+        self.lists
     }
 }
 
-/// Cascade key: (important, specificity, source order). Lexicographic
+/// One custom property declaration candidate (highest priority first after
+/// [`collect`] sorts them).
+pub(crate) struct CustomDecl<'a> {
+    pub name: String,
+    pub raw: &'a str,
+    pub key: Key,
+}
+
+/// Everything the cascade contributes for one element.
+pub(crate) struct Collected<'a> {
+    /// Normal-property candidates, highest priority first.
+    pub candidates: Candidates<'a>,
+    /// Own custom property declarations, highest priority first.
+    pub custom: Vec<CustomDecl<'a>>,
+}
+
+/// Cascade key: (important, specificity, declaration order). Lexicographic
 /// ordering *is* the cascade priority order.
-type Key = (u8, (u32, u32, u32), (u32, u32, u32));
+type Key = (u8, (u32, u32, u32), u32);
 
 /// Collects the cascade candidates for one element from all registered
 /// sheets (registration order = source order).
-pub(crate) fn collect<'a>(sheets: &'a [Stylesheet], doc: &Document, id: NodeId) -> Candidates<'a> {
+pub(crate) fn collect<'a>(
+    sheets: &'a [Stylesheet],
+    doc: &Document,
+    id: NodeId,
+    viewport: Viewport,
+) -> Collected<'a> {
     let mut entries: Vec<Vec<(Key, &'a str)>> = (0..Property::COUNT).map(|_| Vec::new()).collect();
+    let mut custom: Vec<CustomDecl<'a>> = Vec::new();
+    let mut order = 0u32;
 
-    for (si, sheet) in sheets.iter().enumerate() {
-        for (ri, rule) in sheet.rules.iter().enumerate() {
-            let q = match rule {
-                Rule::Qualified(q) => q,
-                // Nested rule lists inside at-rules are not applied
-                // (conditions are not evaluated — documented, Planned).
-                Rule::At(_) => continue,
-            };
+    for sheet in sheets {
+        // Flatten the rule tree, applying @media conditions. The resulting
+        // qualified rules are already in source order.
+        let mut flat: Vec<&'a QualifiedRule> = Vec::new();
+        walk_rules(&sheet.rules, viewport, &mut flat);
+        for q in flat {
             // Specificity of the most specific matching selector.
             let mut best: Option<(u32, u32, u32)> = None;
             for sel in q.selector_list.iter() {
@@ -104,19 +140,21 @@ pub(crate) fn collect<'a>(sheets: &'a [Stylesheet], doc: &Document, id: NodeId) 
                 Some(s) => s,
                 None => continue,
             };
-            for (di, decl) in q.declarations.iter().enumerate() {
+            for decl in q.declarations.iter() {
+                let key: Key = (if decl.important { 1 } else { 0 }, spec, order);
+                order += 1;
                 if decl.is_custom_property {
+                    custom.push(CustomDecl {
+                        name: decl.name.clone(),
+                        raw: &decl.value_raw,
+                        key,
+                    });
                     continue;
                 }
                 let target = match values::target_for(&decl.name.to_ascii_lowercase()) {
                     Some(t) => t,
                     None => continue,
                 };
-                let key: Key = (
-                    if decl.important { 1 } else { 0 },
-                    spec,
-                    (si as u32, ri as u32, di as u32),
-                );
                 let pairs = match values::expand_shorthand(target, &decl.value_raw) {
                     Some(p) => p,
                     None => continue, // invalid shorthand: declaration is dropped
@@ -135,7 +173,36 @@ pub(crate) fn collect<'a>(sheets: &'a [Stylesheet], doc: &Document, id: NodeId) 
         list.sort_by(|a, b| b.0.cmp(&a.0));
         out.lists[i] = list.into_iter().map(|(_, raw)| raw).collect();
     }
-    out
+    custom.sort_by(|a, b| b.key.cmp(&a.key));
+    Collected {
+        candidates: out,
+        custom,
+    }
+}
+
+/// Append qualified rules from `rules` in source order, descending into
+/// `@media` blocks whose conditions match this viewport.
+fn walk_rules<'a>(rules: &'a [Rule], viewport: Viewport, out: &mut Vec<&'a QualifiedRule>) {
+    for rule in rules {
+        match rule {
+            Rule::Qualified(q) => out.push(q),
+            Rule::At(at) => {
+                if !at.name.eq_ignore_ascii_case("media") {
+                    continue;
+                }
+                let list = match at.media.as_ref() {
+                    Some(list) => list,
+                    None => continue, // malformed prelude: never matches
+                };
+                if !media::matches_media_query_list(list, viewport) {
+                    continue;
+                }
+                if let AtRuleBlock::Rules(inner) = &at.block {
+                    walk_rules(inner, viewport, out);
+                }
+            }
+        }
+    }
 }
 
 /// The UA-origin `display` default for a lower-cased element tag name.

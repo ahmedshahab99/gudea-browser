@@ -405,7 +405,8 @@ impl<'a> EventContext<'a> {
         options: ListenerOptions,
         listener: impl FnMut(&mut EventContext) + 'static,
     ) -> ListenerId {
-        self.registry.add_listener(node, event_type, options, listener)
+        self.registry
+            .add_listener(node, event_type, options, listener)
     }
 
     /// Removes a listener during dispatch.
@@ -604,7 +605,15 @@ impl EventRegistry {
         // Capture phase: root -> parent of target, capture listeners only.
         if path.len() > 1 {
             for &node in &path[..path.len() - 1] {
-                self.invoke_node(document, event, detail, node, EventPhase::Capturing, Some(true), &snapshot);
+                self.invoke_node(
+                    document,
+                    event,
+                    detail,
+                    node,
+                    EventPhase::Capturing,
+                    Some(true),
+                    &snapshot,
+                );
                 if event.propagation_stopped {
                     break;
                 }
@@ -612,12 +621,28 @@ impl EventRegistry {
         }
         // At-target phase: all listeners of the target, in registration order.
         if !event.propagation_stopped {
-            self.invoke_node(document, event, detail, target, EventPhase::AtTarget, None, &snapshot);
+            self.invoke_node(
+                document,
+                event,
+                detail,
+                target,
+                EventPhase::AtTarget,
+                None,
+                &snapshot,
+            );
         }
         // Bubble phase: parent of target -> root, bubble listeners only.
         if event.bubbles && !event.propagation_stopped {
             for &node in path[..path.len() - 1].iter().rev() {
-                self.invoke_node(document, event, detail, node, EventPhase::Bubbling, Some(false), &snapshot);
+                self.invoke_node(
+                    document,
+                    event,
+                    detail,
+                    node,
+                    EventPhase::Bubbling,
+                    Some(false),
+                    &snapshot,
+                );
                 if event.propagation_stopped {
                     break;
                 }

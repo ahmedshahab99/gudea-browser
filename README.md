@@ -62,9 +62,9 @@ Status labels used throughout the documentation: *Implemented and tested*,
 
 ## Build and run
 
-Requirements: Rust 1.74 or newer (edition 2021). This milestone's first-party
-code is std-only — there are no third-party dependencies
-(see [documentation/dependencies.md](documentation/dependencies.md)).
+Requirements: Rust 1.74 or newer (edition 2021). The engine crates are
+std-only; the optional native UI uses the approved `winit`/`wgpu`
+infrastructure crates (see [documentation/dependencies.md](documentation/dependencies.md)).
 
 ```console
 cargo build --workspace
@@ -78,7 +78,16 @@ cargo run -p gudea-browser -- parse <file.html>            # print the parsed DO
 cargo run -p gudea-browser -- tokens <file.html>           # print the HTML token stream
 cargo run -p gudea-browser -- render <file.html> out.png   # render HTML to PNG (or .ppm)
 cargo run -p gudea-browser -- bench <file.html> --iterations 20   # real measured parse timings
+cargo run -p gudea-browser -- script page.html app.js      # run JS against a parsed page's DOM
 cargo run -p gudea-browser -- --version                    # print the version
+
+# Full-pipeline benchmark harness (every stage measured live, no cited numbers):
+cargo run -p gudea-benchmarks --bin gudea-bench -- --profile medium --iterations 10
+cargo run -p gudea-benchmarks --bin gudea-bench -- --stage layout --json
+
+# Native window (renders a local HTML file, or the welcome page with no args):
+cargo run -p gudea-ui --bin gudea-window -- tests/fixtures/sample.html
+cargo run -p gudea-ui --bin gudea-window -- https://example.com   # HTTPS via rustls
 ```
 
 `bench` reports real timings measured on the machine that runs it (min,
@@ -104,15 +113,17 @@ repository cites no benchmark numbers; run `bench` yourself to obtain them.
     ├── gudea-network/       # HTTP/1.1 messaging, RFC 6265 cookies, connections
     ├── gudea-privacy/       # Privacy Shield: rule engine, request classifier
     ├── gudea-storage/       # crash-safe KV, history, bookmarks, downloads
+    ├── gudea-tabs/          # tab model, sessions, Smart Memory suspension
+    ├── gudea-webapi/        # JS ↔ DOM bindings, console, timers, events
+    ├── gudea-security/      # origin/site model, CSP, IPC capability tokens
+    ├── gudea-ui/            # native window (winit + wgpu presentation only)
     ├── gudea-browser/       # CLI front end (`gudea`: parse/tokens/render/bench)
     └── gudea-tests/         # cross-crate integration tests + conformance harness
+├── benchmarks/               # `gudea-bench`: live, measured stage timings
 ```
 
-Planned crates (not yet created): `gudea-layout`, `gudea-renderer`,
-`gudea-javascript`, `gudea-webapi`, `gudea-network`, `gudea-security`,
-`gudea-privacy`, `gudea-storage`, `gudea-tabs`, `gudea-downloads`,
-`gudea-extensions`, `gudea-sync`, `gudea-devtools`, `gudea-platform`,
-`gudea-ui`, and `gudea-engine` (style/integration layer). See
+Planned crates (not yet created): `gudea-downloads`,
+`gudea-extensions`, `gudea-sync`, `gudea-devtools`, `gudea-platform`. See
 [documentation/roadmap.md](documentation/roadmap.md).
 
 ## Documentation
@@ -122,6 +133,7 @@ Planned crates (not yet created): `gudea-layout`, `gudea-renderer`,
 | [documentation/feasibility-report.md](documentation/feasibility-report.md) | Honest engineering feasibility: scope reality, subsystem difficulty and risks, definition of done per phase |
 | [documentation/architecture.md](documentation/architecture.md) | System architecture: crate map, dependency rules, data flow, process and threading models (Mermaid + ASCII diagrams) |
 | [documentation/dependencies.md](documentation/dependencies.md) | Dependency policy: std-only first-party code, approved infrastructure crates, deny list, audit rules |
+| [documentation/benchmarks.md](documentation/benchmarks.md) | `gudea-bench` harness: stages, honesty rules, how to run, what is deliberately not measured |
 | [documentation/roadmap.md](documentation/roadmap.md) | Phases 1–11 with deliverables and status labels |
 | [documentation/status.md](documentation/status.md) | Authoritative feature-status matrix |
 | [documentation/security.md](documentation/security.md) | Threat model, site isolation, sandboxing, IPC, unsafe-Rust policy |

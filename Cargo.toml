@@ -7,6 +7,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "benchmarks",
     "crates/gudea-dom",
     "crates/gudea-html",
     "crates/gudea-css",
@@ -18,6 +19,9 @@ members = [
     "crates/gudea-privacy",
     "crates/gudea-storage",
     "crates/gudea-tabs",
+    "crates/gudea-security",
+    "crates/gudea-webapi",
+    "crates/gudea-ui",
     "crates/gudea-browser",
     "crates/gudea-tests",
 ]

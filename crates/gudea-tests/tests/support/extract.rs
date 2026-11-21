@@ -49,6 +49,13 @@ pub struct Scenario {
     pub expected: String,
     pub expected_line: usize,
     pub outline: Option<String>,
+    /// Plain-text "Expected token stream summary" lines (one token per line;
+    /// some scenarios put several comma-separated tokens on one line).
+    pub tokens: Option<String>,
+    /// Plain-text "Expected parse errors" lines (free-form prose).
+    pub parse_errors: Option<String>,
+    pub token_line: Option<usize>,
+    pub parse_errors_line: Option<usize>,
     /// Non-fatal observations (extra blocks, unterminated fences, ...).
     pub notes: Vec<String>,
 }
@@ -72,7 +79,10 @@ pub struct FileExtract {
 /// Normalizes block/file text for comparison: CRLF/CR to LF and trailing
 /// whitespace removed.
 pub fn norm_text(s: &str) -> String {
-    s.replace("\r\n", "\n").replace('\r', "\n").trim_end().to_string()
+    s.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .trim_end()
+        .to_string()
 }
 
 /// Strips the common leading indentation of non-empty lines (markdown code
@@ -87,7 +97,13 @@ fn strip_common_indent(lines: &[&str]) -> String {
         .unwrap_or(0);
     let joined = lines
         .iter()
-        .map(|l| if l.len() >= indent { &l[indent..] } else { l.trim_start() })
+        .map(|l| {
+            if l.len() >= indent {
+                &l[indent..]
+            } else {
+                l.trim_start()
+            }
+        })
         .collect::<Vec<_>>()
         .join("\n");
     norm_text(&joined)
@@ -122,7 +138,10 @@ fn classify(label: &str, info: &str) -> BlockLabel {
     } else if l.contains("input") {
         BlockLabel::Input
     } else if (l.contains("expect") || l.contains("want") || l.contains("output"))
-        && (l.contains("serial") || l.contains("fixed") || l.contains("point") || l.contains("output"))
+        && (l.contains("serial")
+            || l.contains("fixed")
+            || l.contains("point")
+            || l.contains("output"))
         || (l.contains("serial") && l.contains("point"))
     {
         BlockLabel::Expected
@@ -131,7 +150,7 @@ fn classify(label: &str, info: &str) -> BlockLabel {
     }
 }
 
-/// A scanning event: an ATX heading or a fenced code block.
+/// A scanning event: an ATX heading, a fenced code block, or a plain line.
 enum Ev {
     Heading {
         level: usize,
@@ -143,6 +162,73 @@ enum Ev {
         text: String,
         line: usize,
     },
+    Plain {
+        /// The last label line seen (sticky across ordinary content lines).
+        label_hint: String,
+        text: String,
+        line: usize,
+    },
+}
+
+/// Corpus label lines that introduce plain-text content. Recognizing them
+/// lets the scanner keep the label sticky while ordinary content lines (one
+/// token per line, or parse-error bullet lines) stream past.
+const PLAIN_LABELS: &[&str] = &[
+    "input (html)",
+    "expected token stream",
+    "expected dom outline",
+    "expected serialization",
+    "expected parse errors",
+    "rules applied",
+    "status",
+];
+
+fn is_plain_label(text: &str) -> bool {
+    let low = normalize_label(text).to_ascii_lowercase();
+    PLAIN_LABELS.iter().any(|label| low.starts_with(label))
+}
+
+/// Removes a leading `Expected ...:` label from a plain content line, leaving
+/// the inline remainder (empty when the label was on a line of its own).
+fn strip_plain_label(text: &str) -> String {
+    match text.find(':') {
+        Some(i) if is_plain_label(&text[..i + 1]) => text[i + 1..].trim().to_string(),
+        _ => text.trim().to_string(),
+    }
+}
+
+/// Some scenarios put the whole token stream on the label line as
+/// comma-separated tokens. Split at a comma only when the next item starts
+/// with a token keyword, so commas inside attribute values are preserved.
+fn split_inline_tokens(text: &str) -> Vec<String> {
+    const KINDS: &[&str] = &["StartTag", "EndTag", "Character", "Doctype", "Comment"];
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == ',' {
+            let mut look = chars.clone();
+            while look.peek() == Some(&' ') {
+                look.next();
+            }
+            let rest: String = look.collect();
+            if KINDS.iter().any(|kind| rest.starts_with(kind)) {
+                if !cur.trim().is_empty() {
+                    out.push(cur.trim().to_string());
+                }
+                cur.clear();
+                while chars.peek() == Some(&' ') {
+                    chars.next();
+                }
+                continue;
+            }
+        }
+        cur.push(c);
+    }
+    if !cur.trim().is_empty() {
+        out.push(cur.trim().to_string());
+    }
+    out
 }
 
 /// Scans markdown lines into heading/fence events. Fence contents are never
@@ -160,7 +246,10 @@ fn scan(text: &str) -> (Vec<Ev>, Vec<String>) {
         if let Some((ch, width, buf, _)) = fence.as_mut() {
             let closes = trimmed.starts_with(*ch)
                 && trimmed.chars().take_while(|c| *c == *ch).count() >= *width
-                && trimmed.chars().skip_while(|c| *c == *ch).all(|c| c.is_whitespace());
+                && trimmed
+                    .chars()
+                    .skip_while(|c| *c == *ch)
+                    .all(|c| c.is_whitespace());
             if closes {
                 let (ch2, width2, content, start2) = fence.take().unwrap();
                 let _ = (ch2, width2);
@@ -192,7 +281,14 @@ fn scan(text: &str) -> (Vec<Ev>, Vec<String>) {
             });
             last_label = head;
         } else if !t.is_empty() {
-            last_label = t.to_string();
+            if is_plain_label(t) {
+                last_label = t.to_string();
+            }
+            events.push(Ev::Plain {
+                label_hint: last_label.clone(),
+                text: t.to_string(),
+                line: line_no,
+            });
         }
     }
     if let Some((_, _, content, start)) = fence.take() {
@@ -214,8 +310,30 @@ struct Builder {
     input: Option<(String, usize)>,
     expected: Option<(String, usize)>,
     outline: Option<(String, usize)>,
+    token_lines: Vec<String>,
+    token_line: Option<usize>,
+    error_lines: Vec<String>,
+    error_line: Option<usize>,
     notes: Vec<String>,
     blocks: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlainKind {
+    Tokens,
+    ParseErrors,
+    Other,
+}
+
+fn classify_plain(label: &str) -> PlainKind {
+    let low = normalize_label(label).to_ascii_lowercase();
+    if low.starts_with("expected token stream") || low.starts_with("token stream") {
+        PlainKind::Tokens
+    } else if low.starts_with("expected parse errors") || low.starts_with("parse errors") {
+        PlainKind::ParseErrors
+    } else {
+        PlainKind::Other
+    }
 }
 
 /// Extracts all scenarios from one corpus file's text.
@@ -241,6 +359,10 @@ pub fn extract_file(text: &str) -> FileExtract {
                         input: None,
                         expected: None,
                         outline: None,
+                        token_lines: Vec::new(),
+                        token_line: None,
+                        error_lines: Vec::new(),
+                        error_line: None,
                         notes: Vec::new(),
                         blocks: 0,
                     });
@@ -278,6 +400,34 @@ pub fn extract_file(text: &str) -> FileExtract {
                     notes.push(format!(
                         "fenced block at line {line} outside any `### ` scenario section ignored"
                     ));
+                }
+            }
+            Ev::Plain {
+                label_hint,
+                text,
+                line,
+            } => {
+                let Some(b) = cur.as_mut() else { continue };
+                match classify_plain(&label_hint) {
+                    PlainKind::Tokens => {
+                        if b.token_line.is_none() {
+                            b.token_line = Some(line);
+                        }
+                        let content = strip_plain_label(&text);
+                        for tok in split_inline_tokens(&content) {
+                            b.token_lines.push(tok);
+                        }
+                    }
+                    PlainKind::ParseErrors => {
+                        if b.error_line.is_none() {
+                            b.error_line = Some(line);
+                        }
+                        let content = strip_plain_label(&text);
+                        if !content.is_empty() {
+                            b.error_lines.push(content);
+                        }
+                    }
+                    PlainKind::Other => {}
                 }
             }
         }
@@ -328,6 +478,18 @@ fn finish(b: Builder, out: &mut FileExtract) {
                 expected: expected.clone(),
                 expected_line: *eline,
                 outline: b.outline.as_ref().map(|(t, _)| t.clone()),
+                tokens: if b.token_lines.is_empty() {
+                    None
+                } else {
+                    Some(b.token_lines.join("\n"))
+                },
+                parse_errors: if b.error_lines.is_empty() {
+                    None
+                } else {
+                    Some(b.error_lines.join(" "))
+                },
+                token_line: b.token_line,
+                parse_errors_line: b.error_line,
                 notes: b.notes,
             }),
             None,

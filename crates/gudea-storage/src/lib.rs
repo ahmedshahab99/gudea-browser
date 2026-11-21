@@ -21,6 +21,9 @@
 //!   Implemented and tested.**
 //! * [`codec`] — defensive length-prefixed binary codec for store values.
 //!   **Status: Implemented and tested.**
+//! * [`versioned`] — versioned, FNV-checked value envelopes with defensive
+//!   decoding, for payloads stored in a [`kv::KvStore`].
+//!   **Status: Implemented and tested.**
 //! * [`memory`] — memory-only [`kv::KvStore`] engine for private mode.
 //!   **Status: Implemented and tested.**
 //! * [`history`] — visits (URL, title, timestamp) with case-insensitive
@@ -34,6 +37,11 @@
 //!   (`InProgress` → `Complete`/`Cancelled`/`Failed`), byte totals and
 //!   listing by state/time. **Status: Implemented but not fully tested**
 //!   (resume of partial downloads is **Planned**).
+//! * [`webstorage`] — the Rust backend for `localStorage`/`sessionStorage`:
+//!   origin-scoped compartments, deterministic key order, per-compartment
+//!   byte quota, versioned persistence of `local`, memory-only `session`.
+//!   **Status: Implemented and tested.** (The browser-side JavaScript binding
+//!   is **Planned** and not part of this crate.)
 //!
 //! ## Coverage
 //!
@@ -106,9 +114,13 @@ pub mod downloads;
 pub mod history;
 pub mod kv;
 pub mod memory;
+pub mod versioned;
+pub mod webstorage;
 
 pub use bookmarks::{Bookmarks, Node, NodeKind};
 pub use downloads::{DownloadRecord, DownloadState, Downloads};
 pub use history::{History, HistoryQuery, Visit};
 pub use kv::{KvEngine, KvStore};
 pub use memory::MemoryKv;
+pub use versioned::{EnvelopeError, VersionedEnvelope, VERSIONED_MAGIC};
+pub use webstorage::{StorageArea, WebStorage, WebStorageError, WEB_STORAGE_FORMAT_VERSION};

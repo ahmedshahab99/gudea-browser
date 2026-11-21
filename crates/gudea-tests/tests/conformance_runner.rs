@@ -9,18 +9,26 @@
 //! At test runtime this harness reads every `*.md` file with `std::fs`, and
 //! for each extractable scenario runs the real engine:
 //!
-//! 1. **Serialization equality** — `gudea_html::parse(input)` then
+//! 1. **Token stream** — the "Expected token stream summary" lines are parsed
+//!    into typed tokens and compared with the exact stream the tree builder
+//!    consumed (via `gudea_html::parse_traced`, including RAWTEXT/RCDATA mode
+//!    switches).
+//! 2. **DOM outline** — the indented outline is compared node-for-node
+//!    (document, doctype, elements with attributes, text, comments, depth)
+//!    with the document parsed from the scenario's Input.
+//! 3. **Serialization equality** — `gudea_html::parse(input)` then
 //!    `Document::serialize(document root)` must EQUAL the corpus'
 //!    "Expected serialization (the fixed point)" block.
-//! 2. **Fixed-point stability** — re-parsing that serialization and
+//! 4. **Fixed-point stability** — re-parsing that serialization and
 //!    serializing again must yield the identical string.
-//! 3. **DOM outline (optional, PARTIAL)** — when a scenario carries an
-//!    "Expected DOM outline" block, tag order (subsequence) and quoted text
-//!    are checked against the parsed document. The outline extractor is a
-//!    line-based approximation, so outline verification is always labelled
-//!    PARTIAL and its findings are printed as `WARN` lines (counted
-//!    separately; never silently dropped). Outline findings do not fail the
-//!    suite; serialization mismatches do.
+//! 5. **Parse errors** — the free-form "Expected parse errors" prose is
+//!    reduced to a category multiset + count and compared with the engine's
+//!    recoverable errors (tree-construction errors, plus tokenizer errors for
+//!    scenarios describing tokenizer recovery). Prose that cannot be fully
+//!    classified is counted and printed as PARTIAL, never silently ignored.
+//!
+//! Every scenario must carry all four oracle blocks; a missing one is a hard
+//! "oracle completeness" mismatch. All four checks are hard checks.
 //!
 //! ## Extraction format (tolerant)
 //!
@@ -58,10 +66,20 @@
 //! ## Tests
 //!
 //! - `conformance_scenarios_match_expected_serializations` — runs the whole
-//!   corpus and fails on any non-allowlisted mismatch.
+//!   corpus and fails on any non-allowlisted mismatch (any check).
+//! - `conformance_token_streams_match_engine`, `conformance_outlines_match_engine`,
+//!   `conformance_parse_errors_match_engine` — focused assertions whose failure
+//!   messages identify which check failed.
 //! - `conformance_summary` — prints the real counts (files seen, scenarios
-//!   verified / skipped with reasons, allowlisted vs failing mismatches,
-//!   outline warnings). Use `cargo test -- --nocapture` to see the output.
+//!   verified / skipped with reasons, per-check coverage, allowlisted vs
+//!   failing mismatches, PARTIAL notes). Use `cargo test -- --nocapture`.
+//!
+//! Scenarios from c52 onward declare `Scenario kind:` and are dispatched to
+//! `support::table`, which executes their result tables against gudea-css,
+//! gudea-javascript, gudea-layout and gudea-privacy. Sections that depend on an
+//! unlanded engine API carry `Verification: pending ...` and are printed as
+//! PENDING (NOT VERIFIED) — never counted as verified and never silently
+//! treated as a pass.
 //!
 //! The corpus is read at test runtime from
 //! `CARGO_MANIFEST_DIR/../../conformance/scenarios`.
@@ -98,17 +116,171 @@ fn conformance_scenarios_match_expected_serializations() {
 }
 
 #[test]
+fn conformance_token_streams_match_engine() {
+    let r = report();
+    let failures: Vec<&String> = r
+        .failures
+        .iter()
+        .filter(|f| f.contains("[token stream]") || f.contains("[oracle completeness]"))
+        .collect();
+    assert!(
+        failures.is_empty(),
+        "{} token-stream mismatch(es): {failures:?}",
+        failures.len()
+    );
+    assert!(
+        r.tokens_checked == r.html_scenarios_seen,
+        "only {} of {} HTML scenarios had a token-stream oracle extracted",
+        r.tokens_checked,
+        r.html_scenarios_seen
+    );
+}
+
+#[test]
+fn conformance_outlines_match_engine() {
+    let r = report();
+    let failures: Vec<&String> = r
+        .failures
+        .iter()
+        .filter(|f| f.contains("[DOM outline]") || f.contains("[oracle completeness]"))
+        .collect();
+    assert!(
+        failures.is_empty(),
+        "{} DOM-outline mismatch(es): {failures:?}",
+        failures.len()
+    );
+    assert!(
+        r.outline_checked == r.html_scenarios_seen,
+        "only {} of {} HTML scenarios had a DOM-outline oracle extracted",
+        r.outline_checked,
+        r.html_scenarios_seen
+    );
+}
+
+#[test]
+fn conformance_parse_errors_match_engine() {
+    let r = report();
+    let failures: Vec<&String> = r
+        .failures
+        .iter()
+        .filter(|f| f.contains("[parse errors]") || f.contains("[oracle completeness]"))
+        .collect();
+    assert!(
+        failures.is_empty(),
+        "{} parse-error mismatch(es): {failures:?}",
+        failures.len()
+    );
+    assert!(
+        r.errors_checked == r.html_scenarios_seen,
+        "only {} of {} HTML scenarios had a parse-error oracle extracted",
+        r.errors_checked,
+        r.html_scenarios_seen
+    );
+}
+
+#[test]
 fn conformance_summary() {
     let r = report();
     r.print_summary();
     println!(
         "conformance counts: files_seen={} scenarios_seen={} verified={} \
-         skipped={} allowlisted={} failing={}",
+         skipped={} allowlisted={} failing={} token_streams={} outlines={} parse_errors={} \
+         html={} newer={} newer_verified={} newer_checks={} pending={}",
         r.files_seen,
         r.scenarios_seen,
         r.scenarios_verified,
         r.scenarios_skipped.len(),
         r.allowlisted.len(),
-        r.failing_count()
+        r.failing_count(),
+        r.tokens_checked,
+        r.outline_checked,
+        r.errors_checked,
+        r.html_scenarios_seen,
+        r.table_scenarios_seen,
+        r.table_scenarios_verified,
+        r.table_checks_run,
+        r.pending_scenarios.len()
     );
+}
+
+#[test]
+fn conformance_table_scenarios_are_machine_verified() {
+    let r = report();
+    assert!(
+        r.table_scenarios_seen >= 9,
+        "expected the c52-c60 scenario family to be discovered, saw {}",
+        r.table_scenarios_seen
+    );
+    assert!(
+        r.table_scenarios_verified >= 8,
+        "only {} of {} newer-kind scenarios were machine-verified",
+        r.table_scenarios_verified,
+        r.table_scenarios_seen
+    );
+    assert!(
+        r.table_checks_run >= 40,
+        "expected real engine checks to run, got {}",
+        r.table_checks_run
+    );
+}
+
+#[test]
+fn conformance_all_newer_kind_scenarios_are_machine_verified() {
+    let r = report();
+    for (file, name, reason) in &r.pending_scenarios {
+        assert!(
+            reason.trim().to_ascii_lowercase().starts_with("pending"),
+            "pending scenario {name} in {file} has no reason: {reason:?}"
+        );
+    }
+    // C67 (float layout) is now machine-verified against gudea-layout. Any
+    // new pending scenario must be justified here explicitly, never silently
+    // accepted.
+    assert!(
+        r.pending_scenarios.is_empty(),
+        "no scenario should be pending after C67 was verified: {:?}",
+        r.pending_scenarios
+    );
+    assert_eq!(
+        r.table_scenarios_verified,
+        r.table_scenarios_seen - r.pending_scenarios.len(),
+        "every non-pending newer-kind scenario must be machine-verified"
+    );
+}
+
+#[test]
+fn conformance_c61_through_c68_are_discovered() {
+    // Count the new corpus files from the real directory, not from a hardcoded
+    // list, so a missing file is a hard failure.
+    let mut names: Vec<String> = Vec::new();
+    let dir = support::corpus_dir();
+    for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let num: u32 = name
+            .strip_prefix('c')
+            .and_then(|s| {
+                s.chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect::<String>()
+                    .parse()
+                    .ok()
+            })
+            .unwrap_or(0);
+        if (61..=68).contains(&num) && name.ends_with(".md") {
+            names.push(name);
+        }
+    }
+    names.sort();
+    assert_eq!(names.len(), 8, "expected c61-c68, got {names:?}");
+}
+
+#[test]
+fn conformance_counts_are_consistent() {
+    let r = report();
+    assert_eq!(
+        r.scenarios_seen,
+        r.html_scenarios_seen + r.table_scenarios_seen + r.table_scenarios_skipped
+    );
+    assert!(r.table_scenarios_verified <= r.table_scenarios_seen);
+    assert!(r.table_checks_run >= 40);
 }

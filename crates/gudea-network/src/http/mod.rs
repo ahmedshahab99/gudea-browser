@@ -287,7 +287,10 @@ impl fmt::Display for HttpError {
             }
             HttpError::InvalidChunkSize(s) => write!(f, "invalid chunk size {s:?}"),
             HttpError::ChunkDataMismatch => write!(f, "chunk data not followed by CRLF"),
-            HttpError::TruncatedBody { expected, available } => write!(
+            HttpError::TruncatedBody {
+                expected,
+                available,
+            } => write!(
                 f,
                 "truncated body: expected {expected} octets, only {available} available"
             ),

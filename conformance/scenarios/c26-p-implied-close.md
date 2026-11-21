@@ -91,17 +91,19 @@ Expected DOM outline (indented, one node per line, text in double quotes, attrib
         em
           "intro"
       h3
-        "head"
+        em
+          "head"
       ul
         li
-          "item"
+          em
+            "item"
 ```
 Expected serialization (the fixed point):
 ```html
-<!DOCTYPE html><html><head></head><body><p><em>intro</em></p><h3>head</h3><ul><li>item</li></ul></body></html>
+<!DOCTYPE html><html><head></head><body><p><em>intro</em></p><h3><em>head</em></h3><ul><li><em>item</em></li></ul></body></html>
 ```
 Expected parse errors: none
-Rules applied: 1, 2, 5, 6, 9
+Rules applied: 1, 2, 5, 6, 9 (closing the open `p` truncates the stack through `em`, but `em` stays active; the `h3` start tag has no reconstruction step, so the character tokens "head" and "item" reconstruct `em` inside the heading and inside the list item respectively; the trailing `</ul>` closes the list implicitly)
 
 ### void-block-hr-closes-p
 Input (HTML):

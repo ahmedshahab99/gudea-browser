@@ -93,7 +93,11 @@ impl FingerprintPolicy {
 
 impl fmt::Display for FingerprintPolicy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "FingerprintPolicy(common profile, {} headers)", Self::covered_headers().len())
+        write!(
+            f,
+            "FingerprintPolicy(common profile, {} headers)",
+            Self::covered_headers().len()
+        )
     }
 }
 
@@ -165,7 +169,10 @@ mod tests {
         vec![
             ("Accept".to_string(), "text/plain".to_string()),
             ("accept-language".to_string(), "de-DE,de;q=0.9".to_string()),
-            ("Sec-CH-UA".to_string(), "\"WeirdBrowser\";v=\"7\"".to_string()),
+            (
+                "Sec-CH-UA".to_string(),
+                "\"WeirdBrowser\";v=\"7\"".to_string(),
+            ),
             ("User-Agent".to_string(), "Gudea/0.1".to_string()),
         ]
     }

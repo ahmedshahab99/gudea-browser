@@ -52,6 +52,7 @@ StartTag title
 EndTag title
 StartTag br
 EndTag br
+EndTag p
 StartTag p
 Character "x"
 EndTag p
@@ -66,14 +67,15 @@ Expected DOM outline (indented, one node per line, text in double quotes, attrib
       br
       br
       p
+      p
         "x"
 ```
 Expected serialization (the fixed point):
 ```html
-<!DOCTYPE html><html><head><title></title></head><body><br><br><p>x</p></body></html>
+<!DOCTYPE html><html><head><title></title></head><body><br><br><p></p><p>x</p></body></html>
 ```
-Expected parse errors: end tag `</br>` is processed as a br start tag (rule 3); stray end tag `</p>` is dropped and does not insert an empty p (rule 6)
-Rules applied: 2 (br creates body and attaches there), 3 (br is void and never has children; the end tag br is treated as a br start tag plus an error), 6 (a stray end tag is dropped with a parse error and inserts nothing), 9 (void elements serialize without an end tag).
+Expected parse errors: end tag `</br>` is processed as a br start tag (rule 3); stray end tag `</p>` inserts an empty p and records a parse error (rule 6)
+Rules applied: 2 (br creates body and attaches there), 3 (br is void and never has children; the end tag br is treated as a br start tag plus an error), 6 (a stray end tag is dropped with a parse error; a stray `</p>` inserts an empty p and closes it), 9 (void elements serialize without an end tag).
 
 ### self-closing-non-void-tags
 Input (HTML):

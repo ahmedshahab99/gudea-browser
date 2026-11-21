@@ -1,0 +1,1185 @@
+//! Synchronous HTTP/1.1 and HTTPS fetching for browser navigation.
+//!
+//! **Status: Implemented and tested** (deterministic URL/redirect/header/TLS
+//! configuration tests plus real loopback HTTP fetches). Live-internet tests
+//! are `#[ignore]`d so the test suite never requires external connectivity.
+//!
+//! This module deliberately keeps TLS *out* of first-party code: encryption is
+//! provided by `rustls` (audited, memory-safe, no `unsafe` in GUDEA) with the
+//! `webpki-roots` CA bundle. The HTTP response parser is the same
+//! [`crate::http::parse_response`] used by the connection layer.
+//!
+//! # Session state
+//!
+//! [`FetchSession`] owns an [`crate::cache::HttpCache`] and an
+//! [`crate::cookies::CookieJar`]. It serves fresh cache hits without a
+//! network request, sends `If-None-Match` / `If-Modified-Since` on stale
+//! entries and merges `304` responses, stores `Set-Cookie` values with the
+//! full RFC 6265 domain/path/secure rules, attaches matching `Cookie` headers,
+//! and preserves all of this across requests (including redirect chains).
+//! The free [`fetch_url`] function is the stateless convenience wrapper: it
+//! creates a fresh default session per call.
+//!
+//! Every time decision goes through an injected [`SessionClock`]. Tests pin
+//! time with [`FetchSession::with_now`] / [`FetchSession::set_now`], so no test
+//! asserts on the wall clock. A test may also inject a deterministic transport
+//! with [`FetchSession::with_transport`] to observe the exact request headers
+//! and avoid sockets entirely.
+//!
+//! # Scope / honest limitations
+//!
+//! * No HSTS state, no HTTP/2 or HTTP/3, no proxy/CONNECT support, no custom
+//!   resolver. No `Vary` support, no shared-cache directives, no cache or
+//!   cookie persistence to disk, and no cookie encryption.
+//! * Redirects are followed for GET only (the only method issued here) with a
+//!   configurable limit (default 10); `Location` values are resolved against
+//!   the current URL.
+//! * HTTPS-first uses the pure [`crate::https_first`] decision table: remote
+//!   `http://` URLs are upgraded in `Optional` mode with fallback only on a
+//!   connect/handshake failure; loopback is exempt.
+
+use std::io::{self, Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, SystemTime};
+
+use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, ClientConnection, StreamOwned};
+
+use crate::cache::{
+    apply_conditional_headers, lookup, CacheKey, HttpCache, Lookup, StoredResponse,
+};
+use crate::connection::{self, ConnectionError};
+use crate::cookies::CookieJar;
+use crate::http::{
+    self, reason_phrase, Completeness, Headers, HttpVersion, MessageKind, Method, Request, Response,
+};
+use crate::https_first::{self, Attempt, HttpsFirstMode, UpgradeAction};
+
+/// Default `User-Agent` sent with every fetch.
+pub const USER_AGENT: &str = "GUDEA/0.1 (independent Rust engine)";
+/// Maximum number of redirects followed by [`fetch_url`].
+pub const DEFAULT_REDIRECT_LIMIT: usize = 10;
+/// TCP connect timeout.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Read/write timeout applied to the socket once connected.
+pub const IO_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// The result of a successful fetch, after redirect following.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FetchResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+    /// The URL actually fetched (after any redirects or HTTPS upgrade).
+    pub final_url: String,
+}
+
+/// Typed failures for [`fetch_url`]. No failure class is guessed: malformed
+/// URLs, unsupported schemes, socket I/O, TLS, HTTP parsing, and redirect
+/// loops are distinct.
+#[derive(Debug)]
+pub enum FetchError {
+    InvalidUrl(String),
+    UnsupportedScheme(String),
+    Io(io::Error),
+    Tls(String),
+    Http(String),
+    RedirectLimit(usize),
+}
+
+impl std::fmt::Display for FetchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FetchError::InvalidUrl(u) => write!(f, "invalid URL {u:?}"),
+            FetchError::UnsupportedScheme(s) => write!(f, "unsupported URL scheme {s:?}"),
+            FetchError::Io(e) => write!(f, "network I/O error: {e}"),
+            FetchError::Tls(s) => write!(f, "TLS error: {s}"),
+            FetchError::Http(s) => write!(f, "HTTP error: {s}"),
+            FetchError::RedirectLimit(n) => write!(f, "redirect limit ({n}) exceeded"),
+        }
+    }
+}
+
+impl std::error::Error for FetchError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            FetchError::Io(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<io::Error> for FetchError {
+    fn from(e: io::Error) -> Self {
+        FetchError::Io(e)
+    }
+}
+
+impl From<ConnectionError> for FetchError {
+    fn from(e: ConnectionError) -> Self {
+        match e {
+            ConnectionError::Io(io) => FetchError::Io(io),
+            other => FetchError::Http(other.to_string()),
+        }
+    }
+}
+
+/// A validated, normalized URL. `host` excludes brackets/userinfo/port;
+/// `host_header` is the exact `Host` field value; `target` is the origin-form
+/// request target (path + query, no fragment).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedUrl {
+    pub scheme: String,
+    pub host: String,
+    pub port: u16,
+    pub host_header: String,
+    pub target: String,
+}
+
+/// Parse an absolute `http://` or `https://` URL.
+///
+/// The parser is intentionally strict: it rejects missing authorities, empty
+/// hosts, invalid ports, forbidden characters (including CR/LF, which would
+/// enable header injection) and unsupported schemes. Fragments are stripped
+/// from the request target.
+pub fn parse_url(url: &str) -> Result<ParsedUrl, FetchError> {
+    let Some(idx) = url.find("://") else {
+        return Err(FetchError::InvalidUrl(url.to_string()));
+    };
+    let scheme = url[..idx].to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return Err(FetchError::UnsupportedScheme(scheme));
+    }
+    let rest = &url[idx + 3..];
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() {
+        return Err(FetchError::InvalidUrl(url.to_string()));
+    }
+    // Drop userinfo; it is not sent on the wire.
+    let authority = authority
+        .rsplit_once('@')
+        .map(|(_, host)| host)
+        .unwrap_or(authority);
+
+    let (host, port) = split_authority(authority, &scheme, url)?;
+    validate_host(&host, url)?;
+
+    let default_port = (scheme == "http" && port == 80) || (scheme == "https" && port == 443);
+    let host_header = if host.contains(':') {
+        // IPv6 literals need brackets around the host, outside the port.
+        if default_port {
+            format!("[{host}]")
+        } else {
+            format!("[{host}]:{port}")
+        }
+    } else if default_port {
+        host.clone()
+    } else {
+        format!("{host}:{port}")
+    };
+
+    let raw_target = &rest[authority_end..];
+    let raw_target = raw_target.split('#').next().unwrap_or("");
+    let target = if raw_target.is_empty() {
+        "/".to_string()
+    } else if raw_target.starts_with('/') {
+        raw_target.to_string()
+    } else {
+        format!("/{raw_target}")
+    };
+    if target.bytes().any(|b| b <= 0x20 || b == 0x7f || b == b'\\') {
+        return Err(FetchError::InvalidUrl(url.to_string()));
+    }
+
+    Ok(ParsedUrl {
+        scheme,
+        host,
+        port,
+        host_header,
+        target,
+    })
+}
+
+fn split_authority(authority: &str, scheme: &str, url: &str) -> Result<(String, u16), FetchError> {
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    if let Some(inner) = authority.strip_prefix('[') {
+        let end = inner
+            .find(']')
+            .ok_or_else(|| FetchError::InvalidUrl(url.to_string()))?;
+        let host = inner[..end].to_string();
+        let remainder = &inner[end + 1..];
+        let port = if remainder.is_empty() {
+            default_port
+        } else {
+            let p = remainder
+                .strip_prefix(':')
+                .ok_or_else(|| FetchError::InvalidUrl(url.to_string()))?;
+            p.parse::<u16>()
+                .map_err(|_| FetchError::InvalidUrl(url.to_string()))?
+        };
+        return Ok((host, port));
+    }
+    match authority.rsplit_once(':') {
+        Some((host, port)) => {
+            let port = port
+                .parse::<u16>()
+                .map_err(|_| FetchError::InvalidUrl(url.to_string()))?;
+            Ok((host.to_string(), port))
+        }
+        None => Ok((authority.to_string(), default_port)),
+    }
+}
+
+fn validate_host(host: &str, url: &str) -> Result<(), FetchError> {
+    let valid = !host.is_empty()
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':' | b'%'));
+    if valid {
+        Ok(())
+    } else {
+        Err(FetchError::InvalidUrl(url.to_string()))
+    }
+}
+
+/// Build the GET request for a parsed URL.
+pub fn build_request(url: &ParsedUrl) -> Result<Request, FetchError> {
+    let mut request = Request::new(Method::Get, url.target.clone(), Vec::new());
+    request.headers.append("Host", url.host_header.clone());
+    request.headers.append("User-Agent", USER_AGENT);
+    request.headers.append("Connection", "close");
+    Ok(request)
+}
+
+/// Resolve a redirect `Location` against the current URL.
+///
+/// Handles absolute URLs, scheme-relative (`//host/x`), absolute-path (`/x`),
+/// relative-path (`a/../b`), query-only (`?q=1`) and fragment-only (`#f`)
+/// references. Path dot-segments are normalized.
+pub fn resolve_location(base: &str, location: &str) -> Result<String, FetchError> {
+    let base_parsed = parse_url(base)?;
+    let location = location.trim();
+    if location.is_empty() {
+        return Ok(strip_fragment(base).to_string());
+    }
+    let lower = location.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        // Validate the absolute target now rather than failing later.
+        parse_url(location)?;
+        return Ok(location.to_string());
+    }
+    let scheme = base_parsed.scheme.clone();
+    let authority = format!(
+        "{}://{}{}",
+        scheme,
+        // Render the authority with brackets for IPv6, matching parse_url.
+        if base_parsed.host.contains(':') {
+            format!("[{}]", base_parsed.host)
+        } else {
+            base_parsed.host.clone()
+        },
+        if (scheme == "http" && base_parsed.port == 80)
+            || (scheme == "https" && base_parsed.port == 443)
+        {
+            String::new()
+        } else {
+            format!(":{}", base_parsed.port)
+        }
+    );
+    if let Some(rest) = location.strip_prefix("//") {
+        return Ok(format!("{scheme}://{rest}"));
+    }
+    if let Some(rest) = location.strip_prefix('#') {
+        let _ = rest;
+        return Ok(format!("{}#{rest}", strip_fragment(base)));
+    }
+    if location.starts_with('/') {
+        return Ok(format!("{authority}{location}"));
+    }
+    if location.starts_with('?') {
+        let path = strip_fragment(base);
+        let path = path.split('?').next().unwrap_or(path);
+        return Ok(format!("{path}{location}"));
+    }
+
+    // Relative path: resolve against the base directory.
+    let base_no_fragment = strip_fragment(base);
+    let base_path = base_no_fragment
+        .split_once("://")
+        .and_then(|(_, rest)| rest.find('/').map(|i| &rest[i..]))
+        .unwrap_or("/");
+    let dir = match base_path.rfind('/') {
+        Some(0) | None => "/",
+        Some(i) => &base_path[..i + 1],
+    };
+    let combined = format!("{dir}{location}");
+    let normalized = normalize_path(&combined);
+    Ok(format!("{authority}{normalized}"))
+}
+
+fn strip_fragment(url: &str) -> &str {
+    url.split('#').next().unwrap_or(url)
+}
+
+fn normalize_path(path: &str) -> String {
+    let (path_part, query) = match path.split_once('?') {
+        Some((p, q)) => (p, format!("?{q}")),
+        None => (path, String::new()),
+    };
+    let trailing_slash = path_part.ends_with('/');
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in path_part.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            other => segments.push(other),
+        }
+    }
+    let mut out = format!("/{}", segments.join("/"));
+    if trailing_slash && !segments.is_empty() && !out.ends_with('/') {
+        out.push('/');
+    }
+    out.push_str(&query);
+    out
+}
+
+/// Apply the redirect limit and resolve one hop. Pure and directly testable.
+pub fn next_redirect(
+    current: &str,
+    location: &str,
+    redirects: usize,
+    limit: usize,
+) -> Result<String, FetchError> {
+    if redirects >= limit {
+        return Err(FetchError::RedirectLimit(limit));
+    }
+    resolve_location(current, location)
+}
+
+/// `true` for status codes that carry a `Location` the client should follow.
+pub fn is_redirect(status: u16) -> bool {
+    matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
+/// Build a rustls client using the audited `ring` provider and the Mozilla
+/// root bundle from `webpki-roots`. No wall clock or OS trust store is read.
+pub fn tls_config() -> Result<Arc<ClientConfig>, FetchError> {
+    static CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+    if let Some(config) = CONFIG.get() {
+        return Ok(Arc::clone(config));
+    }
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    if roots.is_empty() {
+        return Err(FetchError::Tls("no trusted root certificates".to_string()));
+    }
+    let config = ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let config = Arc::new(config);
+    let _ = CONFIG.set(Arc::clone(&config));
+    Ok(config)
+}
+
+/// Validate and convert a host to an owned rustls server name (DNS or IP).
+pub fn server_name(host: &str) -> Result<ServerName<'static>, FetchError> {
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    if bare.is_empty() {
+        return Err(FetchError::Tls("empty server name".to_string()));
+    }
+    ServerName::try_from(bare.to_string())
+        .map_err(|_| FetchError::Tls(format!("invalid server name {bare:?}")))
+}
+
+/// Choose the initial URL according to the HTTPS-first policy. Pure.
+pub fn choose_initial_url(url: &str, mode: HttpsFirstMode) -> Result<String, FetchError> {
+    parse_url(url)?; // reject unsupported schemes before deciding
+    match https_first::decide(mode, url, Attempt::Initial).action {
+        UpgradeAction::Https => Ok(https_first::rewrite_to_https(url).unwrap_or_else(|| {
+            // An explicit https URL is already correct; rewrite_to_https only
+            // returns None for non-http schemes, which parse_url rejected.
+            url.to_string()
+        })),
+        UpgradeAction::Http | UpgradeAction::Unchanged => Ok(url.to_string()),
+        UpgradeAction::FailClosed => Err(FetchError::Tls(
+            "HTTPS required by policy; no fallback".to_string(),
+        )),
+    }
+}
+
+fn is_connect_failure(error: &FetchError) -> bool {
+    matches!(error, FetchError::Io(_) | FetchError::Tls(_))
+}
+
+fn fallback_url(url: &str, mode: HttpsFirstMode) -> Option<String> {
+    match https_first::decide(mode, url, Attempt::ConnectFailed).action {
+        UpgradeAction::Http => Some(url.to_string()),
+        _ => None,
+    }
+}
+
+/// Clock source for a [`FetchSession`].
+///
+/// Every cache-freshness and cookie-expiry decision goes through this type.
+/// [`SessionClock::Fixed`] is used by deterministic tests and never touches
+/// the wall clock; [`SessionClock::System`] is the default for real fetching.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionClock {
+    /// Read the system clock at each request (default, for real navigation).
+    System,
+    /// A caller-supplied time, reused for every request until changed.
+    Fixed(SystemTime),
+}
+
+impl SessionClock {
+    /// Resolve the current time according to this clock source.
+    pub fn now(self) -> SystemTime {
+        match self {
+            SessionClock::System => SystemTime::now(),
+            SessionClock::Fixed(time) => time,
+        }
+    }
+}
+
+/// A deterministic transport hook for [`FetchSession`].
+///
+/// It is called once per network hop with the fully built request (including
+/// conditional validators and the `Cookie` header) and returns that hop's
+/// response. Tests use this to avoid sockets and to inspect the exact wire
+/// headers; the default transport uses TCP/rustls.
+pub type FetchTransport = dyn FnMut(&ParsedUrl, &Request) -> Result<Response, FetchError> + 'static;
+
+/// A stateful navigation session: a private HTTP cache plus an RFC 6265
+/// cookie jar, shared by all fetches made through this instance.
+///
+/// The session owns:
+///
+/// * an [`HttpCache`] keyed by GET + URL (fragments excluded), used to serve
+///   fresh hits without a request and to revalidate stale entries;
+/// * a [`CookieJar`] populated from `Set-Cookie` and consulted for every
+///   outgoing request (including redirect hops);
+/// * an HTTPS-first [`HttpsFirstMode`] and a redirect limit;
+/// * an injected [`SessionClock`] so all time decisions are deterministic.
+pub struct FetchSession {
+    cache: HttpCache,
+    cookies: CookieJar,
+    mode: HttpsFirstMode,
+    clock: SessionClock,
+    redirect_limit: usize,
+    transport: Option<Box<FetchTransport>>,
+}
+
+impl std::fmt::Debug for FetchSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FetchSession")
+            .field("cache", &self.cache)
+            .field("cookies", &self.cookies)
+            .field("mode", &self.mode)
+            .field("clock", &self.clock)
+            .field("redirect_limit", &self.redirect_limit)
+            .field("transport", &self.transport.as_ref().map(|_| "<injected>"))
+            .finish()
+    }
+}
+
+impl Default for FetchSession {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FetchSession {
+    /// A session with default HTTPS-first (`Optional`) policy and the system
+    /// clock. No cache entries and no cookies.
+    pub fn new() -> Self {
+        Self::with_mode(HttpsFirstMode::Optional)
+    }
+
+    /// A session with an explicit HTTPS-first policy mode.
+    pub fn with_mode(mode: HttpsFirstMode) -> Self {
+        FetchSession {
+            cache: HttpCache::new(),
+            cookies: CookieJar::new(),
+            mode,
+            clock: SessionClock::System,
+            redirect_limit: DEFAULT_REDIRECT_LIMIT,
+            transport: None,
+        }
+    }
+
+    /// A session whose time is pinned to `now` (deterministic tests).
+    pub fn with_now(now: SystemTime) -> Self {
+        let mut session = Self::new();
+        session.clock = SessionClock::Fixed(now);
+        session
+    }
+
+    /// Pin (or advance) the session time. Subsequent requests use `now` for
+    /// freshness and cookie expiry instead of the wall clock.
+    pub fn set_now(&mut self, now: SystemTime) -> &mut Self {
+        self.clock = SessionClock::Fixed(now);
+        self
+    }
+
+    /// The clock currently used by this session.
+    pub fn now(&self) -> SystemTime {
+        self.clock.now()
+    }
+
+    /// Set the HTTPS-first policy mode.
+    pub fn set_mode(&mut self, mode: HttpsFirstMode) -> &mut Self {
+        self.mode = mode;
+        self
+    }
+
+    /// The HTTPS-first policy mode of this session.
+    pub fn mode(&self) -> HttpsFirstMode {
+        self.mode
+    }
+
+    /// Set the maximum number of redirects followed per fetch.
+    pub fn set_redirect_limit(&mut self, limit: usize) -> &mut Self {
+        self.redirect_limit = limit;
+        self
+    }
+
+    /// The redirect limit of this session.
+    pub fn redirect_limit(&self) -> usize {
+        self.redirect_limit
+    }
+
+    /// Replace the network transport (used by deterministic tests).
+    pub fn with_transport<F>(mut self, transport: F) -> Self
+    where
+        F: FnMut(&ParsedUrl, &Request) -> Result<Response, FetchError> + 'static,
+    {
+        self.transport = Some(Box::new(transport));
+        self
+    }
+
+    /// The session's HTTP cache.
+    pub fn cache(&self) -> &HttpCache {
+        &self.cache
+    }
+
+    /// Mutable access to the session's HTTP cache (for test setup).
+    pub fn cache_mut(&mut self) -> &mut HttpCache {
+        &mut self.cache
+    }
+
+    /// The session's cookie jar.
+    pub fn cookie_jar(&self) -> &CookieJar {
+        &self.cookies
+    }
+
+    /// Mutable access to the session's cookie jar (for test setup).
+    pub fn cookie_jar_mut(&mut self) -> &mut CookieJar {
+        &mut self.cookies
+    }
+
+    /// Fetch `url` using this session's cache, cookies and HTTPS-first policy.
+    ///
+    /// Fresh cache entries are served without a request. Stale entries are
+    /// revalidated with conditional headers and `304` responses are merged
+    /// with the stored body. `Set-Cookie` values from every response are
+    /// stored, and matching `Cookie` headers are attached to every request.
+    pub fn fetch(&mut self, url: &str) -> Result<FetchResponse, FetchError> {
+        // Validate the user-supplied URL up front so unsupported schemes fail
+        // before any connection (or transport call) is attempted.
+        let original = parse_url(url)?;
+        let initial = choose_initial_url(url, self.mode)?;
+        let upgraded = initial != url;
+        let mut current = initial;
+        let mut redirects = 0usize;
+        let mut fallback_used = false;
+
+        loop {
+            let parsed = parse_url(&current)?;
+            let now = self.clock.now();
+            let key = cache_key(&current);
+            let decision = lookup(self.cache.get(&key), now);
+
+            let response = match decision {
+                Lookup::Hit => {
+                    let stored = self
+                        .cache
+                        .get(&key)
+                        .expect("a cache hit always has a stored entry");
+                    stored_to_response(stored)
+                }
+                Lookup::Miss | Lookup::Revalidate | Lookup::StaleAllowed => {
+                    let mut request = build_request(&parsed)?;
+                    if decision != Lookup::Miss {
+                        if let Some(stored) = self.cache.get(&key) {
+                            apply_conditional_headers(&mut request, &stored.validators());
+                        }
+                    }
+                    if let Some(cookie) = self.cookie_header_for(&parsed, now) {
+                        request.headers.insert("Cookie", cookie);
+                    }
+
+                    let network = match self.send(&parsed, &request) {
+                        Ok(response) => response,
+                        Err(error)
+                            if upgraded
+                                && !fallback_used
+                                && original.scheme == "http"
+                                && is_connect_failure(&error) =>
+                        {
+                            match fallback_url(url, self.mode) {
+                                Some(fallback) => {
+                                    fallback_used = true;
+                                    current = fallback;
+                                    continue;
+                                }
+                                None => return Err(error),
+                            }
+                        }
+                        Err(error) => return Err(error),
+                    };
+
+                    self.store_cookies(&parsed, &network, now);
+                    match decision {
+                        Lookup::Miss => {
+                            self.cache.insert(key.clone(), &network, now);
+                            network
+                        }
+                        _ => match self.cache.revalidate(&key, &network, now) {
+                            Some(result) => result.response,
+                            None => {
+                                // Defensive: the entry vanished between lookup
+                                // and revalidation. Treat this as a plain miss
+                                // instead of dropping the response.
+                                self.cache.insert(key.clone(), &network, now);
+                                network
+                            }
+                        },
+                    }
+                }
+            };
+
+            if is_redirect(response.status) {
+                if let Some((_, location)) = response
+                    .headers
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case("location"))
+                {
+                    current = next_redirect(&current, location, redirects, self.redirect_limit)?;
+                    redirects += 1;
+                    // Redirect targets are authoritative: never re-apply the
+                    // HTTPS-first upgrade policy to them.
+                    fallback_used = true;
+                    continue;
+                }
+            }
+
+            let headers = response
+                .headers
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect();
+            return Ok(FetchResponse {
+                status: response.status,
+                headers,
+                body: response.body,
+                final_url: current,
+            });
+        }
+    }
+
+    fn send(&mut self, url: &ParsedUrl, request: &Request) -> Result<Response, FetchError> {
+        match self.transport.as_mut() {
+            Some(transport) => transport(url, request),
+            None => send_request(url, request),
+        }
+    }
+
+    fn cookie_header_for(&self, url: &ParsedUrl, now: SystemTime) -> Option<String> {
+        self.cookies.cookie_header(
+            url.scheme == "https",
+            &url.host,
+            request_path(&url.target),
+            now,
+        )
+    }
+
+    fn store_cookies(&mut self, url: &ParsedUrl, response: &Response, now: SystemTime) {
+        let secure_context = url.scheme == "https";
+        for value in response.headers.get_all("set-cookie") {
+            // RFC 6265 §5.2: a malformed Set-Cookie is ignored wholesale.
+            let _ = self.cookies.store_set_cookie(
+                &url.host,
+                request_path(&url.target),
+                secure_context,
+                value,
+                now,
+            );
+        }
+    }
+}
+
+/// The path portion of an origin-form request target (query excluded).
+fn request_path(target: &str) -> &str {
+    let path = target.split('?').next().unwrap_or(target);
+    if path.is_empty() {
+        "/"
+    } else {
+        path
+    }
+}
+
+/// A cache key for a GET navigation. Fragment is not part of the request.
+fn cache_key(url: &str) -> CacheKey {
+    CacheKey::new(&Method::Get, strip_fragment(url))
+}
+
+/// Rebuild a response from a stored cache entry (for a fresh hit).
+fn stored_to_response(stored: &StoredResponse) -> Response {
+    Response {
+        version: HttpVersion::Http11,
+        status: stored.status,
+        reason: reason_phrase(stored.status).to_string(),
+        headers: stored.headers.clone(),
+        body: stored.body.clone(),
+        trailers: Headers::new(),
+    }
+}
+
+/// Fetch `url` with the default HTTPS-first (`Optional`) policy.
+///
+/// Remote `http://` URLs are attempted over HTTPS first and fall back to HTTP
+/// only on a connection/handshake failure; loopback and explicit `https://`
+/// URLs are used as given. Redirects are followed with a fixed limit. Each
+/// call uses a fresh [`FetchSession`], so no state leaks between calls.
+pub fn fetch_url(url: &str) -> Result<FetchResponse, FetchError> {
+    FetchSession::new().fetch(url)
+}
+
+/// Like [`fetch_url`], with an explicit HTTPS-first policy mode.
+pub fn fetch_url_with_mode(url: &str, mode: HttpsFirstMode) -> Result<FetchResponse, FetchError> {
+    FetchSession::with_mode(mode).fetch(url)
+}
+
+/// Fetch `url` with an existing [`FetchSession`] (free-function form of
+/// [`FetchSession::fetch`]).
+pub fn fetch_url_in_session(
+    session: &mut FetchSession,
+    url: &str,
+) -> Result<FetchResponse, FetchError> {
+    session.fetch(url)
+}
+
+fn send_request(url: &ParsedUrl, request: &Request) -> Result<Response, FetchError> {
+    let wire = request
+        .to_bytes()
+        .map_err(|e| FetchError::Http(e.to_string()))?;
+    if url.scheme == "https" {
+        let name = server_name(&url.host)?;
+        let config = tls_config()?;
+        let socket = connect_tcp(url)?;
+        let mut tls = StreamOwned::new(
+            ClientConnection::new(config, name).map_err(|e| FetchError::Tls(e.to_string()))?,
+            socket,
+        );
+        tls.write_all(&wire)?;
+        read_response_from(&mut tls)
+    } else {
+        let mut socket = connect_tcp(url)?;
+        socket.write_all(&wire)?;
+        read_response_from(&mut socket)
+    }
+}
+
+fn connect_tcp(url: &ParsedUrl) -> Result<TcpStream, FetchError> {
+    let addrs: Vec<_> = (url.host.as_str(), url.port).to_socket_addrs()?.collect();
+    let mut last_error = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
+            Ok(stream) => {
+                stream.set_read_timeout(Some(IO_TIMEOUT))?;
+                stream.set_write_timeout(Some(IO_TIMEOUT))?;
+                return Ok(stream);
+            }
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(FetchError::Io(last_error.unwrap_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "no address to connect to")
+    })))
+}
+
+/// Assemble one response from any `Read`, using the same framing logic and
+/// parser as the connection layer. Works for plain TCP and TLS streams.
+fn read_response_from<R: Read>(reader: &mut R) -> Result<Response, FetchError> {
+    let mut buf: Vec<u8> = Vec::with_capacity(8 * 1024);
+    let mut chunk = [0u8; 8 * 1024];
+    loop {
+        if buf.len() > connection::MAX_MESSAGE {
+            return Err(FetchError::Http(format!(
+                "message exceeded the {}-byte limit",
+                connection::MAX_MESSAGE
+            )));
+        }
+        match http::message_completeness(&buf, MessageKind::Response)
+            .map_err(|e| FetchError::Http(e.to_string()))?
+        {
+            Completeness::Complete(n) => {
+                return Ok(
+                    http::parse_response(&buf[..n]).map_err(|e| FetchError::Http(e.to_string()))?
+                );
+            }
+            Completeness::NeedsEof | Completeness::Incomplete => {}
+        }
+        if !buf.windows(4).any(|w| w == b"\r\n\r\n") && buf.len() > connection::MAX_HEAD {
+            return Err(FetchError::Http(format!(
+                "head exceeded the {}-byte limit",
+                connection::MAX_HEAD
+            )));
+        }
+        let n = reader.read(&mut chunk)?;
+        if n == 0 {
+            return match http::message_completeness(&buf, MessageKind::Response)
+                .map_err(|e| FetchError::Http(e.to_string()))?
+            {
+                Completeness::Complete(n) => {
+                    Ok(http::parse_response(&buf[..n])
+                        .map_err(|e| FetchError::Http(e.to_string()))?)
+                }
+                Completeness::NeedsEof => {
+                    Ok(http::parse_response(&buf).map_err(|e| FetchError::Http(e.to_string()))?)
+                }
+                Completeness::Incomplete => Err(FetchError::Http(
+                    "connection closed mid-message".to_string(),
+                )),
+            };
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+}
+
+#[cfg(test)]
+mod session_tests;
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    use super::*;
+    use crate::https_first::HttpsFirstMode;
+
+    #[test]
+    fn parses_http_url_with_default_port() {
+        let url = parse_url("http://example.com/a").unwrap();
+        assert_eq!(url.scheme, "http");
+        assert_eq!(url.host, "example.com");
+        assert_eq!(url.port, 80);
+        assert_eq!(url.host_header, "example.com");
+        assert_eq!(url.target, "/a");
+    }
+
+    #[test]
+    fn parses_https_url_with_explicit_port() {
+        let url = parse_url("https://example.test:8443/x").unwrap();
+        assert_eq!(url.scheme, "https");
+        assert_eq!(url.port, 8443);
+        assert_eq!(url.host_header, "example.test:8443");
+    }
+
+    #[test]
+    fn parses_query_and_strips_fragment() {
+        let url = parse_url("https://example.test/p?q=1#frag").unwrap();
+        assert_eq!(url.target, "/p?q=1");
+        assert_eq!(url.host_header, "example.test");
+        assert_eq!(
+            parse_url("http://example.test?q=1").unwrap().target,
+            "/?q=1"
+        );
+    }
+
+    #[test]
+    fn parses_userinfo_and_ipv6_authority() {
+        let url = parse_url("http://user:pass@[::1]:8080/a").unwrap();
+        assert_eq!(url.host, "::1");
+        assert_eq!(url.port, 8080);
+        assert_eq!(url.host_header, "[::1]:8080");
+    }
+
+    #[test]
+    fn scheme_is_case_insensitive() {
+        let url = parse_url("HTTP://Example.COM/A").unwrap();
+        assert_eq!(url.scheme, "http");
+        assert_eq!(url.host, "Example.COM");
+    }
+
+    #[test]
+    fn rejects_unsupported_and_missing_schemes() {
+        assert!(matches!(
+            parse_url("ftp://example.com/a"),
+            Err(FetchError::UnsupportedScheme(_))
+        ));
+        assert!(matches!(
+            parse_url("example.com/a"),
+            Err(FetchError::InvalidUrl(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_malformed_authorities() {
+        for raw in [
+            "http:///path",
+            "http://host:99999/",
+            "http://host:abc/",
+            "http://bad host/",
+            "http://host\r\nX: y/",
+            "http://[::1/",
+        ] {
+            assert!(parse_url(raw).is_err(), "expected rejection: {raw:?}");
+        }
+    }
+
+    #[test]
+    fn builds_get_request_with_required_headers() {
+        let url = parse_url("http://example.test/a?q=1").unwrap();
+        let req = build_request(&url).unwrap();
+        assert_eq!(req.method, Method::Get);
+        assert_eq!(req.target, "/a?q=1");
+        assert_eq!(req.headers.get("host"), Some("example.test"));
+        assert_eq!(req.headers.get("user-agent"), Some(USER_AGENT));
+        assert_eq!(req.headers.get("connection"), Some("close"));
+    }
+
+    #[test]
+    fn host_header_omits_default_port_only() {
+        assert_eq!(
+            parse_url("https://a.test:443/x").unwrap().host_header,
+            "a.test"
+        );
+        assert_eq!(
+            parse_url("http://a.test:80/x").unwrap().host_header,
+            "a.test"
+        );
+        assert_eq!(
+            parse_url("http://a.test:81/x").unwrap().host_header,
+            "a.test:81"
+        );
+    }
+
+    #[test]
+    fn resolves_absolute_and_scheme_relative_locations() {
+        let base = "https://example.test/a/b/c?x=1#f";
+        assert_eq!(
+            resolve_location(base, "http://other.test/z").unwrap(),
+            "http://other.test/z"
+        );
+        assert_eq!(
+            resolve_location(base, "//other.test/z").unwrap(),
+            "https://other.test/z"
+        );
+    }
+
+    #[test]
+    fn resolves_absolute_path_query_and_fragment_locations() {
+        let base = "https://example.test/a/b/c?x=1#f";
+        assert_eq!(
+            resolve_location(base, "/z?y=2").unwrap(),
+            "https://example.test/z?y=2"
+        );
+        assert_eq!(
+            resolve_location(base, "?y=2").unwrap(),
+            "https://example.test/a/b/c?y=2"
+        );
+        assert_eq!(
+            resolve_location(base, "#g").unwrap(),
+            "https://example.test/a/b/c?x=1#g"
+        );
+        assert_eq!(
+            resolve_location(base, "").unwrap(),
+            "https://example.test/a/b/c?x=1"
+        );
+    }
+
+    #[test]
+    fn resolves_relative_paths_with_dot_segments() {
+        let base = "http://example.test/a/b/c?x=1#f";
+        assert_eq!(
+            resolve_location(base, "d").unwrap(),
+            "http://example.test/a/b/d"
+        );
+        assert_eq!(
+            resolve_location(base, "../d").unwrap(),
+            "http://example.test/a/d"
+        );
+        assert_eq!(
+            resolve_location(base, "./d/../e").unwrap(),
+            "http://example.test/a/b/e"
+        );
+    }
+
+    #[test]
+    fn redirect_limit_is_enforced_before_resolution() {
+        let err = next_redirect("http://a.test/x", "/y", 10, 10).unwrap_err();
+        assert!(matches!(err, FetchError::RedirectLimit(10)));
+        assert_eq!(
+            next_redirect("http://a.test/x", "/y", 9, 10).unwrap(),
+            "http://a.test/y"
+        );
+    }
+
+    #[test]
+    fn redirect_status_set_is_exact() {
+        for code in [301, 302, 303, 307, 308] {
+            assert!(is_redirect(code));
+        }
+        for code in [200, 204, 304, 400, 500] {
+            assert!(!is_redirect(code));
+        }
+    }
+
+    #[test]
+    fn tls_config_loads_webpki_roots() {
+        let config = tls_config().expect("TLS config must build");
+        // The config is cached; repeated calls return the same audited setup.
+        assert!(Arc::ptr_eq(&config, &tls_config().unwrap()));
+        assert!(config.alpn_protocols.is_empty());
+    }
+
+    #[test]
+    fn server_name_accepts_dns_and_ip_literals() {
+        assert!(server_name("example.test").is_ok());
+        assert!(server_name("::1").is_ok());
+        assert!(server_name("[::1]").is_ok());
+        assert!(server_name("127.0.0.1").is_ok());
+    }
+
+    #[test]
+    fn server_name_rejects_invalid_hosts() {
+        assert!(server_name("").is_err());
+        assert!(server_name("bad host").is_err());
+        assert!(server_name("bad\nname").is_err());
+    }
+
+    #[test]
+    fn https_first_policy_upgrades_remote_and_exempts_loopback() {
+        assert_eq!(
+            choose_initial_url("http://example.test/a", HttpsFirstMode::Optional).unwrap(),
+            "https://example.test/a"
+        );
+        assert_eq!(
+            choose_initial_url("http://127.0.0.1/a", HttpsFirstMode::Optional).unwrap(),
+            "http://127.0.0.1/a"
+        );
+        assert_eq!(
+            choose_initial_url("http://example.test/a", HttpsFirstMode::Disabled).unwrap(),
+            "http://example.test/a"
+        );
+        assert!(matches!(
+            choose_initial_url("http://example.test/a", HttpsFirstMode::Always),
+            Ok(ref u) if u == "https://example.test/a"
+        ));
+    }
+
+    #[test]
+    fn error_display_is_informative() {
+        assert!(FetchError::UnsupportedScheme("ftp".into())
+            .to_string()
+            .contains("ftp"));
+        assert!(FetchError::RedirectLimit(7)
+            .to_string()
+            .contains("redirect limit"));
+    }
+
+    fn serve_once(response: &'static [u8]) -> (String, thread::JoinHandle<Vec<u8>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut received = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !received.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut buf).expect("server read");
+                if n == 0 {
+                    break;
+                }
+                received.extend_from_slice(&buf[..n]);
+            }
+            stream.write_all(response).expect("server write");
+            stream.flush().ok();
+            received
+        });
+        (format!("http://{addr}/page"), server)
+    }
+
+    #[test]
+    fn fetches_from_loopback_http_server() {
+        let (url, server) = serve_once(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 12\r\n\r\n<h1>Hi!</h1>",
+        );
+        let result = fetch_url(&url).expect("fetch loopback");
+        assert_eq!(result.status, 200);
+        assert_eq!(result.headers[0].0, "Content-Type");
+        assert_eq!(result.body, b"<h1>Hi!</h1>");
+        assert_eq!(result.final_url, url);
+
+        let request = server.join().expect("server thread");
+        assert!(request.starts_with(b"GET /page HTTP/1.1\r\n"));
+        assert!(request
+            .windows(b"Connection: close\r\n".len())
+            .any(|w| w == b"Connection: close\r\n"));
+    }
+
+    #[test]
+    fn follows_relative_redirect_from_loopback_server() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let server = thread::spawn(move || {
+            let (mut first, _) = listener.accept().expect("accept first");
+            let mut buf = [0u8; 1024];
+            let _ = first.read(&mut buf).expect("read first");
+            first
+                .write_all(b"HTTP/1.1 302 Found\r\nLocation: /second\r\nContent-Length: 0\r\n\r\n")
+                .expect("write redirect");
+            first.flush().ok();
+            let (mut second, _) = listener.accept().expect("accept second");
+            let mut req = Vec::new();
+            loop {
+                let n = second.read(&mut buf).expect("read second");
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&buf[..n]);
+                if req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            second
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndone")
+                .expect("write final");
+            second.flush().ok();
+            req
+        });
+        let url = format!("http://{addr}/first");
+        let result = fetch_url(&url).expect("fetch with redirect");
+        assert_eq!(result.status, 200);
+        assert_eq!(result.body, b"done");
+        assert_eq!(result.final_url, format!("http://{addr}/second"));
+        let request = server.join().expect("server thread");
+        assert!(request.starts_with(b"GET /second HTTP/1.1\r\n"));
+    }
+
+    #[test]
+    #[ignore = "requires live internet access"]
+    fn fetches_example_https_page() {
+        let response = fetch_url("https://example.com/").expect("live HTTPS fetch");
+        assert_eq!(response.status, 200);
+        assert!(!response.body.is_empty());
+    }
+}

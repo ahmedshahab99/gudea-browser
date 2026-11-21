@@ -107,8 +107,9 @@
 //! * **Comment states**: `MarkupDeclarationOpen` (comment branch),
 //!   `CommentStart`, `CommentStartDash`, `Comment`, `CommentEndDash`,
 //!   `CommentEnd`, `CommentEndBang`, `BogusComment` — Implemented and
-//!   tested, including `-->` and `--!>` termination, `<!-->`/`<!--->`
-//!   abrupt closing, and EOF recovery (the comment is emitted complete).
+//!   tested, including `-->` and `--!>` termination (the latter records an
+//!   incorrectly-closed-comment error), `<!-->`/`<!--->` abrupt closing, and
+//!   EOF recovery (the comment is emitted complete).
 //! * **Doctype states**: `MarkupDeclarationOpen` (doctype branch),
 //!   `Doctype`, `BeforeDoctypeName`, `DoctypeName`, `AfterDoctypeName`,
 //!   `BeforeDoctypePublicIdentifier`, `DoctypePublicIdentifier` (both quote
@@ -1222,6 +1223,9 @@ impl<'a> Tokenizer<'a> {
 
                 State::CommentEndBang => match self.peek() {
                     Some('>') => {
+                        // `--!>` closes the comment but is a parse error
+                        // ("incorrectly-closed-comment" in the spec).
+                        self.error(self.pos, "incorrectly closed comment (`--!>`)");
                         self.bump();
                         self.state = State::Data;
                         return self.emit_comment();

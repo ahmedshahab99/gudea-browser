@@ -23,7 +23,7 @@
 use std::io;
 use std::path::Path;
 
-use crate::codec::{Dec, enc_str, enc_u64};
+use crate::codec::{enc_str, enc_u64, Dec};
 use crate::kv::{KvEngine, KvStore};
 use crate::memory::MemoryKv;
 
@@ -172,9 +172,7 @@ impl<S: KvStore> Bookmarks<S> {
         if id == self.root_id {
             return Err(invalid("cannot move the root folder"));
         }
-        let mut node = self
-            .get(id)
-            .ok_or_else(|| invalid("node does not exist"))?;
+        let mut node = self.get(id).ok_or_else(|| invalid("node does not exist"))?;
         self.require_folder(new_parent)?;
         if new_parent == id {
             return Err(invalid("move would create a cycle"));
@@ -196,9 +194,7 @@ impl<S: KvStore> Bookmarks<S> {
 
     /// Rename a node (root included).
     pub fn rename(&mut self, id: u64, title: &str) -> io::Result<()> {
-        let mut node = self
-            .get(id)
-            .ok_or_else(|| invalid("node does not exist"))?;
+        let mut node = self.get(id).ok_or_else(|| invalid("node does not exist"))?;
         node.title = title.to_string();
         self.store.put(&id_key(id), &encode_node(&node))?;
         Ok(())

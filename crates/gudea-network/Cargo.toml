@@ -1,9 +1,13 @@
 [package]
 name = "gudea-network"
-description = "GUDEA Networking — HTTP messaging, cookies (RFC 6265), caching, connections; std-only for this milestone."
+description = "GUDEA Networking — HTTP messaging, cookies (RFC 6265), caching, connections, and audited-TLS fetching."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+# TLS is deliberately *not* hand-rolled: rustls is an audited, memory-safe
+# TLS implementation, and webpki-roots supplies the Mozilla CA bundle.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+webpki-roots = "0.26"

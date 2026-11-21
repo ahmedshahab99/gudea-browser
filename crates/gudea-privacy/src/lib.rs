@@ -23,8 +23,16 @@
 //! 3. Plain blocking rule → **Block**.
 //! 4. No match → **Allow**.
 //!
+//! The same engine decides element hiding via
+//! [`matcher::RuleSet::check_element`]: *Block* means "hide the element",
+//! *Allow* means "leave it visible". Element rules are never considered by
+//! the network matcher.
+//!
 //! ## Modules
 //!
+//! * [`element`] — `##` / `#@#` cosmetic filters: compound and complex
+//!   selectors (descendant / child combinators), element description and
+//!   matching.
 //! * [`rules`] — the filter-rule subset and parser with per-rule error
 //!   reporting (malformed rules are dropped *with a reason*, never silently
 //!   and never by panicking).
@@ -45,16 +53,22 @@
 //! ### Implemented and tested
 //!
 //! * Filter-rule subset parsing: plain substrings, `||domain^` domain anchors
-//!   (with subdomains), `||domain/path`, `|start|` / `end|` anchors, `*`
-//!   wildcards, `^` separators, `@@` exceptions, `$` options (resource-type
-//!   lists incl. `~type` negation, `third-party` / `~third-party`,
-//!   `domain=a|b|~c`, `important`), `!` comments and `[metadata]` headers.
+//!   (with subdomains), `||domain/path`, `|start|` / `end|` anchors (exact URL
+//!   matching), `*` wildcards, `^` boundary/separator matching, `@@`
+//!   exceptions, `$` options (resource-type lists incl. `~type` negation,
+//!   `third-party` / `~third-party`, `domain=a|b|~c`, `~domain=a|b`,
+//!   `important`), `!` comments and `[metadata]` headers.
 //! * Per-rule parse-error reporting (line, text, reason).
 //! * Request matching and the precedence decision engine, incl. matched-rule
 //!   reporting (`matching_rules`, `Decision::matched_rule`).
 //! * Third-party classification via the registrable-domain approximation.
 //! * Resource-type inference from URL extension / `Accept` hints.
 //! * Fingerprint header normalization (policy data + deterministic function).
+//! * Element hiding: `##` / `#@#` rules with `#id`, `.class`, tag, `*` and
+//!   compound selectors, descendant (` `) and child (`>`) combinators,
+//!   comma-separated selector lists, domain restriction (including
+//!   subdomains), and the same precedence engine as network rules. No DOM is
+//!   touched: the caller supplies a tiny tag/id/classes/ancestors description.
 //!
 //! ### Implemented but not fully tested
 //!
@@ -65,11 +79,12 @@
 //! ### Planned
 //!
 //! * **Full EasyList / uBlock Origin syntax compatibility**: regular-expression
-//!   rules, `##`/`#@#` cosmetic filters, scriptlet injection,
+//!   rules, advanced cosmetic selectors (pseudo-classes, attribute selectors,
+//!   `:has-text`/`:has` and other pseudo-classes), scriptlet injection,
 //!   `replace`/`removeparam`/`redirect` modifiers, `$match-case`, resource
 //!   type aliases beyond the documented set, `$` inside patterns.
-//! * **Element hiding / cosmetic filters** (network-level blocking only for
-//!   now — no DOM element hiding is performed by this crate).
+//! * **DOM integration**: element-hiding decisions are data, not DOM edits;
+//!   wiring them into a real document is future work in the DOM layer.
 //! * **Privacy dashboard UI** (the data is ready: rule ids and matched-rule
 //!   texts are reported on every decision; the UI itself is future work).
 //! * **Per-site settings** (allow/dark-list per site).
@@ -84,7 +99,11 @@
 //!
 //! * None.
 
+// Workspace-wide non-negotiable: standard library only, zero unsafe code.
+#![forbid(unsafe_code)]
+
 pub mod classify;
+pub mod element;
 pub mod fingerprint;
 pub mod matcher;
 pub mod rules;
@@ -92,11 +111,14 @@ pub mod rules;
 pub use classify::{
     infer_resource_type, is_third_party, parse_host, registrable_domain, ResourceType,
 };
+pub use element::{
+    element_rule_matches, matches_selector_chain, parse_element_selector, parse_selector_list,
+    parse_simple_selector, Combinator, Element, ElementSelector, SimpleSelector,
+};
 pub use fingerprint::{
     FingerprintPolicy, NavigatorMaskingHints, COMMON_PROFILE, NAVIGATOR_MASKING_HINTS,
 };
-pub use matcher::{
-    host_matches, Action, Decision, DecisionReason, Request, RuleSet,
+pub use matcher::{host_matches, Action, Decision, DecisionReason, Request, RuleSet};
+pub use rules::{
+    parse_line, parse_rules, ParseOutput, Pattern, Rule, RuleOptions, RuleParseError, Segment,
 };
-pub use rules::{parse_line, parse_rules, ParseOutput, Pattern, Rule, RuleOptions, RuleParseError,
-    Segment};

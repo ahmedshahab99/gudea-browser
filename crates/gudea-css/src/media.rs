@@ -1,0 +1,436 @@
+//! Media query AST and parser for the documented GUDEA subset.
+//!
+//! This module turns the *prelude* of an `@media` rule into a structured
+//! [`MediaQueryList`] AST. It deliberately does **not** evaluate conditions —
+//! evaluation belongs to the style engine (`gudea-engine::media`), which has
+//! the viewport context. The original prelude is still kept verbatim by
+//! [`crate::stylesheet::AtRule`], so stylesheet serialization stays a
+//! fixed point regardless of what this parser understands.
+//!
+//! # Supported grammar (documented subset)
+//!
+//! ```text
+//! query-list   = query ( ',' query )*
+//! query        = [ 'not' | 'only' ] [ media-type ] [ 'and' condition ]*
+//! media-type   = 'all' | 'screen' | 'print' | <ident>
+//! condition    = feature
+//! feature      = '(' <ident> [ ':' value ] ')'
+//! value        = <dimension> | <number> | <percentage> | <ident>
+//! ```
+//!
+//! Feature *names* are not validated here (any ident is accepted); only the
+//! engine interprets the supported names (`min-width`, `max-width`,
+//! `min-height`, `max-height`, `orientation`, `min-resolution`,
+//! `max-resolution`). A feature without a value is a boolean-context feature
+//! and evaluates to `false` in the engine (documented: no device-capability
+//! model). `calc()` and other functional values are rejected.
+//!
+//! Anything that does not fit the grammar produces a [`MediaParseError`] with
+//! a byte offset; the caller records it as a normal [`crate::ParseError`] and
+//! the affected `@media` rule carries `media: None`, which the engine treats
+//! as "does not match" (never as "matches everything").
+//!
+//! # Non-goals
+//!
+//! No `@supports`, no container queries, no `or`/`not` *conditions* (only the
+//! legacy `not`/`only` query modifiers), no `layer`, no range syntax
+//! (`(width > 100px)`), no `calc()`, no full CSS Media Queries Level 4/5
+//! feature set.
+
+use crate::token::{serialize_ident, SpannedToken, Token};
+
+/// A parse error in a media query prelude, with a byte offset into the source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaParseError {
+    pub position: usize,
+    pub message: String,
+}
+
+impl std::fmt::Display for MediaParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "media query error at byte {}: {}",
+            self.position, self.message
+        )
+    }
+}
+
+/// A comma-separated list of media queries (the `@media` prelude).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MediaQueryList {
+    pub queries: Vec<MediaQuery>,
+}
+
+/// One media query: optional modifier, optional media type, optional condition.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MediaQuery {
+    pub modifier: Option<MediaModifier>,
+    pub media_type: Option<MediaType>,
+    pub condition: Option<MediaCondition>,
+}
+
+/// Legacy query modifiers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaModifier {
+    /// `not` inverts the whole query.
+    Not,
+    /// `only` is accepted for legacy reasons and has no effect in GUDEA.
+    Only,
+}
+
+/// A media type. Unknown identifiers are preserved for round-tripping and
+/// evaluate to `false` in the engine (documented).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MediaType {
+    All,
+    Screen,
+    Print,
+    Unknown(String),
+}
+
+/// A media condition. Only `and` is supported in this subset.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MediaCondition {
+    Feature(MediaFeature),
+    And(Box<MediaCondition>, Box<MediaCondition>),
+}
+
+/// A media feature expression: `(name)` or `(name: value)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MediaFeature {
+    pub name: String,
+    /// `None` means boolean context, e.g. `(color)`.
+    pub value: Option<MediaValue>,
+}
+
+/// A feature value. The numeric `repr` is kept so serialization is exact.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MediaValue {
+    /// A number with a unit, e.g. `800px` or `2dppx` (also used for `%`).
+    Dimension {
+        value: f64,
+        repr: String,
+        unit: String,
+    },
+    /// A unitless number, e.g. `(min-resolution: 2)`.
+    Number { value: f64, repr: String },
+    /// An identifier, e.g. `portrait`.
+    Ident(String),
+}
+
+// ---- parsing -------------------------------------------------------------
+
+/// Parse a media query list from tokenizer output.
+pub fn parse_media_query_list(tokens: &[SpannedToken]) -> Result<MediaQueryList, MediaParseError> {
+    let mut p = MediaParser { tokens, pos: 0 };
+    p.skip_ws();
+    let mut queries = Vec::new();
+    if p.peek().is_none() {
+        // An empty prelude is the query `all` (CSS semantics).
+        return Ok(MediaQueryList { queries });
+    }
+    loop {
+        p.skip_ws();
+        queries.push(p.parse_query()?);
+        p.skip_ws();
+        match p.peek() {
+            None => break,
+            Some(t) if matches!(t.token, Token::Comma) => {
+                p.pos += 1;
+                p.skip_ws();
+                if p.peek().is_none() {
+                    return Err(p.error("expected a media query after ','"));
+                }
+            }
+            Some(_) => return Err(p.error("expected ',' between media queries")),
+        }
+    }
+    Ok(MediaQueryList { queries })
+}
+
+/// Convenience: parse a media query list from source text.
+pub fn parse_media_query_list_from_str(input: &str) -> Result<MediaQueryList, MediaParseError> {
+    let r = crate::tokenizer::Tokenizer::tokenize(input);
+    parse_media_query_list(&r.tokens)
+}
+
+struct MediaParser<'a> {
+    tokens: &'a [SpannedToken],
+    pos: usize,
+}
+
+impl<'a> MediaParser<'a> {
+    fn peek(&self) -> Option<&SpannedToken> {
+        self.tokens.get(self.pos)
+    }
+
+    fn pos(&self) -> usize {
+        self.peek()
+            .map(|t| t.start)
+            .or_else(|| self.tokens.last().map(|t| t.end))
+            .unwrap_or(0)
+    }
+
+    fn error(&self, message: impl Into<String>) -> MediaParseError {
+        MediaParseError {
+            position: self.pos(),
+            message: message.into(),
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while matches!(self.peek().map(|t| &t.token), Some(Token::Whitespace)) {
+            self.pos += 1;
+        }
+    }
+
+    fn eat_ident(&mut self, word: &str) -> bool {
+        match self.peek().map(|t| &t.token) {
+            Some(Token::Ident(name)) if name.eq_ignore_ascii_case(word) => {
+                self.pos += 1;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn parse_query(&mut self) -> Result<MediaQuery, MediaParseError> {
+        self.skip_ws();
+        let modifier = if self.eat_ident("not") {
+            Some(MediaModifier::Not)
+        } else if self.eat_ident("only") {
+            Some(MediaModifier::Only)
+        } else {
+            None
+        };
+        self.skip_ws();
+
+        // A media type is an ident that is not the `and` keyword. A feature
+        // starts with `(` and implies the `all` type.
+        let media_type = match self.peek().map(|t| &t.token) {
+            Some(Token::Ident(name)) if !name.eq_ignore_ascii_case("and") => {
+                let name = name.clone();
+                self.pos += 1;
+                self.skip_ws();
+                Some(match name.to_ascii_lowercase().as_str() {
+                    "all" => MediaType::All,
+                    "screen" => MediaType::Screen,
+                    "print" => MediaType::Print,
+                    _ => MediaType::Unknown(name),
+                })
+            }
+            _ => None,
+        };
+
+        let mut condition: Option<MediaCondition> = None;
+        // With no media type a query may start directly with a feature, e.g.
+        // `(min-width: 800px)`. With a type, features must be joined by `and`.
+        self.skip_ws();
+        if media_type.is_none() && matches!(self.peek().map(|t| &t.token), Some(Token::LParen)) {
+            let feature = self.parse_feature()?;
+            condition = Some(MediaCondition::Feature(feature));
+        }
+        loop {
+            self.skip_ws();
+            if !self.eat_ident("and") {
+                break;
+            }
+            self.skip_ws();
+            if !matches!(self.peek().map(|t| &t.token), Some(Token::LParen)) {
+                return Err(self.error("expected '(' after 'and'"));
+            }
+            let feature = self.parse_feature()?;
+            let next = MediaCondition::Feature(feature);
+            condition = Some(match condition {
+                None => next,
+                Some(prev) => MediaCondition::And(Box::new(prev), Box::new(next)),
+            });
+        }
+        Ok(MediaQuery {
+            modifier,
+            media_type,
+            condition,
+        })
+    }
+
+    fn parse_feature(&mut self) -> Result<MediaFeature, MediaParseError> {
+        // Current token is `(`.
+        let open = self.pos();
+        self.pos += 1;
+        self.skip_ws();
+        let name = match self.peek().map(|t| &t.token) {
+            Some(Token::Ident(name)) => name.clone(),
+            _ => {
+                self.pos = open;
+                return Err(self.error("expected a media feature name"));
+            }
+        };
+        self.pos += 1;
+        self.skip_ws();
+        let value = if matches!(self.peek().map(|t| &t.token), Some(Token::Colon)) {
+            self.pos += 1;
+            self.skip_ws();
+            Some(self.parse_value()?)
+        } else {
+            None
+        };
+        self.skip_ws();
+        if !matches!(self.peek().map(|t| &t.token), Some(Token::RParen)) {
+            return Err(self.error("expected ')' to close media feature"));
+        }
+        self.pos += 1;
+        Ok(MediaFeature { name, value })
+    }
+
+    fn parse_value(&mut self) -> Result<MediaValue, MediaParseError> {
+        let t = match self.peek() {
+            Some(t) => t.clone(),
+            None => return Err(self.error("expected a media feature value")),
+        };
+        let value = match t.token {
+            Token::Dimension {
+                value, repr, unit, ..
+            } => MediaValue::Dimension { value, repr, unit },
+            Token::Number { value, repr, .. } => MediaValue::Number { value, repr },
+            Token::Percentage { value, repr, .. } => MediaValue::Dimension {
+                value,
+                repr,
+                unit: "%".to_string(),
+            },
+            Token::Ident(name) => MediaValue::Ident(name),
+            _ => return Err(self.error("unsupported media feature value")),
+        };
+        self.pos += 1;
+        self.skip_ws();
+        Ok(value)
+    }
+}
+
+// ---- serialization -------------------------------------------------------
+
+impl MediaQueryList {
+    /// Canonical CSS serialization of the parsed AST.
+    pub fn to_css(&self) -> String {
+        self.queries
+            .iter()
+            .map(MediaQuery::to_css)
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+impl MediaQuery {
+    /// Canonical CSS serialization of one query.
+    pub fn to_css(&self) -> String {
+        let mut s = String::new();
+        if let Some(m) = self.modifier {
+            s.push_str(match m {
+                MediaModifier::Not => "not ",
+                MediaModifier::Only => "only ",
+            });
+        }
+        match &self.media_type {
+            Some(t) => s.push_str(&t.to_css()),
+            None => {
+                if self.condition.is_none() {
+                    s.push_str("all");
+                }
+            }
+        }
+        if let Some(cond) = &self.condition {
+            if self.media_type.is_some() {
+                s.push_str(" and ");
+            }
+            s.push_str(&cond.to_css());
+        }
+        s
+    }
+}
+
+impl MediaType {
+    /// Canonical CSS serialization of a media type.
+    pub fn to_css(&self) -> String {
+        match self {
+            MediaType::All => "all".to_string(),
+            MediaType::Screen => "screen".to_string(),
+            MediaType::Print => "print".to_string(),
+            MediaType::Unknown(name) => serialize_ident(name),
+        }
+    }
+}
+
+impl MediaCondition {
+    /// Canonical CSS serialization of a condition.
+    pub fn to_css(&self) -> String {
+        match self {
+            MediaCondition::Feature(f) => f.to_css(),
+            MediaCondition::And(a, b) => {
+                format!("{} and {}", a.to_css(), b.to_css())
+            }
+        }
+    }
+}
+
+impl MediaFeature {
+    /// Canonical CSS serialization of a feature.
+    pub fn to_css(&self) -> String {
+        match &self.value {
+            Some(v) => format!("({}: {})", self.name, v.to_css()),
+            None => format!("({})", self.name),
+        }
+    }
+}
+
+impl MediaValue {
+    /// Canonical CSS serialization of a feature value.
+    pub fn to_css(&self) -> String {
+        match self {
+            MediaValue::Dimension { repr, unit, .. } => format!("{}{}", repr, unit),
+            MediaValue::Number { repr, .. } => repr.clone(),
+            MediaValue::Ident(name) => name.clone(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_and_serialize_all_shapes() {
+        for src in [
+            "all",
+            "screen",
+            "print",
+            "not screen",
+            "only print",
+            "(min-width: 800px)",
+            "screen and (min-width: 800px)",
+            "screen and (min-width: 800px) and (orientation: portrait)",
+            "screen, print",
+            "(color)",
+            "(min-resolution: 2dppx)",
+            "(min-resolution: 2)",
+            "",
+        ] {
+            let list = parse_media_query_list_from_str(src).unwrap();
+            let rendered = list.to_css();
+            let again = parse_media_query_list_from_str(&rendered).unwrap();
+            assert_eq!(
+                list, again,
+                "AST fixed point failed for {:?} -> {:?}",
+                src, rendered
+            );
+            assert_eq!(rendered, again.to_css());
+        }
+    }
+
+    #[test]
+    fn invalid_query_reports_error() {
+        assert!(parse_media_query_list_from_str("screen and").is_err());
+        assert!(parse_media_query_list_from_str("screen, ").is_err());
+        assert!(parse_media_query_list_from_str("(min-width calc(1px))").is_err());
+        assert!(parse_media_query_list_from_str("screen (min-width: 1px)").is_err());
+    }
+}

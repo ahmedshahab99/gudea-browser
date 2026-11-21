@@ -109,12 +109,19 @@
 //! - **Module evaluation/resolution/loading** — **Planned** (module syntax
 //!   is parsed only). `import.meta` / `import()` — **Planned**. Import
 //!   attributes (`with { type: "json" }`) — **Planned**.
-//! - **Full builtins** `Object`/`Array`/`String`/`Number`/`Math`/`JSON`/
-//!   `RegExp`/`Map`/`Set`/`Promise`/`globalThis` — **Planned**. Only
-//!   `Error`/`TypeError`/`ReferenceError`/`RangeError` constructors and the
-//!   `undefined`/`NaN`/`Infinity` globals exist. RegExp *literals* raise an
-//!   engine error at runtime. BigInt — **Planned** (literals error at
-//!   runtime). `with` and direct `eval` — **Planned**.
+//! - **Builtins** ([`builtins`]): a deterministic subset is **Implemented and
+//!   tested** — `Array.prototype` (`map`/`filter`/`reduce`/`forEach`/`push`/
+//!   `pop`/`join`/`slice`/`indexOf`/`includes`), `String.prototype` (`charAt`/
+//!   `indexOf`/`slice`/`substring`/`split`/`toUpperCase`/`toLowerCase`/`trim`/
+//!   `repeat`), `Object` (`keys`/`values`/`entries`/`assign`), `Math` (`abs`/
+//!   `min`/`max`/`floor`/`ceil`/`round`/`pow`/`sqrt`/`sign`/`trunc` — no
+//!   `random`), global `Number`/`Boolean`/`String` conversions and
+//!   `Array.isArray`, alongside the `Error` family and `undefined`/`NaN`/
+//!   `Infinity`. The rest (`JSON`/`RegExp`/`Map`/`Set`/`Promise`/`globalThis`,
+//!   boxed `new Number(...)`, `Math.random`, full prototype objects) is
+//!   **Planned**. RegExp *literals* raise an engine error at runtime. BigInt —
+//!   **Planned** (literals error at runtime). `with` and direct `eval` —
+//!   **Planned**.
 //! - **Class fields, private names (`#x`), static blocks** — **Planned**
 //!   (evaluating a class containing them raises an engine error).
 //! - **Proxies, Reflect, Symbols, property attributes**
@@ -139,7 +146,10 @@
 //! patterns and does not scan block-bodied arrow/function bodies (see
 //! `parser.rs`); invalid programs in those corners may be accepted.
 
+#![forbid(unsafe_code)]
+
 pub mod ast;
+pub mod builtins;
 pub mod env;
 pub mod error;
 pub mod interp;
@@ -165,5 +175,27 @@ pub use crate::value::Value;
 pub fn eval_program(source: &str) -> Result<Value, JsError> {
     let program = parse_script(source).map_err(|e| JsError::from_syntax(&e, source))?;
     let mut interp = interp::Interp::new(source);
+    interp.run_program(&program).map_err(|e| e.at(source))
+}
+
+/// Parse and evaluate a classic script with host-provided globals installed.
+///
+/// This is a convenience wrapper for
+/// [`interp::Interp::new_with_hosts`] + [`interp::Interp::run_program`]. Host
+/// names are declared as builtin global bindings before the program runs, so
+/// they are visible to every function the script defines. Existing builtins
+/// and [`eval_program`] are untouched: with an empty `hosts` iterator this
+/// behaves exactly like [`eval_program`].
+///
+/// Hosts are typically objects whose methods are
+/// [`value::NativeFn`] values (see `gudea-webapi` for a real example). No
+/// `unsafe` code is involved — hosts share state with the embedding crate via
+/// ordinary `Rc<RefCell<_>>` closures.
+pub fn eval_with_host<I>(source: &str, hosts: I) -> Result<Value, JsError>
+where
+    I: IntoIterator<Item = (String, Value)>,
+{
+    let program = parse_script(source).map_err(|e| JsError::from_syntax(&e, source))?;
+    let mut interp = interp::Interp::new_with_hosts(source, hosts);
     interp.run_program(&program).map_err(|e| e.at(source))
 }

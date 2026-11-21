@@ -173,12 +173,18 @@ fn arrow_paren_params() {
         dump_script("(...a) => a"),
         "Program[Script][ExprStmt(Arrow([PatRest(PatIdent(a))], Ident(a)))]"
     );
-    assert!(parse_script("(a,) => a").is_ok(), "trailing comma in params");
+    assert!(
+        parse_script("(a,) => a").is_ok(),
+        "trailing comma in params"
+    );
 }
 
 #[test]
 fn arrow_paren_cover_errors() {
-    assert!(parse_script("((a)) => b").is_err(), "nested parens in params");
+    assert!(
+        parse_script("((a)) => b").is_err(),
+        "nested parens in params"
+    );
     assert!(parse_script("(a,)").is_err(), "trailing comma in grouping");
     assert!(parse_script("()").is_err(), "empty grouping");
     assert!(parse_script("() => 1").is_ok(), "empty params are fine");
@@ -301,7 +307,10 @@ fn class_members() {
 
 #[test]
 fn class_errors() {
-    assert!(parse_script("class A { #x; #x; }").is_err(), "duplicate private");
+    assert!(
+        parse_script("class A { #x; #x; }").is_err(),
+        "duplicate private"
+    );
     assert!(
         parse_script("class A { #constructor() {} }").is_err(),
         "reserved private name"
@@ -310,7 +319,10 @@ fn class_errors() {
         parse_script("class A { constructor() {} constructor() {} }").is_err(),
         "duplicate constructor"
     );
-    assert!(parse_script("class A { get g(x) {} }").is_err(), "getter arity");
+    assert!(
+        parse_script("class A { get g(x) {} }").is_err(),
+        "getter arity"
+    );
 }
 
 // ---- statements ------------------------------------------------------------
@@ -350,7 +362,10 @@ fn labels_and_loops() {
         "Program[Script][Labeled(outer, For(None, None, None, Block[Break(outer)]))]"
     );
     assert!(parse_script("break;").is_err(), "bare break outside loop");
-    assert!(parse_script("continue;").is_err(), "bare continue outside loop");
+    assert!(
+        parse_script("continue;").is_err(),
+        "bare continue outside loop"
+    );
     assert!(
         parse_script("outer: { continue outer; }").is_err(),
         "continue label must be a loop"

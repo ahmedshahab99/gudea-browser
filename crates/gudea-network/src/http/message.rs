@@ -9,9 +9,7 @@
 use super::framing::{request_framing, response_framing, status_allows_body};
 use super::headers::Headers;
 use super::serialize::{write_request, write_response};
-use super::{
-    connection_persistence, BodyFraming, HttpError, HttpVersion, Method, Persistence,
-};
+use super::{connection_persistence, BodyFraming, HttpError, HttpVersion, Method, Persistence};
 
 /// An HTTP/1.1 request message.
 #[derive(Debug, Clone, PartialEq, Eq)]

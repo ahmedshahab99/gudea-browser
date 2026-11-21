@@ -65,13 +65,7 @@ impl CookieJar {
         now: SystemTime,
     ) -> Result<StoreOutcome, CookieError> {
         let parsed = parse_set_cookie(set_cookie)?;
-        self.set_cookie(
-            request_host,
-            request_path,
-            is_secure_context,
-            &parsed,
-            now,
-        )
+        self.set_cookie(request_host, request_path, is_secure_context, &parsed, now)
     }
 
     /// Store an already-parsed `Set-Cookie` value (RFC 6265 §5.3).
@@ -185,7 +179,8 @@ impl CookieJar {
             }
         }
         selected.sort_by(|a, b| {
-            b.path.len()
+            b.path
+                .len()
                 .cmp(&a.path.len())
                 .then_with(|| a.creation_time.cmp(&b.creation_time))
         });

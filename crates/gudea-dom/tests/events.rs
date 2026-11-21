@@ -32,7 +32,13 @@ fn three_level() -> (Document, NodeId, NodeId, NodeId, NodeId) {
 }
 
 fn bubbling_event() -> Event {
-    Event::new("ping", EventInit { bubbles: true, cancelable: true })
+    Event::new(
+        "ping",
+        EventInit {
+            bubbles: true,
+            cancelable: true,
+        },
+    )
 }
 
 #[test]
@@ -109,7 +115,13 @@ fn non_bubbling_event_stops_after_target() {
     }
 
     // bubbles = false: no bubble phase after the target.
-    let mut ev = Event::new("ping", EventInit { bubbles: false, cancelable: true });
+    let mut ev = Event::new(
+        "ping",
+        EventInit {
+            bubbles: false,
+            cancelable: true,
+        },
+    );
     reg.dispatch(&doc, &mut ev, c).unwrap();
 
     assert_eq!(
@@ -215,10 +227,7 @@ fn once_listener_fires_exactly_once() {
     }
 
     // The `once` listener ran exactly once; the other ran three times.
-    assert_eq!(
-        *log.borrow(),
-        vec!["once", "always", "always", "always"]
-    );
+    assert_eq!(*log.borrow(), vec!["once", "always", "always", "always"]);
     assert_eq!(reg.listener_count_for(c, "ping"), 1);
 }
 
@@ -259,8 +268,7 @@ fn remove_listener_during_dispatch_skips_pending_listener() {
 
     // Remover registered FIRST, so it runs before the victim and kills it.
     // Its id is unknown until the victim registers, so use a slot cell.
-    let slot: Rc<RefCell<Option<gudea_dom::events::ListenerId>>> =
-        Rc::new(RefCell::new(None));
+    let slot: Rc<RefCell<Option<gudea_dom::events::ListenerId>>> = Rc::new(RefCell::new(None));
     let slot_in = slot.clone();
     let lr = log.clone();
     reg.add_listener(b, "ping", ListenerOptions::default(), move |ctx| {
@@ -293,8 +301,7 @@ fn listener_removing_itself_still_finishes_current_invocation() {
     let l1 = log.clone();
     // Placeholder id: the closure re-registers nothing; it removes itself by
     // capturing its own id through a cell filled after registration.
-    let slot: Rc<RefCell<Option<gudea_dom::events::ListenerId>>> =
-        Rc::new(RefCell::new(None));
+    let slot: Rc<RefCell<Option<gudea_dom::events::ListenerId>>> = Rc::new(RefCell::new(None));
     let slot_in = slot.clone();
     let id = reg.add_listener(c, "ping", ListenerOptions::default(), move |ctx| {
         l1.borrow_mut().push("self-remover".to_string());
@@ -402,7 +409,11 @@ fn event_on_detached_node_fires_only_at_target() {
     reg.dispatch(&doc, &mut ev2, inner).unwrap();
     assert_eq!(
         *log.borrow(),
-        vec!["detached:AtTarget", "detached:Capturing", "detached-bubble:Bubbling"]
+        vec![
+            "detached:AtTarget",
+            "detached:Capturing",
+            "detached-bubble:Bubbling"
+        ]
     );
 }
 
@@ -418,7 +429,10 @@ fn current_target_is_correct_in_every_phase() {
             reg.add_listener(
                 node,
                 "ping",
-                ListenerOptions { capture, once: false },
+                ListenerOptions {
+                    capture,
+                    once: false,
+                },
                 move |ctx| {
                     l.borrow_mut().push((
                         ctx.event().current_target().unwrap(),
@@ -468,7 +482,13 @@ fn prevent_default_sets_default_prevented_only_when_cancelable() {
     let mut reg = EventRegistry::new();
 
     // Cancelable: prevent_default flips the flag.
-    let mut ev = Event::new("ping", EventInit { bubbles: true, cancelable: true });
+    let mut ev = Event::new(
+        "ping",
+        EventInit {
+            bubbles: true,
+            cancelable: true,
+        },
+    );
     reg.add_listener(c, "ping", ListenerOptions::default(), |ctx| {
         assert!(!ctx.event().default_prevented());
         ctx.event_mut().prevent_default();
@@ -479,7 +499,13 @@ fn prevent_default_sets_default_prevented_only_when_cancelable() {
 
     // Not cancelable: prevent_default is a no-op for the flag. A separate
     // event type keeps the two listener assertions independent.
-    let mut ev2 = Event::new("soft", EventInit { bubbles: true, cancelable: false });
+    let mut ev2 = Event::new(
+        "soft",
+        EventInit {
+            bubbles: true,
+            cancelable: false,
+        },
+    );
     reg.add_listener(c, "soft", ListenerOptions::default(), |ctx| {
         ctx.event_mut().prevent_default();
         assert!(!ctx.event().default_prevented());
@@ -521,12 +547,16 @@ fn custom_event_carries_detail_to_listeners() {
 
     let s = seen.clone();
     reg.add_listener(c, "note", ListenerOptions::default(), move |ctx| {
-        s.borrow_mut().push(ctx.detail().cloned().unwrap_or(EventDetail::None));
+        s.borrow_mut()
+            .push(ctx.detail().cloned().unwrap_or(EventDetail::None));
     });
 
     let mut custom = CustomEvent::with_init(
         "note",
-        EventInit { bubbles: true, cancelable: false },
+        EventInit {
+            bubbles: true,
+            cancelable: false,
+        },
         EventDetail::Text("hello".to_string()),
     );
     // CustomEvent derefs to Event.
@@ -559,7 +589,13 @@ fn custom_event_carries_detail_to_listeners() {
 fn event_metadata_is_reported() {
     let (doc, _root, _a, _b, c) = three_level();
     let mut reg = EventRegistry::new();
-    let mut ev = Event::new("MyEvent", EventInit { bubbles: true, cancelable: true });
+    let mut ev = Event::new(
+        "MyEvent",
+        EventInit {
+            bubbles: true,
+            cancelable: true,
+        },
+    );
 
     assert_eq!(ev.event_type(), "MyEvent");
     assert!(ev.bubbles());

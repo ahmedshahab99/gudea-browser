@@ -143,7 +143,10 @@ fn compound_assignment() {
 
 #[test]
 fn update_expressions() {
-    assert_eq!(n("var i = 5; var j = i++; var k = ++i; j * 100 + k * 10 + i"), 577.0);
+    assert_eq!(
+        n("var i = 5; var j = i++; var k = ++i; j * 100 + k * 10 + i"),
+        577.0
+    );
     assert_eq!(n("var d = 3; d--; d"), 2.0);
     assert_eq!(n("var o = { v: 7 }; o.v++; o.v"), 8.0);
 }
@@ -177,7 +180,10 @@ fn template_literals() {
     assert_eq!(s("`${1}${2}`"), "\"12\"");
     assert_eq!(s("`no subs`"), "\"no subs\"");
     assert_eq!(s("`outer ${`inner ${1}`}`"), "\"outer inner 1\"");
-    assert_eq!(s("`${null}-${undefined}-${true}`"), "\"null-undefined-true\"");
+    assert_eq!(
+        s("`${null}-${undefined}-${true}`"),
+        "\"null-undefined-true\""
+    );
     assert_eq!(s("var x = 3; `${x * 2}`"), "\"6\"");
 }
 
@@ -187,10 +193,16 @@ fn template_literals() {
 
 #[test]
 fn loops_while_do_while_for() {
-    assert_eq!(n("var t = 0; var i = 1; while (i <= 5) { t = t + i; i = i + 1; } t"), 15.0);
+    assert_eq!(
+        n("var t = 0; var i = 1; while (i <= 5) { t = t + i; i = i + 1; } t"),
+        15.0
+    );
     assert_eq!(n("var x = 0; do { x = x + 1; } while (false); x"), 1.0);
     assert_eq!(n("var t = 0; for (var i = 0; i < 5; i = i + 1) { if (i === 2) { continue; } t = t + 1; } t"), 4.0);
-    assert_eq!(n("var i = 0; while (true) { i = i + 1; if (i > 3) { break; } } i"), 4.0);
+    assert_eq!(
+        n("var i = 0; while (true) { i = i + 1; if (i > 3) { break; } } i"),
+        4.0
+    );
 }
 
 #[test]
@@ -203,7 +215,7 @@ fn let_per_iteration_capture_in_classic_for() {
         fns[0]() * 100 + fns[1]() * 10 + fns[2]()
     ";
     assert_eq!(n(src), 12.0); // 0,1,2 — NOT 222
-    // Contrast: `var` is one shared binding.
+                              // Contrast: `var` is one shared binding.
     let src2 = "
         var fns = [];
         var j = 0;
@@ -215,10 +227,22 @@ fn let_per_iteration_capture_in_classic_for() {
 
 #[test]
 fn for_in_and_for_of() {
-    assert_eq!(s("var o = { a: 1, b: 2, 3: 'c' }; var r = ''; for (var k in o) { r = r + k + ','; } r"), "\"3,a,b,\"");
-    assert_eq!(n("var total = 0; for (var v of [1, 2, 3, 4]) { total = total + v; } total"), 10.0);
-    assert_eq!(s("var cs = ''; for (var ch of 'abc') { cs = cs + ch + '-'; } cs"), "\"a-b-c-\"");
-    assert_eq!(n("var s2 = 0; for (var [p1, p2] of [[1, 2], [3, 4]]) { s2 = s2 + p1 * 10 + p2; } s2"), 46.0);
+    assert_eq!(
+        s("var o = { a: 1, b: 2, 3: 'c' }; var r = ''; for (var k in o) { r = r + k + ','; } r"),
+        "\"3,a,b,\""
+    );
+    assert_eq!(
+        n("var total = 0; for (var v of [1, 2, 3, 4]) { total = total + v; } total"),
+        10.0
+    );
+    assert_eq!(
+        s("var cs = ''; for (var ch of 'abc') { cs = cs + ch + '-'; } cs"),
+        "\"a-b-c-\""
+    );
+    assert_eq!(
+        n("var s2 = 0; for (var [p1, p2] of [[1, 2], [3, 4]]) { s2 = s2 + p1 * 10 + p2; } s2"),
+        46.0
+    );
 }
 
 #[test]
@@ -235,9 +259,15 @@ fn switch_fall_through() {
         "\"D2\""
     );
     // no match, no default: nothing runs
-    assert_eq!(s("var r = 'keep'; switch (9) { case 1: r = 'x'; } r"), "\"keep\"");
+    assert_eq!(
+        s("var r = 'keep'; switch (9) { case 1: r = 'x'; } r"),
+        "\"keep\""
+    );
     // strict comparison in case tests
-    assert_eq!(s("var r = ''; switch ('1') { case 1: r = 'num'; case '1': r = 'str'; } r"), "\"str\"");
+    assert_eq!(
+        s("var r = ''; switch ('1') { case 1: r = 'num'; case '1': r = 'str'; } r"),
+        "\"str\""
+    );
 }
 
 #[test]
@@ -281,7 +311,10 @@ fn recursion_fib() {
         fib(10)
     ";
     assert_eq!(n(src), 55.0);
-    assert_eq!(n("function fact(n) { if (n <= 1) { return 1; } return n * fact(n - 1); } fact(6)"), 720.0);
+    assert_eq!(
+        n("function fact(n) { if (n <= 1) { return 1; } return n * fact(n - 1); } fact(6)"),
+        720.0
+    );
 }
 
 #[test]
@@ -298,8 +331,14 @@ fn function_hoisting_and_mutual_recursion() {
 
 #[test]
 fn scoping_var_let_const() {
-    assert_eq!(n("var x = 1; function f() { var x = 2; return x; } f() + x"), 3.0);
-    assert_eq!(s("function f() { return typeof hoisted; var hoisted = 1; } f()"), "\"undefined\"");
+    assert_eq!(
+        n("var x = 1; function f() { var x = 2; return x; } f() + x"),
+        3.0
+    );
+    assert_eq!(
+        s("function f() { return typeof hoisted; var hoisted = 1; } f()"),
+        "\"undefined\""
+    );
     assert_eq!(n("function f() { ig = 7; } f(); ig"), 7.0); // implicit global
     assert_eq!(n("let v = 1; { let v = 2; } v"), 1.0); // block scoping
 }
@@ -316,9 +355,18 @@ fn closures_over_parameters_and_arrows() {
 
 #[test]
 fn this_binding_and_arguments() {
-    assert_eq!(n("var o2 = { x: 5, getX: function() { return this.x; } }; o2.getX()"), 5.0);
-    assert_eq!(n("function f(a) { return arguments[1] * 10 + a; } f(1, 2)"), 21.0);
-    assert_eq!(n("function g() { return arguments.length; } g(1, 2, 3)"), 3.0);
+    assert_eq!(
+        n("var o2 = { x: 5, getX: function() { return this.x; } }; o2.getX()"),
+        5.0
+    );
+    assert_eq!(
+        n("function f(a) { return arguments[1] * 10 + a; } f(1, 2)"),
+        21.0
+    );
+    assert_eq!(
+        n("function g() { return arguments.length; } g(1, 2, 3)"),
+        3.0
+    );
 }
 
 #[test]
@@ -328,16 +376,28 @@ fn destructuring_declarations_and_assignment() {
     assert_eq!(n("var [m, , r] = [5, 6, 7]; m * 10 + r"), 57.0);
     assert_eq!(n("var { x: u = 9, z: w = 8 } = {}; u * 10 + w"), 98.0); // defaults
     assert_eq!(n("var t = 0; var rest = null; [t, ...rest] = [1, 2, 3, 4]; t + rest[0] + rest[1] + rest.length"), 9.0);
-    assert_eq!(n("var a2 = 1; var b2 = 2; [a2, b2] = [b2, a2]; a2 * 10 + b2"), 21.0); // swap
+    assert_eq!(
+        n("var a2 = 1; var b2 = 2; [a2, b2] = [b2, a2]; a2 * 10 + b2"),
+        21.0
+    ); // swap
     assert_eq!(n("var d = 0; [d = 42] = [undefined]; d"), 42.0);
     assert_eq!(n("var { a: nested } = { a: { a: 3 } }; nested.a"), 3.0);
 }
 
 #[test]
 fn spread_in_arrays_and_calls() {
-    assert_eq!(n("function sum3(a, b, c) { return a + b + c; } var arr = [1, 2, 3]; sum3(...arr)"), 6.0);
-    assert_eq!(n("function sum3(a, b, c) { return a + b + c; } var arr = [1, 2, 3]; sum3(0, ...arr)"), 3.0);
-    assert_eq!(n("var arr = [1, 2, 3]; var arr2 = [...arr, 4]; arr2[3] + arr2.length"), 8.0);
+    assert_eq!(
+        n("function sum3(a, b, c) { return a + b + c; } var arr = [1, 2, 3]; sum3(...arr)"),
+        6.0
+    );
+    assert_eq!(
+        n("function sum3(a, b, c) { return a + b + c; } var arr = [1, 2, 3]; sum3(0, ...arr)"),
+        3.0
+    );
+    assert_eq!(
+        n("var arr = [1, 2, 3]; var arr2 = [...arr, 4]; arr2[3] + arr2.length"),
+        8.0
+    );
     assert_eq!(s("var sp = [...'ab']; sp[0] + sp[1]"), "\"ab\"");
     assert_eq!(n("var o = { ...{ a: 1 }, b: 2 }; o.a + o.b"), 3.0);
 }
@@ -351,7 +411,10 @@ fn properties_and_prototype_lookup() {
     assert!(b("var proto = { greet: 'hi' }; var obj = { __proto__: proto, own: 1 }; obj.greet === 'hi' && obj.own === 1 && obj.__proto__ === proto"));
     assert!(b("var proto = { greet: 'hi' }; var obj = { __proto__: proto }; obj.greet = 'yo'; obj.greet === 'yo' && proto.greet === 'hi'"));
     assert!(b("var o = { k: 1 }; delete o.k && o.k === undefined"));
-    assert_eq!(n("var arr = [1, 2, 3]; arr[0] = 9; arr[0] * 10 + arr.length"), 93.0);
+    assert_eq!(
+        n("var arr = [1, 2, 3]; arr[0] = 9; arr[0] * 10 + arr.length"),
+        93.0
+    );
     assert_eq!(s("'abc'.length + 'abc'[1]"), "\"3b\"");
     assert!(b("var base = { a: 1 }; var child = { __proto__: base }; child.a === 1 && !('a' in child) === false"));
 }
@@ -380,8 +443,14 @@ fn object_methods_and_new_constructors() {
     ";
     assert_eq!(n(src), 347.0);
     assert!(b("function P() {} var p = new P(); p instanceof P"));
-    assert_eq!(s("function C() { this.nt = typeof new.target; } var c = new C(); c.nt"), "\"function\"");
-    assert_eq!(n("function Ret() { return { overridden: 1 }; } var r = new Ret(); r.overridden"), 1.0);
+    assert_eq!(
+        s("function C() { this.nt = typeof new.target; } var c = new C(); c.nt"),
+        "\"function\""
+    );
+    assert_eq!(
+        n("function Ret() { return { overridden: 1 }; } var r = new Ret(); r.overridden"),
+        1.0
+    );
 }
 
 #[test]
@@ -400,9 +469,14 @@ fn class_basics_and_extends() {
         d.speak() + '/' + d.kind + '/' + d.wag()
     ";
     assert_eq!(s(src), "\"Rex barks/dog/Rex makes a sound (wag)\"");
-    assert!(b("class A {} class B extends A {} var x = new B(); x instanceof A && x instanceof B"));
+    assert!(b(
+        "class A {} class B extends A {} var x = new B(); x instanceof A && x instanceof B"
+    ));
     assert_eq!(n("class K { static hi() { return 7; } } K.hi()"), 7.0);
-    assert_eq!(s("class G { greet() { return 'hi'; } } new G().greet()"), "\"hi\"");
+    assert_eq!(
+        s("class G { greet() { return 'hi'; } } new G().greet()"),
+        "\"hi\""
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -413,9 +487,15 @@ fn class_basics_and_extends() {
 fn try_catch_finally_ordering() {
     assert_eq!(s("var log = ''; function t1() { try { log = log + 't'; throw 'x'; } catch (e) { log = log + 'c'; } finally { log = log + 'f'; } } t1(); log"), "\"tcf\"");
     // finally overriding a pending return
-    assert_eq!(n("function t2() { try { return 1; } finally { return 2; } } t2()"), 2.0);
+    assert_eq!(
+        n("function t2() { try { return 1; } finally { return 2; } } t2()"),
+        2.0
+    );
     // finally overriding a pending throw
-    assert_eq!(n("function t3() { try { throw 'a'; } finally { return 5; } } t3()"), 5.0);
+    assert_eq!(
+        n("function t3() { try { throw 'a'; } finally { return 5; } } t3()"),
+        5.0
+    );
     // normal finally lets the throw propagate
     assert_eq!(s("var r = 'none'; function t4() { try { throw 'boom'; } finally { var z = 1; } } try { t4(); } catch (e) { r = e; } r"), "\"boom\"");
     // break in finally overrides a return
@@ -424,46 +504,88 @@ fn try_catch_finally_ordering() {
 
 #[test]
 fn throw_any_value() {
-    assert_eq!(n("var out = 0; try { throw { code: 7 }; } catch (e) { out = e.code * 10; } out"), 70.0);
-    assert_eq!(n("var out = 0; try { throw [1, 2]; } catch (e) { out = e[1]; } out"), 2.0);
-    assert_eq!(s("var r = ''; try { throw 'boom'; } catch (e) { r = e; } r"), "\"boom\"");
-    assert_eq!(n("var out = 0; try { throw 41; } catch (e) { out = e + 1; } out"), 42.0);
+    assert_eq!(
+        n("var out = 0; try { throw { code: 7 }; } catch (e) { out = e.code * 10; } out"),
+        70.0
+    );
+    assert_eq!(
+        n("var out = 0; try { throw [1, 2]; } catch (e) { out = e[1]; } out"),
+        2.0
+    );
+    assert_eq!(
+        s("var r = ''; try { throw 'boom'; } catch (e) { r = e; } r"),
+        "\"boom\""
+    );
+    assert_eq!(
+        n("var out = 0; try { throw 41; } catch (e) { out = e + 1; } out"),
+        42.0
+    );
 }
 
 #[test]
 fn runtime_error_kinds_and_locations() {
     // const reassignment -> TypeError
     let e = eval_program("const x = 1;\nx = 2;").unwrap_err();
-    assert!(matches!(e.kind, JsErrorKind::TypeError), "kind = {:?}", e.kind);
+    assert!(
+        matches!(e.kind, JsErrorKind::TypeError),
+        "kind = {:?}",
+        e.kind
+    );
     // TDZ -> ReferenceError
     let e = eval_program("let y = y;").unwrap_err();
-    assert!(matches!(e.kind, JsErrorKind::ReferenceError), "kind = {:?}", e.kind);
+    assert!(
+        matches!(e.kind, JsErrorKind::ReferenceError),
+        "kind = {:?}",
+        e.kind
+    );
     // unbound read -> ReferenceError with line/column
     let e = eval_program("\n\n1 +\nnope;").unwrap_err();
-    assert!(matches!(e.kind, JsErrorKind::ReferenceError), "kind = {:?}", e.kind);
+    assert!(
+        matches!(e.kind, JsErrorKind::ReferenceError),
+        "kind = {:?}",
+        e.kind
+    );
     assert_eq!(e.line, 4);
     assert_eq!(e.column, 1);
     assert!(e.message.contains("nope"));
     // property access on null/undefined -> TypeError
     let e = eval_program("null.x;").unwrap_err();
-    assert!(matches!(e.kind, JsErrorKind::TypeError), "kind = {:?}", e.kind);
+    assert!(
+        matches!(e.kind, JsErrorKind::TypeError),
+        "kind = {:?}",
+        e.kind
+    );
 }
 
 #[test]
 fn engine_errors_are_catchable_but_limitations_are_not() {
     // TypeError/ReferenceError are catchable as error objects
-    assert_eq!(s("var r = 'ok'; try { null.x; } catch (e) { r = 'caught'; } r"), "\"caught\"");
-    assert_eq!(s("var nm = ''; try { undefined.x; } catch (e) { nm = e.name; } nm"), "\"TypeError\"");
+    assert_eq!(
+        s("var r = 'ok'; try { null.x; } catch (e) { r = 'caught'; } r"),
+        "\"caught\""
+    );
+    assert_eq!(
+        s("var nm = ''; try { undefined.x; } catch (e) { nm = e.name; } nm"),
+        "\"TypeError\""
+    );
     // engine limitation (generators) must NOT be swallowable by catch
-    let e = eval_program("try { var g = function*() {}; } catch (e) { var swallowed = 1; }").unwrap_err();
-    assert!(matches!(e.kind, JsErrorKind::Internal), "kind = {:?}", e.kind);
+    let e = eval_program("try { var g = function*() {}; } catch (e) { var swallowed = 1; }")
+        .unwrap_err();
+    assert!(
+        matches!(e.kind, JsErrorKind::Internal),
+        "kind = {:?}",
+        e.kind
+    );
 }
 
 #[test]
 fn error_constructor_objects() {
     assert_eq!(s("var e = new Error('oops'); e.message"), "\"oops\"");
     assert_eq!(s("var e = new Error('oops'); e.name"), "\"Error\"");
-    assert_eq!(s("try { throw new TypeError('bad'); } catch (err) { err.name + ':' + err.message }"), "\"TypeError:bad\"");
+    assert_eq!(
+        s("try { throw new TypeError('bad'); } catch (err) { err.name + ':' + err.message }"),
+        "\"TypeError:bad\""
+    );
 }
 
 #[test]

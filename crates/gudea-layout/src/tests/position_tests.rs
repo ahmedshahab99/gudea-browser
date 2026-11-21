@@ -239,7 +239,9 @@ fn overflow_hidden_records_clip_rect() {
 
     let res = run(&doc, r, &styles, 200.0);
     let cb = find(&res, c);
-    let clip = cb.clip_rect.expect("overflow != visible records a clip rect");
+    let clip = cb
+        .clip_rect
+        .expect("overflow != visible records a clip rect");
     // Clip region is the padding box.
     approx(clip.x, cb.padding_box.x);
     approx(clip.y, cb.padding_box.y);

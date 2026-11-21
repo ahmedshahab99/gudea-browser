@@ -20,7 +20,9 @@ fn build_model() -> (TabModel, [TabId; 4]) {
     let t2 = m.create_tab(ws1, "https://b.example/", "B", 20).unwrap();
     let t4 = m.create_tab(ws1, "https://d.example/", "D", 40).unwrap();
     let t3 = m.create_tab(ws2, "https://c.example/", "C", 30).unwrap();
-    let g = m.create_group_at(ws1, "Research", GroupColor::Purple, 1).unwrap();
+    let g = m
+        .create_group_at(ws1, "Research", GroupColor::Purple, 1)
+        .unwrap();
     m.set_group_collapsed(g, true).unwrap();
     m.move_tab_to_group(t1, g, 0).unwrap();
     m.move_tab_to_group(t2, g, 1).unwrap();

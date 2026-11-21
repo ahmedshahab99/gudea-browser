@@ -70,14 +70,15 @@ Expected DOM outline (indented, one node per line, text in double quotes, attrib
           b
             "bold"
         li class="second"
-          "second"
+          b
+            "second"
 ```
 Expected serialization (the fixed point):
 ```html
-<!DOCTYPE html><html><head></head><body><ul><li class="first"><b>bold</b></li><li class="second">second</li></ul></body></html>
+<!DOCTYPE html><html><head></head><body><ul><li class="first"><b>bold</b></li><li class="second"><b>second</b></li></ul></body></html>
 ```
 Expected parse errors: none
-Rules applied: 1, 2, 5, 6 (closing the nearest open `li` truncates the stack through the open `b`, so `b` is closed implicitly and the second `li` becomes its sibling), 9
+Rules applied: 1, 2, 5, 6 (closing the nearest open `li` truncates the stack through the open `b`, which stays in the active formatting list; the second `li` start tag has no reconstruction step, so the character token "second" reconstructs `b` inside that `li`), 9
 
 ### li-closes-open-p-and-li
 Input (HTML):

@@ -485,13 +485,15 @@ Expected DOM outline (indented, one node per line, text in double quotes, attrib
           b
             "bold"
         div
-          "c"
+          b
+            "c"
+        p
 ```
 Expected serialization (the fixed point):
 ```html
-<!DOCTYPE html><html><head></head><body><div><p>a<b>bold</b></p><div>c</div></div></body></html>
+<!DOCTYPE html><html><head></head><body><div><p>a<b>bold</b></p><div><b>c</b></div><p></p></div></body></html>
 ```
-Expected parse errors: stray end tag p dropped (1 error)
-Rules applied: 1, 2, 5 (the second `div` start tag closes the open `p` even though `b` sits above it, and is inserted into the enclosing `div`, the element below the closed `p`), 6 (closing `p` truncates the stack through `p`, implicitly closing the inline `b` first; the trailing `</p>` matches no open element, is dropped with one error, and does not insert an empty `p`), 9 (the implicitly closed `b` serializes with its end tag)
+Expected parse errors: 1 stray `</p>` end tag (parse error); an empty `<p></p>` is inserted (strict WHATWG; html5lib/parse5 agree)
+Rules applied: 1, 2, 5 (the second `div` start tag closes the open `p` even though `b` sits above it, and is inserted into the enclosing `div`, the element below the closed `p`), 6 (closing `p` truncates the stack through `p`, but `b` stays active; the `div` start tag has no reconstruction step, so the character token "c" reconstructs `b` inside that `div`; the trailing `</p>` finds no open `p` in button scope, so the strict rule inserts an empty `p` and immediately closes it — one parse error, not a dropped token), 9 (the implicitly closed `b` serializes with its end tag; the empty `p` serializes as `<p></p>`)
 
 Status: Design complete

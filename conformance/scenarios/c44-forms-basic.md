@@ -204,16 +204,17 @@ Expected DOM outline (indented, one node per line, text in double quotes, attrib
             "bold"
             i
               "both"
-          "after"
+          i
+            "after"
         input type=checkbox checked=checked
         button type=submit
           "Send"
 ```
 Expected serialization (the fixed point):
 ```html
-<!DOCTYPE html><html><head><title>Cross</title></head><body><form><label><b>bold<i>both</i></b>after</label><input type="checkbox" checked="checked"><button type="submit">Send</button></form></body></html>
+<!DOCTYPE html><html><head><title>Cross</title></head><body><form><label><b>bold<i>both</i></b><i>after</i></label><input type="checkbox" checked="checked"><button type="submit">Send</button></form></body></html>
 ```
-Expected parse errors: stray end tag i (no matching open element, dropped); self-closing slash on non-void element button (parse error, parsed as a plain start tag)
-Rules applied: 6 (the end tag b truncates the stack, closing i first and then b, so "after" lands under label and the later end tag i is stray), 8 (a self-closing slash on button is an error and the tag is processed as a plain start tag), 3 (void input never takes children), 9 (crossing formatting nests on output as b then i, and reparsing the serialization yields the identical tree and string).
+Expected parse errors: 2 errors: adoption-agency misnesting for the crossing end tag `</b>`; self-closing slash on non-void element button (parsed as a plain start tag)
+Rules applied: 6 (the `</b>` end tag runs the adoption agency algorithm: the stack is truncated through `b`, closing `i` first, and the still-active `i` is reconstructed around "after" under `label`; the later `</i>` closes that reconstruction instead of being dropped), 8 (a self-closing slash on button is an error and the tag is processed as a plain start tag), 3 (void input never takes children), 9 (reparsing the serialization yields the identical tree and string).
 
 Status: Design complete

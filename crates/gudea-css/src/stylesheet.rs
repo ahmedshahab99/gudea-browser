@@ -17,6 +17,8 @@
 //!   point — **Implemented and tested**.
 //! - Nested rule lists in `@media` / `@supports` / `@container` blocks —
 //!   **Implemented and tested**.
+//! - Structured [`MediaQueryList`] on `@media` at-rules (raw prelude retained
+//!   for serialization) — **Implemented and tested**.
 //! - `@import` / `@charset` / `@namespace` stored as at-rules with raw
 //!   preludes — **Implemented and tested** (preludes are not interpreted).
 //! - Custom property values preserved verbatim (raw source text) —
@@ -27,13 +29,15 @@
 //! NOT in this milestone (documented, not faked):
 //! - Cascade and computed-style resolution — **Planned**.
 //! - Inheritance — **Planned**.
-//! - Media-query / supports / container condition *evaluation* (blocks are
-//!   parsed as nested rule lists but conditions are not evaluated) — **Planned**.
+//! - Media-query condition *evaluation* happens in `gudea-engine`; the AST is
+//!   parsed here — **Implemented there**.
+//! - Supports / container condition evaluation — **Planned**.
 //! - Animations / transitions — **Planned**.
 //! - Flex / grid / any property *value semantics*: every declaration is
 //!   stored as raw text only; values are **Parsed as declarations only**.
 //! - Selector matching against a DOM — **Planned**.
 
+use crate::media::MediaQueryList;
 use crate::selector::SelectorList;
 use crate::token::{serialize_ident, Token};
 
@@ -71,6 +75,12 @@ pub struct AtRule {
     /// Verbatim source text of the prelude (whitespace-trimmed at token
     /// boundaries); empty when the prelude has no tokens.
     pub prelude: String,
+    /// Structured media query AST, present only for `@media` rules whose
+    /// prelude parsed successfully. `None` on a malformed prelude (a parse
+    /// error is recorded) means "do not apply" to the engine; it is never
+    /// treated as "matches all". Serialization always uses `prelude`, so
+    /// adding this field does not affect the fixed point.
+    pub media: Option<MediaQueryList>,
     /// The block, if any.
     pub block: AtRuleBlock,
 }

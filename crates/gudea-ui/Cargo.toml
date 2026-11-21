@@ -1,0 +1,26 @@
+[package]
+name = "gudea-ui"
+description = "GUDEA native desktop window: winit windowing + wgpu display of the first-party engine's raster output."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "gudea_ui"
+path = "src/lib.rs"
+
+[[bin]]
+name = "gudea-window"
+path = "src/main.rs"
+
+[dependencies]
+gudea-browser = { path = "../gudea-browser" }
+gudea-network = { path = "../gudea-network" }
+winit = "0.29.15"
+wgpu = { version = "0.19.4", default-features = false, features = [
+    "wgsl",
+    "dx12",
+    "metal",
+    "vulkan-portability",
+] }

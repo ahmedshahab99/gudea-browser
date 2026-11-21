@@ -29,17 +29,36 @@
 //!   unchanged. `border-color` is **not** inherited. `border-style` stays
 //!   unmodeled: borders render as solid fills at the declared width
 //!   regardless of any declared style (**Documented**, never faked).
+//! - Flexbox properties (`display: flex`/`inline-flex`, `flex-direction`,
+//!   `flex-wrap` (`nowrap`/`wrap`), `justify-content`, `align-items`,
+//!   `align-self`, `flex-grow`/`flex-shrink`/`flex-basis`, `row-gap`/
+//!   `column-gap` and the `gap` shorthand) — **Implemented and tested**.
+//!   `wrap-reverse`, `space-evenly` and `baseline` alignment are invalid
+//!   declarations (documented, never faked).
+//! - `float: left|right|none` and `clear: none|left|right|both`
+//!   ([`Float`], [`Clear`]) — **Implemented and tested**. Both are
+//!   non-inherited with CSS initial value `none`; `inline-start`/`inline-end`
+//!   and other `clear` keywords are invalid declarations (documented, never
+//!   faked). Layout consumes these in `gudea-layout` (see its documented
+//!   float subset).
 //! - `html`/`body` default to `display: Block` (and the rest of the UA
 //!   element table applies) regardless of which sheets are registered;
 //!   author declarations still cascade over UA defaults normally —
 //!   **Implemented and tested**.
 //! - Non-element nodes (text/comment/doctype/document/unknown ids) compute
 //!   to [`ComputedStyle::default`] — **Implemented and tested**.
-//! - Media-query condition evaluation, animations/transitions, style
-//!   invalidation caching — **Planned**.
+//! - Media-query condition evaluation against a caller-supplied viewport
+//!   ([`crate::media`], with [`StyleEngine::set_viewport`] and
+//!   [`StyleEngine::compute_with_viewport`]) — **Implemented and tested**.
+//! - Custom properties (`--x`) with `var()` substitution, fallbacks, cycle
+//!   detection and inheritance ([`crate::variables`]) — **Implemented and
+//!   tested**.
+//! - Animations/transitions, style invalidation caching — **Planned**.
 
 use gudea_css::Stylesheet;
 use gudea_dom::{Document, NodeId};
+
+use crate::media::Viewport;
 
 /// CSS `display` values relevant to layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,9 +67,58 @@ pub enum DisplayMode {
     Inline,
     InlineBlock,
     Flex,
+    InlineFlex,
     Grid,
     ListItem,
     None,
+}
+
+/// Computed `flex-direction` (CSS Display Overflow / Flexbox §5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlexDirection {
+    Row,
+    RowReverse,
+    Column,
+    ColumnReverse,
+}
+
+/// Computed `flex-wrap`. Only `nowrap` and `wrap` are supported; `wrap-reverse`
+/// is **Planned** and is an invalid declaration (never faked).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlexWrap {
+    NoWrap,
+    Wrap,
+}
+
+/// Computed `justify-content` (main-axis distribution).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JustifyContent {
+    FlexStart,
+    Center,
+    FlexEnd,
+    SpaceBetween,
+    SpaceAround,
+}
+
+/// Computed `align-items` (cross-axis alignment of flex items).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlignItems {
+    Stretch,
+    Center,
+    FlexStart,
+    FlexEnd,
+}
+
+/// Computed `align-self` (per-item override of `align-items`).
+///
+/// `Auto` defers to the container's `align-items` at layout time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlignSelf {
+    Auto,
+    Stretch,
+    Center,
+    FlexStart,
+    FlexEnd,
 }
 
 /// A CSS length-ish value: `<length>`, `<percentage>`, or `auto`.
@@ -95,6 +163,25 @@ pub enum PositionMode {
     Fixed,
 }
 
+/// Computed `float`. The documented subset is `left`/`right`/`none`;
+/// `inline-start`/`inline-end` are invalid declarations (never faked).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Float {
+    None,
+    Left,
+    Right,
+}
+
+/// Computed `clear`. `none`/`left`/`right`/`both` are supported; other
+/// keywords are invalid declarations (never faked).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Clear {
+    None,
+    Left,
+    Right,
+    Both,
+}
+
 /// Computed `text-align` (`start`/`end` map to `Left`/`Right`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextAlign {
@@ -130,8 +217,18 @@ pub struct Color {
 }
 
 impl Color {
-    pub const TRANSPARENT: Color = Color { r: 0, g: 0, b: 0, a: 0 };
-    pub const BLACK: Color = Color { r: 0, g: 0, b: 0, a: 255 };
+    pub const TRANSPARENT: Color = Color {
+        r: 0,
+        g: 0,
+        b: 0,
+        a: 0,
+    };
+    pub const BLACK: Color = Color {
+        r: 0,
+        g: 0,
+        b: 0,
+        a: 255,
+    };
 }
 
 /// Per-side computed border colors (the `border-*-color` longhands).
@@ -176,6 +273,10 @@ pub struct ComputedStyle {
     pub border_color: BorderColors,
     pub box_sizing: BoxSizing,
     pub position: PositionMode,
+    /// `float` (initial `none`, non-inherited).
+    pub float: Float,
+    /// `clear` (initial `none`, non-inherited).
+    pub clear: Clear,
     pub top: SizeValue,
     pub right: SizeValue,
     pub bottom: SizeValue,
@@ -191,6 +292,27 @@ pub struct ComputedStyle {
     pub overflow_y: OverflowMode,
     pub color: Color,
     pub background_color: Color,
+    // --- Flexbox (additive extension of the frozen contract) ---
+    /// `flex-direction` (initial `row`).
+    pub flex_direction: FlexDirection,
+    /// `flex-wrap` (initial `nowrap`).
+    pub flex_wrap: FlexWrap,
+    /// `justify-content` (initial `flex-start`).
+    pub justify_content: JustifyContent,
+    /// `align-items` (initial `stretch`).
+    pub align_items: AlignItems,
+    /// `align-self` (initial `auto`).
+    pub align_self: AlignSelf,
+    /// `flex-grow` (initial `0`). Non-negative.
+    pub flex_grow: f32,
+    /// `flex-shrink` (initial `1`). Non-negative.
+    pub flex_shrink: f32,
+    /// `flex-basis` (initial `auto`); percentages stay in [`SizeValue`].
+    pub flex_basis: SizeValue,
+    /// `row-gap`: resolved against the content-box height (0 when indefinite).
+    pub row_gap: SizeValue,
+    /// `column-gap`: resolved against the content-box width.
+    pub column_gap: SizeValue,
 }
 
 impl Default for ComputedStyle {
@@ -206,11 +328,23 @@ impl Default for ComputedStyle {
                 bottom: SizeValue::Px(0.0),
                 left: SizeValue::Px(0.0),
             },
-            padding: EdgeF32 { top: 0.0, right: 0.0, bottom: 0.0, left: 0.0 },
-            border_width: EdgeF32 { top: 0.0, right: 0.0, bottom: 0.0, left: 0.0 },
+            padding: EdgeF32 {
+                top: 0.0,
+                right: 0.0,
+                bottom: 0.0,
+                left: 0.0,
+            },
+            border_width: EdgeF32 {
+                top: 0.0,
+                right: 0.0,
+                bottom: 0.0,
+                left: 0.0,
+            },
             border_color: BorderColors::default(),
             box_sizing: BoxSizing::ContentBox,
             position: PositionMode::Static,
+            float: Float::None,
+            clear: Clear::None,
             top: SizeValue::Auto,
             right: SizeValue::Auto,
             bottom: SizeValue::Auto,
@@ -224,19 +358,54 @@ impl Default for ComputedStyle {
             overflow_y: OverflowMode::Visible,
             color: Color::BLACK,
             background_color: Color::TRANSPARENT,
+            flex_direction: FlexDirection::Row,
+            flex_wrap: FlexWrap::NoWrap,
+            justify_content: JustifyContent::FlexStart,
+            align_items: AlignItems::Stretch,
+            align_self: AlignSelf::Auto,
+            flex_grow: 0.0,
+            flex_shrink: 1.0,
+            flex_basis: SizeValue::Auto,
+            row_gap: SizeValue::Px(0.0),
+            column_gap: SizeValue::Px(0.0),
         }
     }
 }
 
-/// The style engine: registered stylesheets plus cascade/compute machinery.
+/// The style engine: registered stylesheets, viewport, and cascade/compute
+/// machinery.
 pub struct StyleEngine {
     sheets: Vec<Stylesheet>,
+    viewport: Viewport,
 }
 
 impl StyleEngine {
-    /// Creates a style engine with no author sheets (initial values only).
+    /// Creates a style engine with no author sheets (initial values only)
+    /// and the default [`Viewport`] (800×600 CSS px at DPR 1).
     pub fn new() -> Self {
-        StyleEngine { sheets: Vec::new() }
+        StyleEngine {
+            sheets: Vec::new(),
+            viewport: Viewport::default(),
+        }
+    }
+
+    /// Creates a style engine with a caller-supplied viewport context.
+    pub fn with_viewport(viewport: Viewport) -> Self {
+        StyleEngine {
+            sheets: Vec::new(),
+            viewport,
+        }
+    }
+
+    /// Replaces the viewport used by subsequent [`Self::compute`] calls.
+    /// Existing computed styles are not invalidated or recomputed.
+    pub fn set_viewport(&mut self, viewport: Viewport) {
+        self.viewport = viewport;
+    }
+
+    /// The viewport currently used for media-query evaluation.
+    pub fn viewport(&self) -> Viewport {
+        self.viewport
     }
 
     /// Registers an author stylesheet (cascade order = registration order).
@@ -262,7 +431,18 @@ impl StyleEngine {
     /// **Implemented and tested** — see [`crate::compute`] for the exact
     /// value-computation semantics and documented limitations.
     pub fn compute(&self, doc: &Document, id: NodeId) -> ComputedStyle {
-        crate::compute::compute_for_node(&self.sheets, doc, id)
+        self.compute_with_viewport(doc, id, self.viewport)
+    }
+
+    /// Computes a style with an explicit viewport, overriding the engine's
+    /// stored viewport for this call (useful for one-off layout probes).
+    pub fn compute_with_viewport(
+        &self,
+        doc: &Document,
+        id: NodeId,
+        viewport: Viewport,
+    ) -> ComputedStyle {
+        crate::compute::compute_for_node(&self.sheets, doc, id, viewport)
     }
 }
 

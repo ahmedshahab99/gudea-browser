@@ -15,7 +15,9 @@ use gudea_tabs::{ScrollPosition, TabModel, TabState};
 fn suspension_keeps_session_data_in_model_and_store() {
     let mut m = TabModel::new();
     let ws = m.create_workspace("Main");
-    let t = m.create_tab(ws, "https://example.org/", "Example", 10).unwrap();
+    let t = m
+        .create_tab(ws, "https://example.org/", "Example", 10)
+        .unwrap();
     m.finish_load_tab(t, 20).unwrap();
     m.set_tab_scroll(t, Some(ScrollPosition::new(1.0, 2.0)))
         .unwrap();
@@ -49,7 +51,9 @@ fn suspended_session_data_survives_a_store_reopen() {
     let path = dir.path().join("suspended.kv");
     let mut m = TabModel::new();
     let ws = m.create_workspace("Main");
-    let t = m.create_tab(ws, "https://example.org/", "Example", 10).unwrap();
+    let t = m
+        .create_tab(ws, "https://example.org/", "Example", 10)
+        .unwrap();
     m.finish_load_tab(t, 20).unwrap();
     m.set_tab_scroll(t, Some(ScrollPosition::new(0.0, 900.0)))
         .unwrap();
@@ -77,11 +81,19 @@ fn suspended_session_data_survives_a_store_reopen() {
 fn wake_flow_clears_the_persisted_record() {
     let mut m = TabModel::new();
     let ws = m.create_workspace("Main");
-    let t = m.create_tab(ws, "https://example.org/", "Example", 10).unwrap();
+    let t = m
+        .create_tab(ws, "https://example.org/", "Example", 10)
+        .unwrap();
     m.finish_load_tab(t, 20).unwrap();
     let mut store = MemoryKv::new();
-    suspend_tab_persisting(&mut m, &mut store, t, SuspendReason::IdleTimeout { idle_ms: 5 }, 30)
-        .unwrap();
+    suspend_tab_persisting(
+        &mut m,
+        &mut store,
+        t,
+        SuspendReason::IdleTimeout { idle_ms: 5 },
+        30,
+    )
+    .unwrap();
     assert!(load_persisted(&store, t).is_some());
 
     let state = wake_tab_persisting(&mut m, &mut store, t, 40).unwrap();

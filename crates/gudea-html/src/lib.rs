@@ -16,6 +16,8 @@
 //! docs of [`tokenizer`] and [`tree_builder`] for exact coverage; unsupported
 //! areas are documented, never faked.
 
+#![forbid(unsafe_code)]
+
 pub mod entities_data;
 pub mod token;
 pub mod tokenizer;
@@ -23,7 +25,7 @@ pub mod tree_builder;
 
 pub use token::{Attribute, Token, TokenizeError};
 pub use tokenizer::Tokenizer;
-pub use tree_builder::{parse, ParseError, ParseResult};
+pub use tree_builder::{parse, parse_traced, ParseError, ParseResult, ParseTrace};
 
 /// Tokenizes an entire input string in one pass.
 ///

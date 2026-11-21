@@ -26,5 +26,10 @@
 # any of the three fields (or with an empty reason) is reported in the test
 # output and ignored, which means any corresponding mismatch fails loudly.
 #
-# STATUS: EMPTY — no mismatches were accepted when this file was created.
-# Every scenario in the corpus is expected to pass verbatim.
+# STATUS: one consciously accepted TOKEN-STREAM oracle defect in c18.
+# The scenario still passes serialization, DOM outline and parse-error checks;
+# only its hand-written token summary disagrees with the real tokenizer.
+
+path: conformance/scenarios/c18-empty-tags.md
+scenario: nameless-end-tag
+reason: The expected token summary assumes `</>` produces an EndTag with an empty name, but the tokenizer (and its existing unit tests) drop a nameless end tag with a recoverable error. The recovered DOM, serialization and parse error all match; only this one oracle token line is wrong.

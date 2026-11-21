@@ -17,6 +17,9 @@
 //!   `@container` blocks stored as nested rule lists; `@import` /
 //!   `@charset` / `@namespace` stored with raw preludes —
 //!   **Implemented and tested**.
+//! - `@media` preludes parsed into [`crate::media::MediaQueryList`] with
+//!   recorded errors and recovery on malformed preludes —
+//!   **Implemented and tested**.
 //! - Declaration parsing with `!important` detection; invalid declarations
 //!   dropped and recorded as errors — **Implemented and tested**.
 //! - Custom properties (`--x: ...`) preserved verbatim with their raw
@@ -41,6 +44,7 @@
 //!   **Parsed as declarations only**.
 
 use crate::error::ParseError;
+use crate::media::parse_media_query_list;
 use crate::selector::parse_selector_list_from_tokens;
 use crate::stylesheet::{AtRule, AtRuleBlock, Declaration, QualifiedRule, Rule, Stylesheet};
 use crate::token::{SpannedToken, Token};
@@ -217,9 +221,26 @@ impl<'a> Parser<'a> {
             }
         }
         let prelude = self.raw_text(prelude_start, prelude_end);
+        // Parse `@media` preludes into a structured AST. The raw prelude is
+        // still retained above for exact serialization. A malformed prelude
+        // is recorded as an error and yields `media: None`, which the engine
+        // treats as "does not match" (error recovery: keep the rest of the
+        // stylesheet).
+        let media = if name.eq_ignore_ascii_case("media") {
+            match parse_media_query_list(&self.tokens[prelude_start..prelude_end]) {
+                Ok(list) => Some(list),
+                Err(e) => {
+                    self.err(e.position, format!("invalid @media prelude: {}", e.message));
+                    None
+                }
+            }
+        } else {
+            None
+        };
         Some(AtRule {
             name,
             prelude,
+            media,
             block,
         })
     }

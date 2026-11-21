@@ -563,7 +563,11 @@ mod tests {
     fn suspend_from_loading_is_legal() {
         let mut t = tab();
         assert_eq!(
-            suspend(&mut t, SuspendReason::MemoryPressure(MemoryPressure::Critical), 50),
+            suspend(
+                &mut t,
+                SuspendReason::MemoryPressure(MemoryPressure::Critical),
+                50
+            ),
             Ok(TabState::Suspended)
         );
         // ...and closing a suspended tab is legal too.
@@ -593,7 +597,10 @@ mod tests {
             })
         );
         suspend(&mut t, SuspendReason::IdleTimeout { idle_ms: 1 }, 5).unwrap();
-        assert_eq!(suspend(&mut t, SuspendReason::IdleTimeout { idle_ms: 1 }, 6), Err(TransitionError::AlreadySuspended));
+        assert_eq!(
+            suspend(&mut t, SuspendReason::IdleTimeout { idle_ms: 1 }, 6),
+            Err(TransitionError::AlreadySuspended)
+        );
         assert_eq!(
             finish_load(&mut t, 7),
             Err(TransitionError::NotLoading {
@@ -602,8 +609,14 @@ mod tests {
         );
         close(&mut t).unwrap();
         // Closed is terminal: every event is rejected.
-        assert_eq!(finish_load(&mut t, 8), Err(TransitionError::ClosedIsTerminal));
-        assert_eq!(suspend(&mut t, SuspendReason::IdleTimeout { idle_ms: 0 }, 9), Err(TransitionError::ClosedIsTerminal));
+        assert_eq!(
+            finish_load(&mut t, 8),
+            Err(TransitionError::ClosedIsTerminal)
+        );
+        assert_eq!(
+            suspend(&mut t, SuspendReason::IdleTimeout { idle_ms: 0 }, 9),
+            Err(TransitionError::ClosedIsTerminal)
+        );
         assert_eq!(wake(&mut t, 10), Err(TransitionError::ClosedIsTerminal));
         assert_eq!(close(&mut t), Err(TransitionError::ClosedIsTerminal));
     }
@@ -671,7 +684,10 @@ mod tests {
         };
         assert_eq!(should_suspend(&no_hints, &t, 101, Some(&critical)), None);
         loading.state = TabState::Closed;
-        assert_eq!(should_suspend(&policy, &loading, 101, Some(&critical)), None);
+        assert_eq!(
+            should_suspend(&policy, &loading, 101, Some(&critical)),
+            None
+        );
     }
 
     #[test]

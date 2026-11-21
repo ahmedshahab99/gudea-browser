@@ -33,7 +33,9 @@ fn request_with_chunked_body_and_trailers_round_trips() {
 #[test]
 fn response_shapes_round_trip() {
     // Content-Length framed
-    roundtrip_response(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nhello");
+    roundtrip_response(
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nhello",
+    );
     // close-delimited (no framing headers)
     roundtrip_response(b"HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\n\r\nuntil close");
     // no-body status keeps its (ignored) Content-Length header verbatim
@@ -97,13 +99,7 @@ fn chunked_body_writes_multiple_chunks_and_reparses() {
     req.trailers.append("X-End", "1");
     let bytes = write_request(&req).unwrap();
     // 20000 bytes at 8 KiB per chunk = 3 chunks before the terminal one
-    assert_eq!(
-        bytes
-            .windows(5)
-            .filter(|w| *w == b"\r\n0\r\n")
-            .count(),
-        1
-    );
+    assert_eq!(bytes.windows(5).filter(|w| *w == b"\r\n0\r\n").count(), 1);
     let again = parse_request(&bytes).unwrap();
     assert_eq!(again.body, body);
     assert_eq!(again.trailers.get("x-end"), Some("1"));

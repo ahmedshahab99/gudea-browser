@@ -15,12 +15,8 @@ impl TempDir {
     /// Create `temp/gudea-tabs-<name>-<pid>-<n>`.
     pub fn new(name: &str) -> Self {
         let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let path = std::env::temp_dir().join(format!(
-            "gudea-tabs-{}-{}-{}",
-            name,
-            std::process::id(),
-            n
-        ));
+        let path =
+            std::env::temp_dir().join(format!("gudea-tabs-{}-{}-{}", name, std::process::id(), n));
         std::fs::create_dir_all(&path).expect("create temp dir");
         TempDir { path }
     }

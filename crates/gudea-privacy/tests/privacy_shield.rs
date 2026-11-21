@@ -5,7 +5,7 @@
 //! Planned — see the crate docs).
 
 use gudea_privacy::{
-    parse_rules, Action, DecisionReason, Request, ResourceType, RuleSet,
+    parse_rules, Action, Combinator, DecisionReason, Element, Request, ResourceType, RuleSet,
 };
 
 const SYNTHETIC_LIST: &str = r"
@@ -28,7 +28,11 @@ const SYNTHETIC_LIST: &str = r"
 
 fn ruleset() -> RuleSet {
     let (set, errors) = RuleSet::from_text(SYNTHETIC_LIST);
-    assert!(errors.is_empty(), "synthetic list must parse cleanly: {:?}", errors);
+    assert!(
+        errors.is_empty(),
+        "synthetic list must parse cleanly: {:?}",
+        errors
+    );
     set
 }
 
@@ -48,7 +52,11 @@ fn synthetic_list_parses_with_expected_rule_count() {
 #[test]
 fn domain_anchored_tracker_is_blocked_with_reporting() {
     let set = ruleset();
-    let d = set.check(&req("https://sub.tracker.test/t.js", ResourceType::Script, "news.test"));
+    let d = set.check(&req(
+        "https://sub.tracker.test/t.js",
+        ResourceType::Script,
+        "news.test",
+    ));
     assert_eq!(d.action, Action::Block);
     assert_eq!(d.reason, DecisionReason::Blocked);
     assert_eq!(d.matched_rule, Some(0));
@@ -58,9 +66,17 @@ fn domain_anchored_tracker_is_blocked_with_reporting() {
 #[test]
 fn third_party_option_gates_ads_rule() {
     let set = ruleset();
-    let third = set.check(&req("https://ads.example.com/a.js", ResourceType::Script, "other.test"));
+    let third = set.check(&req(
+        "https://ads.example.com/a.js",
+        ResourceType::Script,
+        "other.test",
+    ));
     assert_eq!(third.action, Action::Block);
-    let first = set.check(&req("https://ads.example.com/a.js", ResourceType::Script, "www.example.com"));
+    let first = set.check(&req(
+        "https://ads.example.com/a.js",
+        ResourceType::Script,
+        "www.example.com",
+    ));
     assert_eq!(first.action, Action::Allow);
     assert_eq!(first.reason, DecisionReason::AllowedNoMatch);
 }
@@ -70,7 +86,11 @@ fn exception_beats_block_for_allowed_ad_path() {
     let set = ruleset();
     // @@||cdn.ok.test/ads/$image allows this image fetch that the wildcard
     // gif / tracker rules would otherwise contest; the exception wins.
-    let d = set.check(&req("https://cdn.ok.test/ads/ban.png", ResourceType::Image, "news.test"));
+    let d = set.check(&req(
+        "https://cdn.ok.test/ads/ban.png",
+        ResourceType::Image,
+        "news.test",
+    ));
     assert_eq!(d.action, Action::Allow);
     assert_eq!(d.reason, DecisionReason::AllowedByException);
 }
@@ -78,7 +98,11 @@ fn exception_beats_block_for_allowed_ad_path() {
 #[test]
 fn important_block_beats_exception() {
     let set = ruleset();
-    let d = set.check(&req("https://malware.test/x.js", ResourceType::Script, "malware.test"));
+    let d = set.check(&req(
+        "https://malware.test/x.js",
+        ResourceType::Script,
+        "malware.test",
+    ));
     assert_eq!(d.action, Action::Block);
     assert_eq!(d.reason, DecisionReason::BlockedImportant);
 }
@@ -86,40 +110,80 @@ fn important_block_beats_exception() {
 #[test]
 fn domain_option_on_page_host() {
     let set = ruleset();
-    let on_shop = set.check(&req("https://cdn.test/widget.js", ResourceType::Script, "shop.test"));
+    let on_shop = set.check(&req(
+        "https://cdn.test/widget.js",
+        ResourceType::Script,
+        "shop.test",
+    ));
     assert_eq!(on_shop.action, Action::Block);
-    let on_old = set.check(&req("https://cdn.test/widget.js", ResourceType::Script, "old.shop.test"));
+    let on_old = set.check(&req(
+        "https://cdn.test/widget.js",
+        ResourceType::Script,
+        "old.shop.test",
+    ));
     assert_eq!(on_old.action, Action::Allow);
-    let on_other = set.check(&req("https://cdn.test/widget.js", ResourceType::Script, "blog.test"));
+    let on_other = set.check(&req(
+        "https://cdn.test/widget.js",
+        ResourceType::Script,
+        "blog.test",
+    ));
     assert_eq!(on_other.action, Action::Allow);
 }
 
 #[test]
 fn negated_domain_option_applies_to_first_party_only() {
     let set = ruleset();
-    let first = set.check(&req("https://metrics.test/m", ResourceType::Xhr, "metrics.test"));
+    let first = set.check(&req(
+        "https://metrics.test/m",
+        ResourceType::Xhr,
+        "metrics.test",
+    ));
     assert_eq!(first.action, Action::Block);
-    let third = set.check(&req("https://metrics.test/m", ResourceType::Xhr, "news.test"));
+    let third = set.check(&req(
+        "https://metrics.test/m",
+        ResourceType::Xhr,
+        "news.test",
+    ));
     assert_eq!(third.action, Action::Allow);
 }
 
 #[test]
 fn media_type_and_domain_combine() {
     let set = ruleset();
-    let media = set.check(&req("https://v.test/video/1.mp4", ResourceType::Media, "site.test"));
+    let media = set.check(&req(
+        "https://v.test/video/1.mp4",
+        ResourceType::Media,
+        "site.test",
+    ));
     assert_eq!(media.action, Action::Block);
-    let on_news = set.check(&req("https://v.test/video/1.mp4", ResourceType::Media, "news.test"));
+    let on_news = set.check(&req(
+        "https://v.test/video/1.mp4",
+        ResourceType::Media,
+        "news.test",
+    ));
     assert_eq!(on_news.action, Action::Allow);
-    let script = set.check(&req("https://v.test/video/1.mp4", ResourceType::Script, "site.test"));
+    let script = set.check(&req(
+        "https://v.test/video/1.mp4",
+        ResourceType::Script,
+        "site.test",
+    ));
     assert_eq!(script.action, Action::Allow);
 }
 
 #[test]
 fn wildcard_gif_rule_matches() {
     let set = ruleset();
-    let d = set.check(&req("https://x.test/pixel/track.gif", ResourceType::Image, "x.test"));
+    let d = set.check(&req(
+        "https://x.test/pixel/track.gif",
+        ResourceType::Image,
+        "x.test",
+    ));
     assert_eq!(d.action, Action::Block);
-    let no = set.check(&req("https://x.test/pixel/track.png", ResourceType::Image, "x.test"));
+    let no = set.check(&req(
+        "https://x.test/pixel/track.png",
+        ResourceType::Image,
+        "x.test",
+    ));
     assert_eq!(no.action, Action::Allow);
 }
 
@@ -127,7 +191,11 @@ fn wildcard_gif_rule_matches() {
 fn matching_rules_lists_all_hits_for_dashboard() {
     let set = ruleset();
     // ||tracker.test^ (id 0) and /pixel/*.gif (id 2) can both match.
-    let ids = set.matching_rules(&req("https://tracker.test/pixel/a.gif", ResourceType::Image, "site.test"));
+    let ids = set.matching_rules(&req(
+        "https://tracker.test/pixel/a.gif",
+        ResourceType::Image,
+        "site.test",
+    ));
     assert_eq!(ids, vec![0, 2]);
 }
 
@@ -138,4 +206,197 @@ fn malformed_rules_are_reported_not_applied() {
     assert_eq!(errors.len(), 1);
     assert!(errors[0].reason.contains("unsupported option"));
     assert_eq!(errors[0].line, 2);
+}
+
+// ----- New end-to-end coverage -----
+
+#[test]
+fn synthetic_list_regression_all_existing_decisions() {
+    let set = ruleset();
+    let cases = [
+        (
+            "https://sub.tracker.test/t.js",
+            ResourceType::Script,
+            "news.test",
+            Action::Block,
+        ),
+        (
+            "https://ads.example.com/a.js",
+            ResourceType::Script,
+            "other.test",
+            Action::Block,
+        ),
+        (
+            "https://ads.example.com/a.js",
+            ResourceType::Script,
+            "www.example.com",
+            Action::Allow,
+        ),
+        (
+            "https://cdn.ok.test/ads/ban.png",
+            ResourceType::Image,
+            "news.test",
+            Action::Allow,
+        ),
+        (
+            "https://malware.test/x.js",
+            ResourceType::Script,
+            "malware.test",
+            Action::Block,
+        ),
+        (
+            "https://x.test/pixel/track.gif",
+            ResourceType::Image,
+            "x.test",
+            Action::Block,
+        ),
+    ];
+    for (url, rt, page, expected) in cases {
+        assert_eq!(set.check(&req(url, rt, page)).action, expected, "{url}");
+    }
+}
+
+#[test]
+fn tilde_domain_option_end_to_end() {
+    let (set, errors) = RuleSet::from_text("/widget.js$~domain=allowed.test\n");
+    assert!(errors.is_empty());
+    assert_eq!(
+        set.check(&req(
+            "https://cdn.test/widget.js",
+            ResourceType::Script,
+            "allowed.test"
+        ))
+        .action,
+        Action::Allow
+    );
+    assert_eq!(
+        set.check(&req(
+            "https://cdn.test/widget.js",
+            ResourceType::Script,
+            "www.allowed.test"
+        ))
+        .action,
+        Action::Allow
+    );
+    assert_eq!(
+        set.check(&req(
+            "https://cdn.test/widget.js",
+            ResourceType::Script,
+            "other.test"
+        ))
+        .action,
+        Action::Block
+    );
+}
+
+#[test]
+fn wildcard_and_boundary_regression_end_to_end() {
+    let (set, errors) = RuleSet::from_text("/pixel/*.gif\nad^banner\n|https://exact.test/x.js|\n");
+    assert!(errors.is_empty());
+    assert_eq!(
+        set.check(&req(
+            "https://x.test/pixel/a/b/track.gif",
+            ResourceType::Image,
+            "x.test"
+        ))
+        .action,
+        Action::Block
+    );
+    assert_eq!(
+        set.check(&req(
+            "https://x.test/ad/banner/1.js",
+            ResourceType::Script,
+            "x.test"
+        ))
+        .action,
+        Action::Block
+    );
+    assert_eq!(
+        set.check(&req(
+            "https://x.test/ad-banner/1.js",
+            ResourceType::Script,
+            "x.test"
+        ))
+        .action,
+        Action::Allow
+    );
+    assert_eq!(
+        set.check(&req(
+            "https://exact.test/x.js",
+            ResourceType::Script,
+            "x.test"
+        ))
+        .action,
+        Action::Block
+    );
+    assert_eq!(
+        set.check(&req(
+            "https://exact.test/x.js?v=2",
+            ResourceType::Script,
+            "x.test"
+        ))
+        .action,
+        Action::Allow
+    );
+}
+
+#[test]
+fn exception_override_regression_end_to_end() {
+    let (set, errors) = RuleSet::from_text("/ads/\n@@/ads/$domain=ok.test\n/ads/$important\n");
+    assert!(errors.is_empty());
+    let d = set.check(&req(
+        "https://cdn.test/ads/1.js",
+        ResourceType::Script,
+        "ok.test",
+    ));
+    assert_eq!(d.action, Action::Block);
+    assert_eq!(d.reason, DecisionReason::BlockedImportant);
+    assert_eq!(d.matched_rule_text.as_deref(), Some("/ads/$important"));
+
+    let (without_important, errors) = RuleSet::from_text("/ads/\n@@/ads/$domain=ok.test\n");
+    assert!(errors.is_empty());
+    let d = without_important.check(&req(
+        "https://cdn.test/ads/1.js",
+        ResourceType::Script,
+        "ok.test",
+    ));
+    assert_eq!(d.reason, DecisionReason::AllowedByException);
+}
+
+#[test]
+fn element_combinators_end_to_end() {
+    let (set, errors) = RuleSet::from_text(
+        "example.com##div.content > .ad\nexample.com##main .promo\nexample.com#@#main .promo\n",
+    );
+    assert!(errors.is_empty());
+
+    let parent = Element::new("div", None, &["content"]);
+    let ancestors = [parent];
+    let child = Element::with_ancestors("span", None, &["ad"], &ancestors);
+    let d = set.check_element("https://example.com/p", &child);
+    assert_eq!(d.action, Action::Block);
+    assert_eq!(
+        d.matched_rule_text.as_deref(),
+        Some("example.com##div.content > .ad")
+    );
+
+    // The descendant hide is overridden by its # @ # exception.
+    let main = Element::new("main", None, &[]);
+    let ancestors = [main];
+    let nested = Element::with_ancestors("p", None, &["promo"], &ancestors);
+    let d = set.check_element("https://example.com/p", &nested);
+    assert_eq!(d.action, Action::Allow);
+    assert_eq!(d.reason, DecisionReason::AllowedByException);
+}
+
+#[test]
+fn selector_combinator_tokens_are_exposed() {
+    let (set, errors) = RuleSet::from_text("##div.content > .ad\n");
+    assert!(errors.is_empty());
+    let rule = set.rule(0).unwrap();
+    let element = rule.element.as_ref().unwrap();
+    assert_eq!(element.selectors.len(), 2);
+    assert_eq!(element.selectors[0].combinator, Combinator::Root);
+    assert_eq!(element.selectors[1].combinator, Combinator::Child);
+    assert_eq!(element.groups, vec![(0, 2)]);
 }

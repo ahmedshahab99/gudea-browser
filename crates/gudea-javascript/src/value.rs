@@ -38,11 +38,13 @@
 //! - **Planned** (never faked): BigInt, Symbol, full builtin prototypes
 //!   (`Object`/`Array`/`String`/`Number`/`Math`/`JSON`/`Promise`/`RegExp`/
 //!   `Map`/`Set`), property attributes (writable/enumerable/configurable),
-//!   Proxy, typed arrays. Objects currently expose *no* builtin methods; the
-//!   default `ToPrimitive` behavior of `Object.prototype`/`Array.prototype`
-//!   is emulated inside [`Value::to_primitive`] (documented divergence:
-//!   functions stringify to `"[object Function]"` — a source printer for
-//!   `Function.prototype.toString` is **Planned**).
+//!   Proxy, typed arrays. A deterministic builtin subset lives in
+//!   [`crate::builtins`] and is resolved *by name* in
+//!   [`crate::interp::get_property`] (there are still no real prototype
+//!   objects). The default `ToPrimitive` behavior of `Object.prototype`/
+//!   `Array.prototype` is emulated inside [`Value::to_primitive`] (documented
+//!   divergence: functions stringify to `"[object Function]"` — a source
+//!   printer for `Function.prototype.toString` is **Planned**).
 
 use crate::ast::{Expr, Pattern, Stmt};
 use crate::env::EnvRef;
@@ -376,14 +378,22 @@ pub fn parse_number_literal(raw: &str) -> Result<f64, JsError> {
         None => (false, s),
     };
     let n = if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        u64::from_str_radix(hex, 16).map(|v| v as f64).unwrap_or(f64::NAN)
+        u64::from_str_radix(hex, 16)
+            .map(|v| v as f64)
+            .unwrap_or(f64::NAN)
     } else if let Some(o) = s.strip_prefix("0o").or_else(|| s.strip_prefix("0O")) {
-        u64::from_str_radix(o, 8).map(|v| v as f64).unwrap_or(f64::NAN)
+        u64::from_str_radix(o, 8)
+            .map(|v| v as f64)
+            .unwrap_or(f64::NAN)
     } else if let Some(b) = s.strip_prefix("0b").or_else(|| s.strip_prefix("0B")) {
-        u64::from_str_radix(b, 2).map(|v| v as f64).unwrap_or(f64::NAN)
+        u64::from_str_radix(b, 2)
+            .map(|v| v as f64)
+            .unwrap_or(f64::NAN)
     } else if s.len() > 1 && s.starts_with('0') && s.bytes().all(|c| c.is_ascii_digit()) {
         // Legacy octal (sloppy mode accepted it; tokenizer flagged it).
-        u64::from_str_radix(&s[1..], 8).map(|v| v as f64).unwrap_or(f64::NAN)
+        u64::from_str_radix(&s[1..], 8)
+            .map(|v| v as f64)
+            .unwrap_or(f64::NAN)
     } else if s.ends_with('n') {
         // BigInt literal — parse-only support; runtime is Planned.
         return Err(JsError::internal(
@@ -403,13 +413,19 @@ pub fn string_to_number(s: &str) -> f64 {
         return 0.0;
     }
     if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
-        return u64::from_str_radix(hex, 16).map(|v| v as f64).unwrap_or(f64::NAN);
+        return u64::from_str_radix(hex, 16)
+            .map(|v| v as f64)
+            .unwrap_or(f64::NAN);
     }
     if let Some(o) = t.strip_prefix("0o").or_else(|| t.strip_prefix("0O")) {
-        return u64::from_str_radix(o, 8).map(|v| v as f64).unwrap_or(f64::NAN);
+        return u64::from_str_radix(o, 8)
+            .map(|v| v as f64)
+            .unwrap_or(f64::NAN);
     }
     if let Some(b) = t.strip_prefix("0b").or_else(|| t.strip_prefix("0B")) {
-        return u64::from_str_radix(b, 2).map(|v| v as f64).unwrap_or(f64::NAN);
+        return u64::from_str_radix(b, 2)
+            .map(|v| v as f64)
+            .unwrap_or(f64::NAN);
     }
     match t {
         "Infinity" | "+Infinity" => return f64::INFINITY,
@@ -505,7 +521,9 @@ impl Value {
             };
             let callable = match &f {
                 Property::Data(Value::Object(fobj)) => fobj.borrow().is_callable(),
-                Property::Accessor { getter: Some(g), .. } => g.is_callable(),
+                Property::Accessor {
+                    getter: Some(g), ..
+                } => g.is_callable(),
                 _ => false,
             };
             if !callable {
@@ -515,9 +533,9 @@ impl Value {
                 Property::Data(Value::Object(fobj)) => {
                     crate::interp::call_raw(&Value::Object(fobj.clone()), self.clone(), vec![])?
                 }
-                Property::Accessor { getter: Some(g), .. } => {
-                    crate::interp::call_raw(g, self.clone(), vec![])?
-                }
+                Property::Accessor {
+                    getter: Some(g), ..
+                } => crate::interp::call_raw(g, self.clone(), vec![])?,
                 _ => continue,
             };
             if !matches!(r, Value::Object(_)) {
@@ -629,9 +647,7 @@ fn default_to_string_tag(v: &Value) -> String {
                     }
                     parts.join(",")
                 }
-                ObjectKind::Function(_) | ObjectKind::Native(_) => {
-                    "[object Function]".to_string()
-                }
+                ObjectKind::Function(_) | ObjectKind::Native(_) => "[object Function]".to_string(),
                 _ => "[object Object]".to_string(),
             }
         }

@@ -7,5 +7,14 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+gudea-css = { path = "../gudea-css" }
 gudea-dom = { path = "../gudea-dom" }
+gudea-engine = { path = "../gudea-engine" }
 gudea-html = { path = "../gudea-html" }
+gudea-javascript = { path = "../gudea-javascript" }
+gudea-layout = { path = "../gudea-layout" }
+gudea-privacy = { path = "../gudea-privacy" }
+# Newer conformance families (c61+): pure decision tables and host runtime.
+gudea-network = { path = "../gudea-network" }
+gudea-security = { path = "../gudea-security" }
+gudea-webapi = { path = "../gudea-webapi" }

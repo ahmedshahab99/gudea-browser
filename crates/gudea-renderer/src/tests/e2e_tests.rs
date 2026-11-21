@@ -21,9 +21,11 @@ fn end_to_end_styled_tree_pixels() {
 
     // Child: opaque red block, no border.
     let child_style = style_with(rgb(255, 0, 0), Color::TRANSPARENT, 0.0);
-    root
-        .children
-        .push(make_box(BoxKind::Block, child_style, Rect::new(4.0, 4.0, 12.0, 8.0)));
+    root.children.push(make_box(
+        BoxKind::Block,
+        child_style,
+        Rect::new(4.0, 4.0, 12.0, 8.0),
+    ));
 
     // Text run "HI" at (4, 16), micro-font scale 1 (font_size 7).
     let text_style = style_with(Color::TRANSPARENT, rgb(0, 0, 0), 0.0);
@@ -33,10 +35,22 @@ fn end_to_end_styled_tree_pixels() {
 
     let list = build_display_list(&root);
     assert_eq!(list.len(), 4, "root bg, root border, child bg, text");
-    assert!(matches!(list.commands()[0], DisplayCommand::FillRect { .. }));
-    assert!(matches!(list.commands()[1], DisplayCommand::DrawBorder { .. }));
-    assert!(matches!(list.commands()[2], DisplayCommand::FillRect { .. }));
-    assert!(matches!(list.commands()[3], DisplayCommand::DrawText { .. }));
+    assert!(matches!(
+        list.commands()[0],
+        DisplayCommand::FillRect { .. }
+    ));
+    assert!(matches!(
+        list.commands()[1],
+        DisplayCommand::DrawBorder { .. }
+    ));
+    assert!(matches!(
+        list.commands()[2],
+        DisplayCommand::FillRect { .. }
+    ));
+    assert!(matches!(
+        list.commands()[3],
+        DisplayCommand::DrawText { .. }
+    ));
 
     let canvas = render_to_canvas(&list, 40, 30, Some(rgb(255, 255, 255)));
 
@@ -74,9 +88,11 @@ fn end_to_end_overflow_clip() {
     root.clip_rect = Some(Rect::new(2.0, 2.0, 16.0, 16.0)); // padding box
 
     let child_style = style_with(rgb(255, 0, 0), Color::TRANSPARENT, 0.0);
-    root
-        .children
-        .push(make_box(BoxKind::Block, child_style, Rect::new(0.0, 0.0, 24.0, 24.0)));
+    root.children.push(make_box(
+        BoxKind::Block,
+        child_style,
+        Rect::new(0.0, 0.0, 24.0, 24.0),
+    ));
 
     let list = build_display_list(&root);
     assert_eq!(list.len(), 3);
@@ -86,7 +102,10 @@ fn end_to_end_overflow_clip() {
             rect
         } if rect == Rect::new(2.0, 2.0, 16.0, 16.0)
     ));
-    assert!(matches!(list.commands()[1], DisplayCommand::FillRect { .. }));
+    assert!(matches!(
+        list.commands()[1],
+        DisplayCommand::FillRect { .. }
+    ));
     assert!(matches!(list.commands()[2], DisplayCommand::PopClip));
 
     let canvas = render_to_canvas(&list, 24, 24, Some(rgb(255, 255, 255)));
@@ -111,7 +130,10 @@ fn end_to_end_default_style_tree() {
 
     let list = build_display_list(&root);
     assert_eq!(list.len(), 1);
-    assert!(matches!(list.commands()[0], DisplayCommand::DrawText { .. }));
+    assert!(matches!(
+        list.commands()[0],
+        DisplayCommand::DrawText { .. }
+    ));
 
     let canvas = render_to_canvas(&list, 30, 20, Some(rgb(255, 255, 255)));
     // 'A' = 01110/10001/10001/11111/10001/10001/10001 at (2, 2).
@@ -128,9 +150,11 @@ fn end_to_end_render_smoke_files() {
     let root_style = style_with(rgb(240, 240, 240), rgb(0, 0, 0), 1.0);
     let mut root = make_box(BoxKind::Block, root_style, Rect::new(0.0, 0.0, 16.0, 16.0));
     let child_style = style_with(rgba(255, 0, 0, 128), Color::TRANSPARENT, 0.0);
-    root
-        .children
-        .push(make_box(BoxKind::Block, child_style, Rect::new(2.0, 2.0, 12.0, 12.0)));
+    root.children.push(make_box(
+        BoxKind::Block,
+        child_style,
+        Rect::new(2.0, 2.0, 12.0, 12.0),
+    ));
 
     let list = build_display_list(&root);
     let dir = std::env::temp_dir().join("gudea-renderer-tests");

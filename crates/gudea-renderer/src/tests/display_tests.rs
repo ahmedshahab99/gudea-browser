@@ -14,11 +14,19 @@ use super::{fragment, make_box, rgb, style_with};
 fn nested_box_command_order() {
     let parent_style = style_with(rgb(255, 0, 0), rgb(0, 0, 0), 2.0);
     let child_style = style_with(rgb(0, 0, 255), rgb(0, 255, 0), 0.0);
-    let mut parent = make_box(BoxKind::Block, parent_style, Rect::new(0.0, 0.0, 40.0, 30.0));
+    let mut parent = make_box(
+        BoxKind::Block,
+        parent_style,
+        Rect::new(0.0, 0.0, 40.0, 30.0),
+    );
     let child = make_box(BoxKind::Block, child_style, Rect::new(4.0, 4.0, 10.0, 10.0));
 
     // A text box below the child (later sibling paints above), two runs.
-    let mut text = make_box(BoxKind::Text, style_with(Color::TRANSPARENT, rgb(0, 255, 0), 0.0), Rect::new(4.0, 16.0, 12.0, 7.0));
+    let mut text = make_box(
+        BoxKind::Text,
+        style_with(Color::TRANSPARENT, rgb(0, 255, 0), 0.0),
+        Rect::new(4.0, 16.0, 12.0, 7.0),
+    );
     text.fragments.push(fragment(4.0, 16.0, "hi", 7.0));
     text.fragments.push(fragment(10.0, 16.0, "!", 7.0));
     parent.children.push(child);
@@ -82,7 +90,10 @@ fn nested_box_command_order() {
         }
         other => panic!("expected DrawText, got {:?}", other),
     }
-    assert!(matches!(list.commands()[4], DisplayCommand::DrawText { .. }));
+    assert!(matches!(
+        list.commands()[4],
+        DisplayCommand::DrawText { .. }
+    ));
 }
 
 /// An overflow clip wraps the box's content and descendants, but the box's
@@ -98,9 +109,11 @@ fn clip_rect_wraps_content_after_own_paint() {
     let mut box_ = make_box(BoxKind::Block, style, Rect::new(0.0, 0.0, 30.0, 30.0));
     box_.clip_rect = Some(Rect::new(2.0, 2.0, 10.0, 10.0));
     let child_style = style_with(rgb(200, 0, 0), rgb(0, 0, 0), 0.0);
-    box_
-        .children
-        .push(make_box(BoxKind::Block, child_style, Rect::new(5.0, 5.0, 8.0, 8.0)));
+    box_.children.push(make_box(
+        BoxKind::Block,
+        child_style,
+        Rect::new(5.0, 5.0, 8.0, 8.0),
+    ));
 
     let list = build_display_list(&box_);
     assert_eq!(list.len(), 4);
@@ -127,13 +140,19 @@ fn clip_rect_wraps_content_after_own_paint() {
 fn later_siblings_paint_above() {
     let s = style_with(rgb(255, 0, 0), rgb(0, 0, 0), 0.0);
     let s2 = style_with(rgb(0, 0, 255), rgb(0, 0, 0), 0.0);
-    let mut parent = make_box(BoxKind::Block, style_with(Color::TRANSPARENT, Color::TRANSPARENT, 0.0), Rect::new(0.0, 0.0, 20.0, 20.0));
+    let mut parent = make_box(
+        BoxKind::Block,
+        style_with(Color::TRANSPARENT, Color::TRANSPARENT, 0.0),
+        Rect::new(0.0, 0.0, 20.0, 20.0),
+    );
     parent
         .children
         .push(make_box(BoxKind::Block, s, Rect::new(0.0, 0.0, 10.0, 10.0)));
-    parent
-        .children
-        .push(make_box(BoxKind::Block, s2, Rect::new(5.0, 0.0, 10.0, 10.0)));
+    parent.children.push(make_box(
+        BoxKind::Block,
+        s2,
+        Rect::new(5.0, 0.0, 10.0, 10.0),
+    ));
 
     let list = build_display_list(&parent);
     assert_eq!(list.len(), 2);

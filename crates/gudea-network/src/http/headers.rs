@@ -84,7 +84,9 @@ impl Headers {
 
     /// True when at least one field line has this name.
     pub fn contains(&self, name: &str) -> bool {
-        self.entries.iter().any(|(n, _)| n.eq_ignore_ascii_case(name))
+        self.entries
+            .iter()
+            .any(|(n, _)| n.eq_ignore_ascii_case(name))
     }
 
     /// Remove every field line with this name; returns how many were
@@ -97,8 +99,6 @@ impl Headers {
 
     /// Iterate field lines in wire order as `(name, value)` pairs.
     pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.entries
-            .iter()
-            .map(|(n, v)| (n.as_str(), v.as_str()))
+        self.entries.iter().map(|(n, v)| (n.as_str(), v.as_str()))
     }
 }

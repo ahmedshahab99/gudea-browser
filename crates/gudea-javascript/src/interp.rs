@@ -55,10 +55,12 @@
 //! - Class fields, private names (`#x`), static blocks, computed method keys
 //!   with side effects ordering quirks — fields/private/static blocks raise
 //!   an engine error when a class containing them is evaluated.
-//! - Full builtin library (`Object`/`Array`/`String`/`Number`/`Math`/`JSON`/
-//!   `Promise`/`RegExp`/`Map`/`Set`, `globalThis`) — **Planned**. Only the
-//!   `Error`/`TypeError`/`ReferenceError`/`RangeError` constructors and the
-//!   `undefined`/`NaN`/`Infinity` globals exist.
+//! - Deterministic builtin subset ([`crate::builtins`]) — **Implemented and
+//!   tested**: `Array.prototype` (10 methods), `String.prototype` (9 methods),
+//!   `Object` statics, `Math` (no `random`), global conversions and
+//!   `Array.isArray`, plus the `Error` family and `undefined`/`NaN`/`Infinity`.
+//!   `JSON`/`Promise`/`RegExp`/`Map`/`Set`/`globalThis`, boxed wrappers and
+//!   full prototype objects — **Planned**.
 //! - Property attributes (writable/enumerable/configurable), symbols,
 //!   proxies, proper tail calls — **Planned**.
 //!
@@ -77,15 +79,15 @@
 //! parser consumed there) — see [`for_head_decl_kind`].
 
 use crate::ast::{
-    ArrowBody, Class, ClassMember, Expr, ForInit, Function, MethodDef, MethodKind,
-    ObjectPatProp, ObjectProp, Pattern, Program, PropKey, Stmt, TemplateExpr, VarDecl, VarKind,
+    ArrowBody, Class, ClassMember, Expr, ForInit, Function, MethodDef, MethodKind, ObjectPatProp,
+    ObjectProp, Pattern, Program, PropKey, Stmt, TemplateExpr, VarDecl, VarKind,
 };
 use crate::env::{BindingKind, Env, EnvRef};
 use crate::error::{JsError, JsErrorKind};
 use crate::span::Span;
 use crate::value::{
-    number_to_js_string, parse_array_index, parse_number_literal, ClassInfo, FuncBody, JsFunction,
-    JsObject, NativeFn, ObjectKind, ObjectRef, Property, Value,
+    find_property_raw, number_to_js_string, parse_array_index, parse_number_literal, ClassInfo,
+    FuncBody, JsFunction, JsObject, NativeFn, ObjectKind, ObjectRef, Property, Value,
 };
 use std::rc::Rc;
 
@@ -137,6 +139,40 @@ impl Interp {
         }
     }
 
+    /// Create an interpreter with builtins **and** host-provided globals
+    /// installed. Hosts are declared as builtin bindings in the global
+    /// environment, so they are visible to every function the script creates
+    /// (functions capture the global environment).
+    ///
+    /// Host globals may be primitives or objects — in particular objects
+    /// built from [`crate::value::JsObject`] with
+    /// [`crate::value::ObjectKind::Native`] callable properties, which is how
+    /// embedding crates (e.g. `gudea-webapi`) expose host APIs without any
+    /// `unsafe` code. Redeclaration of an existing name overwrites it.
+    pub fn new_with_hosts<I>(source: &str, hosts: I) -> Interp
+    where
+        I: IntoIterator<Item = (String, Value)>,
+    {
+        let mut interp = Interp::new(source);
+        for (name, value) in hosts {
+            interp.install_host(&name, value);
+        }
+        interp
+    }
+
+    /// Install (or replace) a host binding in this interpreter's global
+    /// environment. Safe to call at any time, including after a program has
+    /// already run.
+    pub fn install_host(&mut self, name: &str, value: Value) {
+        Env::declare(&self.global, name, value, BindingKind::Builtin);
+    }
+
+    /// The interpreter's global environment, exposed so a host can build
+    /// forwarding objects (e.g. a `window` alias) with its own accessors.
+    pub fn global_env(&self) -> EnvRef {
+        self.global.clone()
+    }
+
     /// Evaluate a parsed program; returns the program completion value.
     pub fn run_program(&mut self, program: &Program) -> Result<Value, JsError> {
         let mut ctx = Ctx::default();
@@ -175,12 +211,25 @@ impl Interp {
 /// `ToPrimitive`, e.g. user-defined `toString`/`valueOf`). The callee's
 /// captured environment chain already contains its globals.
 pub fn call_raw(f: &Value, this: Value, args: Vec<Value>) -> Result<Value, JsError> {
-    let mut interp = Interp::new("");
-    interp.call_value(f, this, args, Value::Undefined, Span::default())
+    call_raw_with_source(f, this, args, "", Span::default())
 }
 
-/// Install the minimal global bindings (`undefined`, `NaN`, `Infinity` and
-/// the `Error` family). The full builtin library is **Planned**.
+/// Like [`call_raw`], but builds the temporary interpreter with `source` so
+/// errors raised inside a native-builtin callback keep their original
+/// line/column (AST spans are byte offsets into that same source).
+pub(crate) fn call_raw_with_source(
+    f: &Value,
+    this: Value,
+    args: Vec<Value>,
+    source: &str,
+    span: Span,
+) -> Result<Value, JsError> {
+    let mut interp = Interp::new(source);
+    interp.call_value(f, this, args, Value::Undefined, span)
+}
+
+/// Install global bindings: `undefined`, `NaN`, `Infinity`, the `Error` family,
+/// and the deterministic builtin subset from [`crate::builtins`].
 fn install_builtins(global: &EnvRef) {
     Env::declare(global, "undefined", Value::Undefined, BindingKind::Builtin);
     Env::declare(global, "NaN", Value::Number(f64::NAN), BindingKind::Builtin);
@@ -203,6 +252,7 @@ fn install_builtins(global: &EnvRef) {
             BindingKind::Builtin,
         );
     }
+    crate::builtins::install(global);
 }
 
 /// Build a minimal error object (`name`, `message` own properties). Used by
@@ -319,7 +369,8 @@ fn collect_var_names(src: &str, stmt: &Stmt, out: &mut Vec<String>) {
             span,
             ..
         } => {
-            if for_head_decl_kind(src, *span, target_span(target), object_span(object)) == Some(VarKind::Var)
+            if for_head_decl_kind(src, *span, target_span(target), object_span(object))
+                == Some(VarKind::Var)
             {
                 collect_pattern_names(target, out);
             }
@@ -447,8 +498,7 @@ fn for_head_decl_kind(src: &str, stmt: Span, target: Span, _object: Span) -> Opt
             }
             c if c.is_ascii_alphabetic() || c == b'_' || c == b'$' => {
                 let s = i;
-                while i < b.len()
-                    && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'$')
+                while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'$')
                 {
                     i += 1;
                 }
@@ -549,12 +599,7 @@ impl Interp {
         Ok(())
     }
 
-    fn exec_stmt(
-        &mut self,
-        stmt: &Stmt,
-        env: &EnvRef,
-        ctx: &mut Ctx,
-    ) -> Result<Flow, JsError> {
+    fn exec_stmt(&mut self, stmt: &Stmt, env: &EnvRef, ctx: &mut Ctx) -> Result<Flow, JsError> {
         self.exec_stmt_with_labels(stmt, env, ctx, &[])
     }
 
@@ -595,9 +640,7 @@ impl Interp {
                 }
             }
             Stmt::While { test, body, .. } => self.exec_while(test, body, env, ctx, labels),
-            Stmt::DoWhile { body, test, .. } => {
-                self.exec_do_while(body, test, env, ctx, labels)
-            }
+            Stmt::DoWhile { body, test, .. } => self.exec_do_while(body, test, env, ctx, labels),
             Stmt::For {
                 init,
                 test,
@@ -611,12 +654,8 @@ impl Interp {
                 body,
                 span,
             } => {
-                let kind = for_head_decl_kind(
-                    &self.source.clone(),
-                    *span,
-                    target_span(target),
-                    *span,
-                );
+                let kind =
+                    for_head_decl_kind(&self.source.clone(), *span, target_span(target), *span);
                 self.exec_for_in(target, object, body, kind, env, ctx, labels)
             }
             Stmt::ForOf {
@@ -629,12 +668,8 @@ impl Interp {
                 if *is_await {
                     return Err(self.ierr("`for await` is not supported (Planned)", *span));
                 }
-                let kind = for_head_decl_kind(
-                    &self.source.clone(),
-                    *span,
-                    target_span(target),
-                    *span,
-                );
+                let kind =
+                    for_head_decl_kind(&self.source.clone(), *span, target_span(target), *span);
                 self.exec_for_of(target, object, body, kind, env, ctx, labels)
             }
             Stmt::Switch {
@@ -659,9 +694,7 @@ impl Interp {
                 };
                 Ok(Flow::Return(v))
             }
-            Stmt::Break { label, .. } => {
-                Ok(Flow::Break(label.as_ref().map(|l| l.name.clone())))
-            }
+            Stmt::Break { label, .. } => Ok(Flow::Break(label.as_ref().map(|l| l.name.clone()))),
             Stmt::Continue { label, .. } => {
                 Ok(Flow::Continue(label.as_ref().map(|l| l.name.clone())))
             }
@@ -689,9 +722,7 @@ impl Interp {
                     | Stmt::For { .. }
                     | Stmt::ForIn { .. }
                     | Stmt::ForOf { .. }
-                    | Stmt::Switch { .. } => {
-                        self.exec_stmt_with_labels(cur, env, ctx, &chain)
-                    }
+                    | Stmt::Switch { .. } => self.exec_stmt_with_labels(cur, env, ctx, &chain),
                     _ => match self.exec_stmt(cur, env, ctx)? {
                         Flow::Break(Some(l)) if chain.contains(&l) => Ok(Flow::Normal(None)),
                         f => Ok(f),
@@ -926,9 +957,7 @@ impl Interp {
             Some(VarKind::Let) | Some(VarKind::Const) => {
                 self.bind_pattern(target, value, env, ctx, binding_kind(kind.unwrap()))
             }
-            Some(VarKind::Var) => {
-                self.bind_pattern(target, value, env, ctx, BindingKind::Var)
-            }
+            Some(VarKind::Var) => self.bind_pattern(target, value, env, ctx, BindingKind::Var),
             None => {
                 self.assign_pattern(target, value, env, ctx)?;
                 Ok(())
@@ -1057,9 +1086,7 @@ impl Interp {
                         }
                     }
                     Flow::Break(None) => return Ok(Flow::Normal(last)),
-                    Flow::Break(Some(l)) if labels.contains(&l) => {
-                        return Ok(Flow::Normal(last))
-                    }
+                    Flow::Break(Some(l)) if labels.contains(&l) => return Ok(Flow::Normal(last)),
                     other => return Ok(other),
                 }
             }
@@ -1090,14 +1117,16 @@ impl Interp {
                         if let Some(p) = &h.param {
                             let ev = match &e.kind {
                                 JsErrorKind::Thrown(v) => v.clone(),
-                                _ => Value::Object(match make_error_value(
-                                    e.error_name(),
-                                    None,
-                                    &[Value::str(e.message.clone())],
-                                ) {
-                                    Value::Object(o) => o,
-                                    _ => unreachable!(),
-                                }),
+                                _ => Value::Object(
+                                    match make_error_value(
+                                        e.error_name(),
+                                        None,
+                                        &[Value::str(e.message.clone())],
+                                    ) {
+                                        Value::Object(o) => o,
+                                        _ => unreachable!(),
+                                    },
+                                ),
                             };
                             self.bind_pattern(p, &ev, &catch_env, ctx, BindingKind::Let)?;
                         }
@@ -1154,12 +1183,7 @@ enum Ref {
 }
 
 impl Interp {
-    fn eval_expr(
-        &mut self,
-        expr: &Expr,
-        env: &EnvRef,
-        ctx: &mut Ctx,
-    ) -> Result<Value, JsError> {
+    fn eval_expr(&mut self, expr: &Expr, env: &EnvRef, ctx: &mut Ctx) -> Result<Value, JsError> {
         match expr {
             Expr::Ident(id) => match Env::try_get(env, &id.name).map_err(|e| self.wrap(e))? {
                 Some(v) => Ok(v),
@@ -1179,17 +1203,23 @@ impl Interp {
             Expr::This { .. } => Ok(ctx.this.clone()),
             Expr::NewTarget { .. } => Ok(ctx.new_target.clone()),
             Expr::Paren { inner, .. } => self.eval_expr(inner, env, ctx),
-            Expr::Super { span } => Err(self.ierr("`super` outside a class method (unsupported)", *span)),
-            Expr::ImportMeta { span } | Expr::ImportCall { span, .. } => Err(self
-                .ierr("module evaluation is not supported (Planned)", *span)),
-            Expr::Regex { span, .. } => Err(self
-                .ierr("RegExp literals are not supported at runtime (Planned)", *span)),
-            Expr::Yield { span, .. } => Err(self
-                .ierr("generators/`yield` are not supported (Planned)", *span)),
-            Expr::Await { span, .. } => Err(self
-                .ierr("async/`await` are not supported (Planned)", *span)),
-            Expr::Spread(s) => Err(self
-                .ierr("spread in this position is not supported", s.span)),
+            Expr::Super { span } => {
+                Err(self.ierr("`super` outside a class method (unsupported)", *span))
+            }
+            Expr::ImportMeta { span } | Expr::ImportCall { span, .. } => {
+                Err(self.ierr("module evaluation is not supported (Planned)", *span))
+            }
+            Expr::Regex { span, .. } => Err(self.ierr(
+                "RegExp literals are not supported at runtime (Planned)",
+                *span,
+            )),
+            Expr::Yield { span, .. } => {
+                Err(self.ierr("generators/`yield` are not supported (Planned)", *span))
+            }
+            Expr::Await { span, .. } => {
+                Err(self.ierr("async/`await` are not supported (Planned)", *span))
+            }
+            Expr::Spread(s) => Err(self.ierr("spread in this position is not supported", s.span)),
             Expr::Template(t) => self.eval_template(t, env, ctx),
             Expr::Array(a) => self.eval_array(a, env, ctx),
             Expr::Object(o) => self.eval_object(o, env, ctx),
@@ -1197,10 +1227,7 @@ impl Interp {
             Expr::Arrow(a) => self.eval_arrow(a, env, ctx),
             Expr::Class(c) => self.eval_class(c, env, ctx),
             Expr::Unary {
-                op,
-                argument,
-                span,
-                ..
+                op, argument, span, ..
             } => self.eval_unary(*op, argument, *span, env, ctx),
             Expr::Update {
                 op,
@@ -1268,10 +1295,7 @@ impl Interp {
                 Ok(self.eval_chain(expr, env, ctx)?.unwrap_or(Value::Undefined))
             }
             Expr::New {
-                callee,
-                args,
-                span,
-                ..
+                callee, args, span, ..
             } => {
                 let f = self.eval_expr(callee, env, ctx)?;
                 let argv = self.eval_args(args, env, ctx)?;
@@ -1404,11 +1428,7 @@ impl Interp {
                     Ok(Value::Number(a + b))
                 }
             }
-            BinaryOp::Sub
-            | BinaryOp::Mul
-            | BinaryOp::Div
-            | BinaryOp::Mod
-            | BinaryOp::Pow => {
+            BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod | BinaryOp::Pow => {
                 let a = l.to_number().map_err(w)?;
                 let b = r.to_number().map_err(w)?;
                 Ok(Value::Number(match op {
@@ -1438,26 +1458,25 @@ impl Interp {
             BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor => {
                 let a = to_int32(l.to_number().map_err(w)?);
                 let b = to_int32(r.to_number().map_err(w)?);
-                Ok(Value::Number((match op {
-                    BinaryOp::BitAnd => a & b,
-                    BinaryOp::BitOr => a | b,
-                    BinaryOp::BitXor => a ^ b,
-                    _ => unreachable!(),
-                }) as f64))
+                Ok(Value::Number(
+                    (match op {
+                        BinaryOp::BitAnd => a & b,
+                        BinaryOp::BitOr => a | b,
+                        BinaryOp::BitXor => a ^ b,
+                        _ => unreachable!(),
+                    }) as f64,
+                ))
             }
             BinaryOp::Eq => Ok(Value::Bool(l.abstract_equals(r).map_err(w)?)),
             BinaryOp::NotEq => Ok(Value::Bool(!l.abstract_equals(r).map_err(w)?)),
             BinaryOp::StrictEq => Ok(Value::Bool(l.strict_equals(r))),
             BinaryOp::StrictNotEq => Ok(Value::Bool(!l.strict_equals(r))),
-            BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
-                self.relational(op, l, r)
-            }
+            BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => self.relational(op, l, r),
             BinaryOp::In => {
                 if !r.is_object() {
-                    return Err(self.terr(
-                        "Cannot use 'in' operator to search for a non-object",
-                        span,
-                    ));
+                    return Err(
+                        self.terr("Cannot use 'in' operator to search for a non-object", span)
+                    );
                 }
                 let key = l.to_property_key().map_err(w)?;
                 Ok(Value::Bool(self.has_property(r, &key)))
@@ -1481,15 +1500,14 @@ impl Interp {
         let w = |e: JsError| self.wrap(e);
         let lp = l.to_primitive(crate::value::Hint::Number).map_err(w)?;
         let rp = r.to_primitive(crate::value::Hint::Number).map_err(w)?;
-        let ord: Option<Ordering> =
-            if let (Value::String(a), Value::String(b)) = (&lp, &rp) {
-                // Code-point order (documented divergence: spec uses UTF-16).
-                Some(a.chars().cmp(b.chars()))
-            } else {
-                let a = lp.to_number().map_err(w)?;
-                let b = rp.to_number().map_err(w)?;
-                a.partial_cmp(&b)
-            };
+        let ord: Option<Ordering> = if let (Value::String(a), Value::String(b)) = (&lp, &rp) {
+            // Code-point order (documented divergence: spec uses UTF-16).
+            Some(a.chars().cmp(b.chars()))
+        } else {
+            let a = lp.to_number().map_err(w)?;
+            let b = rp.to_number().map_err(w)?;
+            a.partial_cmp(&b)
+        };
         Ok(Value::Bool(match op {
             BinaryOp::Lt => ord == Some(Ordering::Less),
             BinaryOp::Le => matches!(ord, Some(Ordering::Less) | Some(Ordering::Equal)),
@@ -1500,17 +1518,9 @@ impl Interp {
     }
 
     /// `lhs instanceof rhs`.
-    fn instanceof(
-        &mut self,
-        l: &Value,
-        r: &Value,
-        span: Span,
-    ) -> Result<Value, JsError> {
+    fn instanceof(&mut self, l: &Value, r: &Value, span: Span) -> Result<Value, JsError> {
         if !r.is_callable() {
-            return Err(self.terr(
-                "Right-hand side of 'instanceof' is not callable",
-                span,
-            ));
+            return Err(self.terr("Right-hand side of 'instanceof' is not callable", span));
         }
         let proto = match self.get_property(r, "prototype", span)? {
             Value::Object(o) => o,
@@ -1539,12 +1549,7 @@ impl Interp {
 
     // -- references / assignment -------------------------------------------
 
-    fn ref_from_expr(
-        &mut self,
-        expr: &Expr,
-        env: &EnvRef,
-        ctx: &mut Ctx,
-    ) -> Result<Ref, JsError> {
+    fn ref_from_expr(&mut self, expr: &Expr, env: &EnvRef, ctx: &mut Ctx) -> Result<Ref, JsError> {
         match expr {
             Expr::Ident(id) => Ok(Ref::Name(id.name.clone(), env.clone())),
             Expr::Member {
@@ -1586,10 +1591,7 @@ impl Interp {
                 let key = self.prop_key_string(property, env, ctx)?;
                 Ok(Ref::Prop(obj, key))
             }
-            other => Err(self.terr(
-                "Invalid assignment target",
-                target_span(other),
-            )),
+            other => Err(self.terr("Invalid assignment target", target_span(other))),
         }
     }
 
@@ -1604,9 +1606,9 @@ impl Interp {
     fn ref_set(&mut self, r: &Ref, value: Value, span: Span) -> Result<(), JsError> {
         match r {
             Ref::Name(name, e) => {
-                if !Env::set(e, name, value.clone()).map_err(|err| {
-                    self.wrap(JsError::new(err.kind, err.message, span))
-                })? {
+                if !Env::set(e, name, value.clone())
+                    .map_err(|err| self.wrap(JsError::new(err.kind, err.message, span)))?
+                {
                     // Implicit global (sloppy-script behavior).
                     let top = topmost_env(e);
                     Env::declare(&top, name, value, BindingKind::Var);
@@ -1796,7 +1798,13 @@ impl Interp {
                     return Ok(None);
                 }
                 let argv = self.eval_args(args, env, ctx)?;
-                Ok(Some(self.call_value(&f, this, argv, Value::Undefined, *span)?))
+                Ok(Some(self.call_value(
+                    &f,
+                    this,
+                    argv,
+                    Value::Undefined,
+                    *span,
+                )?))
             }
             _ => Ok(Some(self.eval_expr(expr, env, ctx)?)),
         }
@@ -1979,10 +1987,9 @@ impl Interp {
                     self.set_property(&base, &name.name, v, name.span)?;
                 }
                 ObjectProp::ShorthandDefault { span, .. } => {
-                    return Err(self.ierr(
-                        "shorthand-default outside a destructuring pattern",
-                        *span,
-                    ));
+                    return Err(
+                        self.ierr("shorthand-default outside a destructuring pattern", *span)
+                    );
                 }
                 ObjectProp::Method { method } => {
                     let k = self.prop_key_string(&method.key, env, ctx)?;
@@ -2006,11 +2013,7 @@ impl Interp {
         Ok(base)
     }
 
-    fn eval_function_expr(
-        &mut self,
-        f: &Function,
-        env: &EnvRef,
-    ) -> Result<Value, JsError> {
+    fn eval_function_expr(&mut self, f: &Function, env: &EnvRef) -> Result<Value, JsError> {
         let name = f.name.as_ref().map(|i| i.name.clone());
         if let Some(n) = &name {
             // Named function expressions bind their own name in an inner
@@ -2079,15 +2082,25 @@ impl Interp {
     /// `length` and index access (code points; documented divergence: the
     /// spec counts UTF-16 code units). No builtin prototypes exist yet
     /// (Planned), so other primitive reads yield `undefined`.
-    fn get_property(
-        &mut self,
-        base: &Value,
-        key: &str,
-        span: Span,
-    ) -> Result<Value, JsError> {
+    fn get_property(&mut self, base: &Value, key: &str, span: Span) -> Result<Value, JsError> {
         match base {
-            Value::Object(o) => self.get_object_property(o, key, base.clone(), span),
+            Value::Object(o) => {
+                // Builtin array instance methods are resolved by name; a real
+                // own/inherited property still shadows them.
+                let is_array = matches!(o.borrow().kind, ObjectKind::Array);
+                if is_array && find_property_raw(&Value::Object(o.clone()), key).is_none() {
+                    if let Some(f) = crate::builtins::lookup_array_method(key, &self.source) {
+                        return Ok(f);
+                    }
+                }
+                self.get_object_property(o, key, base.clone(), span)
+            }
             Value::String(s) => {
+                // String primitives have no prototype object in this model;
+                // their builtin methods are resolved by name.
+                if let Some(f) = crate::builtins::lookup_string_method(key, &self.source) {
+                    return Ok(f);
+                }
                 if key == "length" {
                     Ok(Value::Number(s.chars().count() as f64))
                 } else if let Some(idx) = parse_array_index(key) {
@@ -2164,12 +2177,7 @@ impl Interp {
     }
 
     /// `super.name` — read from the parent prototype with `this` bound.
-    fn super_get(
-        &mut self,
-        key: &str,
-        span: Span,
-        ctx: &mut Ctx,
-    ) -> Result<Value, JsError> {
+    fn super_get(&mut self, key: &str, span: Span, ctx: &mut Ctx) -> Result<Value, JsError> {
         let ci = ctx
             .super_info
             .clone()
@@ -2370,12 +2378,7 @@ impl Interp {
         }
     }
 
-    fn delete_property(
-        &mut self,
-        base: &Value,
-        key: &str,
-        span: Span,
-    ) -> Result<Value, JsError> {
+    fn delete_property(&mut self, base: &Value, key: &str, span: Span) -> Result<Value, JsError> {
         if let Value::Object(o) = base {
             let mut obj = o.borrow_mut();
             if let Some(idx) = parse_array_index(key) {
@@ -2401,8 +2404,7 @@ impl Interp {
                 let (found, proto) = {
                     let obj = o.borrow();
                     let found = if let Some(idx) = parse_array_index(key) {
-                        (idx as usize) < obj.elements.len()
-                            && obj.elements[idx as usize].is_some()
+                        (idx as usize) < obj.elements.len() && obj.elements[idx as usize].is_some()
                     } else {
                         obj.props.contains_key(key)
                     };
@@ -2450,12 +2452,7 @@ impl Interp {
     }
 
     /// Copy own enumerable properties from `src` to `dst` (`{...src}`).
-    fn copy_own_properties(
-        &mut self,
-        src: &Value,
-        dst: &Value,
-        span: Span,
-    ) -> Result<(), JsError> {
+    fn copy_own_properties(&mut self, src: &Value, dst: &Value, span: Span) -> Result<(), JsError> {
         let keys = self.enumerate_keys(src);
         for k in keys {
             let v = self.get_property(src, &k, span)?;
@@ -2491,7 +2488,8 @@ fn is_chain_link(e: &Expr) -> bool {
 }
 
 /// The outermost environment of a chain (the function's real global).
-fn topmost_env(env: &EnvRef) -> EnvRef {    let mut cur = env.clone();
+fn topmost_env(env: &EnvRef) -> EnvRef {
+    let mut cur = env.clone();
     while let Some(o) = Env::outer(&cur) {
         cur = o;
     }
@@ -2532,22 +2530,23 @@ impl Interp {
                     ObjectKind::Native(n) => Callee::Native(n.clone()),
                     ObjectKind::Function(fun) => Callee::User(fun.clone()),
                     _ => {
-                        return Err(self.terr(
-                            format!("{} is not a function", f.to_debug_string()),
-                            span,
-                        ))
+                        return Err(
+                            self.terr(format!("{} is not a function", f.to_debug_string()), span)
+                        )
                     }
                 }
             }
-            _ => {
-                return Err(self.terr(
-                    format!("{} is not a function", f.to_debug_string()),
-                    span,
-                ))
-            }
+            _ => return Err(self.terr(format!("{} is not a function", f.to_debug_string()), span)),
         };
         match callee {
-            Callee::Native(n) => (n.func)(Some(this), &args).map_err(|e| self.wrap(e)),
+            Callee::Native(n) => (n.func)(Some(this), &args).map_err(|mut e| {
+                // Builtin errors are created with a default span; attach the
+                // real call-site span so line/column point at the invocation.
+                if e.span == Span::default() {
+                    e.span = span;
+                }
+                self.wrap(e)
+            }),
             Callee::User(fun) => self.call_user_function(&fun, this, args, new_target, span),
         }
     }
@@ -2580,9 +2579,7 @@ impl Interp {
         self.bind_params(&fun.params, &args, &call_env, &mut ctx)?;
         let flow = match &fun.body {
             FuncBody::Block(stmts) => self.exec_stmt_list(stmts, &call_env, &mut ctx)?,
-            FuncBody::Expr(e) => {
-                Flow::Normal(Some(self.eval_expr(e, &call_env, &mut ctx)?))
-            }
+            FuncBody::Expr(e) => Flow::Normal(Some(self.eval_expr(e, &call_env, &mut ctx)?)),
             FuncBody::DefaultCtor { derived } => {
                 if *derived {
                     if let Some(ci) = &fun.class {
@@ -2636,8 +2633,13 @@ impl Interp {
             _ => None,
         };
         let obj = JsObject::ordinary(proto);
-        let result =
-            self.call_value(callee, Value::Object(obj.clone()), args, callee.clone(), span)?;
+        let result = self.call_value(
+            callee,
+            Value::Object(obj.clone()),
+            args,
+            callee.clone(),
+            span,
+        )?;
         Ok(if result.is_object() {
             result
         } else {
@@ -2647,11 +2649,7 @@ impl Interp {
 
     /// Build a function value from a declaration/expression. Async and
     /// generator functions are rejected honestly (**Planned**).
-    fn make_function(
-        &mut self,
-        f: &Function,
-        env: &EnvRef,
-    ) -> Result<Value, JsError> {
+    fn make_function(&mut self, f: &Function, env: &EnvRef) -> Result<Value, JsError> {
         if f.is_async || f.is_generator {
             return Err(self.ierr(
                 "async functions and generators are not supported (Planned)",
@@ -2771,26 +2769,20 @@ impl Interp {
                 };
                 self.bind_pattern(target, &v, env, ctx, kind)
             }
-            Pattern::Array {
-                elements,
-                span,
-                ..
-            } => {
+            Pattern::Array { elements, span, .. } => {
                 let vals = self.iter_values(value, *span)?;
                 let mut idx = 0usize;
                 for el in elements {
                     match el {
                         None => idx += 1,
                         Some(Pattern::Rest { target, .. }) => {
-                            let rest: Vec<Value> =
-                                vals.iter().skip(idx).cloned().collect();
+                            let rest: Vec<Value> = vals.iter().skip(idx).cloned().collect();
                             let arr = make_array(&rest);
                             self.bind_pattern(target, &arr, env, ctx, kind)?;
                             idx = vals.len();
                         }
                         Some(p) => {
-                            let v =
-                                vals.get(idx).cloned().unwrap_or(Value::Undefined);
+                            let v = vals.get(idx).cloned().unwrap_or(Value::Undefined);
                             self.bind_pattern(p, &v, env, ctx, kind)?;
                             idx += 1;
                         }
@@ -2798,11 +2790,7 @@ impl Interp {
                 }
                 Ok(())
             }
-            Pattern::Object {
-                props,
-                rest,
-                span,
-            } => {
+            Pattern::Object { props, rest, span } => {
                 let mut used: Vec<String> = Vec::new();
                 for p in props {
                     match p {
@@ -2828,12 +2816,12 @@ impl Interp {
                 }
                 Ok(())
             }
-            Pattern::Rest { span, .. } => Err(self
-                .ierr("rest element outside an array/object pattern", *span)),
-            Pattern::Member { span, .. } => Err(self.ierr(
-                "member expression in a binding pattern",
-                *span,
-            )),
+            Pattern::Rest { span, .. } => {
+                Err(self.ierr("rest element outside an array/object pattern", *span))
+            }
+            Pattern::Member { span, .. } => {
+                Err(self.ierr("member expression in a binding pattern", *span))
+            }
         }
     }
 
@@ -2885,26 +2873,20 @@ impl Interp {
                 };
                 self.assign_pattern(target, &v, env, ctx)
             }
-            Pattern::Array {
-                elements,
-                span,
-                ..
-            } => {
+            Pattern::Array { elements, span, .. } => {
                 let vals = self.iter_values(value, *span)?;
                 let mut idx = 0usize;
                 for el in elements {
                     match el {
                         None => idx += 1,
                         Some(Pattern::Rest { target, .. }) => {
-                            let rest: Vec<Value> =
-                                vals.iter().skip(idx).cloned().collect();
+                            let rest: Vec<Value> = vals.iter().skip(idx).cloned().collect();
                             let arr = make_array(&rest);
                             self.assign_pattern(target, &arr, env, ctx)?;
                             idx = vals.len();
                         }
                         Some(p) => {
-                            let v =
-                                vals.get(idx).cloned().unwrap_or(Value::Undefined);
+                            let v = vals.get(idx).cloned().unwrap_or(Value::Undefined);
                             self.assign_pattern(p, &v, env, ctx)?;
                             idx += 1;
                         }
@@ -2912,11 +2894,7 @@ impl Interp {
                 }
                 Ok(value.clone())
             }
-            Pattern::Object {
-                props,
-                rest,
-                span,
-            } => {
+            Pattern::Object { props, rest, span } => {
                 let mut used: Vec<String> = Vec::new();
                 for p in props {
                     match p {
@@ -2942,8 +2920,9 @@ impl Interp {
                 }
                 Ok(value.clone())
             }
-            Pattern::Rest { span, .. } => Err(self
-                .ierr("rest element outside an array/object pattern", *span)),
+            Pattern::Rest { span, .. } => {
+                Err(self.ierr("rest element outside an array/object pattern", *span))
+            }
         }
     }
 
@@ -2961,17 +2940,20 @@ impl Interp {
                         .map(|s| s.clone().unwrap_or(Value::Undefined))
                         .collect()),
                     _ => Err(self.terr(
-                        format!("{} is not iterable (arrays and strings supported)", v.to_debug_string()),
+                        format!(
+                            "{} is not iterable (arrays and strings supported)",
+                            v.to_debug_string()
+                        ),
                         span,
                     )),
                 }
             }
-            Value::String(s) => Ok(s
-                .chars()
-                .map(|c| Value::str(c.to_string()))
-                .collect()),
+            Value::String(s) => Ok(s.chars().map(|c| Value::str(c.to_string())).collect()),
             _ => Err(self.terr(
-                format!("{} is not iterable (arrays and strings supported)", v.to_debug_string()),
+                format!(
+                    "{} is not iterable (arrays and strings supported)",
+                    v.to_debug_string()
+                ),
                 span,
             )),
         }
@@ -2980,25 +2962,14 @@ impl Interp {
     /// Minimal class evaluation: constructor + methods (+ getters/setters),
     /// `extends` with `super(...)`/`super.x`. Fields, private names and
     /// static blocks raise an honest engine error (**Planned**).
-    fn eval_class(
-        &mut self,
-        c: &Class,
-        env: &EnvRef,
-        ctx: &mut Ctx,
-    ) -> Result<Value, JsError> {
+    fn eval_class(&mut self, c: &Class, env: &EnvRef, ctx: &mut Ctx) -> Result<Value, JsError> {
         for m in &c.members {
             match m {
                 ClassMember::Field { span, .. } => {
-                    return Err(self.ierr(
-                        "class fields are not supported (Planned)",
-                        *span,
-                    ))
+                    return Err(self.ierr("class fields are not supported (Planned)", *span))
                 }
                 ClassMember::StaticBlock { span, .. } => {
-                    return Err(self.ierr(
-                        "static blocks are not supported (Planned)",
-                        *span,
-                    ))
+                    return Err(self.ierr("static blocks are not supported (Planned)", *span))
                 }
                 ClassMember::Method(md) => {
                     if md.is_async || md.is_generator {
@@ -3008,10 +2979,9 @@ impl Interp {
                         ));
                     }
                     if let PropKey::Private { span, .. } = &md.key {
-                        return Err(self.ierr(
-                            "private class members are not supported (Planned)",
-                            *span,
-                        ));
+                        return Err(
+                            self.ierr("private class members are not supported (Planned)", *span)
+                        );
                     }
                 }
             }
@@ -3028,10 +2998,7 @@ impl Interp {
                     };
                     (Some(s), p)
                 } else {
-                    return Err(self.terr(
-                        "class extends value is not a constructor",
-                        expr_span(e),
-                    ));
+                    return Err(self.terr("class extends value is not a constructor", expr_span(e)));
                 }
             }
             None => (None, None),
@@ -3067,7 +3034,11 @@ impl Interp {
             }
         };
         set_own_data(&ctor_val, "prototype", Value::Object(proto.clone()))?;
-        set_own_data(&Value::Object(proto.clone()), "constructor", ctor_val.clone())?;
+        set_own_data(
+            &Value::Object(proto.clone()),
+            "constructor",
+            ctor_val.clone(),
+        )?;
         // Methods onto the prototype (instance) or the constructor (static).
         for m in &c.members {
             if let ClassMember::Method(md) = m {

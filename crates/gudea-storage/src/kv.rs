@@ -133,10 +133,8 @@ impl KvEngine {
             let mut pos = MAGIC.len();
             let mut last_good = MAGIC.len();
             while pos + 8 <= buf.len() {
-                let body_len =
-                    u32::from_le_bytes(buf[pos..pos + 4].try_into().unwrap()) as usize;
-                let checksum =
-                    u32::from_le_bytes(buf[pos + 4..pos + 8].try_into().unwrap());
+                let body_len = u32::from_le_bytes(buf[pos..pos + 4].try_into().unwrap()) as usize;
+                let checksum = u32::from_le_bytes(buf[pos + 4..pos + 8].try_into().unwrap());
                 let body_start = pos + 8;
                 let body_end = match body_start.checked_add(body_len) {
                     Some(end) if end <= buf.len() => end,

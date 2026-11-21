@@ -1,6 +1,6 @@
-# C35 — Tree: crossing formatting tags nest (no adoption agency)
+# C35 — Tree: crossing formatting tags and the adoption agency algorithm
 
-Conformance oracle for rule 6's end-tag handling of crossing formatting elements. An end tag closes the nearest matching open element by truncating the open-element stack; there is no adoption agency algorithm, so a formatting element crossed by another formatting element is never reparented, unwrapped, or moved — the elements simply nest in source order, and the end tag that was "eaten" by truncation becomes a stray end tag. Every Expected serialization is the fixed point of parse∘serialize under rules 1–9, and every tree carries the implied `html`/empty `head`/`body` skeleton (rule 2). Token streams list one token per line (`Doctype html`, `StartTag …`, `Character "…"`).
+Conformance oracle for rule 6's end-tag handling of crossing formatting elements. Formatting end tags run the WHATWG adoption agency algorithm: a crossed element is closed and the still-active formatting elements are reconstructed around the following content instead of simply nesting in source order. Every Expected serialization is the fixed point of parse∘serialize under rules 1–9, and every tree carries the implied `html`/empty `head`/`body` skeleton (rule 2). Token streams list one token per line (`Doctype html`, `StartTag …`, `Character "…"`).
 
 | Scenario | Focus | Rules |
 | --- | --- | --- |
@@ -38,14 +38,15 @@ Expected DOM outline (indented, one node per line, text in double quotes, attrib
           "one"
           i
             "two"
-        "three"
+        i
+          "three"
 ```
 Expected serialization (the fixed point):
 ```html
-<!DOCTYPE html><html><head></head><body><p><b>one<i>two</i></b>three</p></body></html>
+<!DOCTYPE html><html><head></head><body><p><b>one<i>two</i></b><i>three</i></p></body></html>
 ```
-Expected parse errors: stray end tag i dropped (1 error)
-Rules applied: 1, 2, 6 (the end tag `b` closes the nearest matching `b` by truncating the stack, so the open `i` above it is closed first and the crossing `i` stays nested inside `b` — no adoption agency runs; the later end tag `i` matches no open element, is dropped with one error, and inserts nothing; the end tag `p` then closes the still-open `p`), 9 (the implicitly closed `i` serializes with its end tag)
+Expected parse errors: 1 adoption-agency misnesting error for the crossing end tag `</b>`
+Rules applied: 1, 2, 6 (the `</b>` end tag runs the adoption agency algorithm: with no furthest block the stack is truncated through `b`, closing `i` first, and the still-active `i` is reconstructed around "three"; the later `</i>` closes that reconstruction instead of being dropped), 9
 
 ### three-way-crossing-nests
 
@@ -79,14 +80,16 @@ Expected DOM outline (indented, one node per line, text in double quotes, attrib
             "y"
             u
               "z"
-        "tail"
+        i
+          u
+            "tail"
 ```
 Expected serialization (the fixed point):
 ```html
-<!DOCTYPE html><html><head></head><body><p><b>x<i>y<u>z</u></i></b>tail</p></body></html>
+<!DOCTYPE html><html><head></head><body><p><b>x<i>y<u>z</u></i></b><i><u>tail</u></i></p></body></html>
 ```
-Expected parse errors: none
-Rules applied: 1, 2, 6 (the end tag `b` truncates the stack through `b`, implicitly closing `u` and then `i`; all three formatting elements nest exactly as written because no adoption agency restructures them; "tail" lands in `p` after the truncation and the end tag `p` closes it normally), 9
+Expected parse errors: 1 adoption-agency misnesting error for the crossing end tag `</b>`
+Rules applied: 1, 2, 6 (the `</b>` end tag runs the adoption agency algorithm: the stack is truncated through `b`, implicitly closing `u` and `i`, and the still-active `i` and `u` are reconstructed around "tail"; the end tag `p` then closes the still-open `p`), 9
 
 ### crossing-end-tag-closes-intervening-div
 
@@ -114,16 +117,18 @@ Expected DOM outline (indented, one node per line, text in double quotes, attrib
       b
         i
           "x"
-          div
+      div
+        b
+          i
             "y"
-        "z"
+          "z"
 ```
 Expected serialization (the fixed point):
 ```html
-<!DOCTYPE html><html><head></head><body><b><i>x<div>y</div></i>z</b></body></html>
+<!DOCTYPE html><html><head></head><body><b><i>x</i></b><div><b><i>y</i>z</b></div></body></html>
 ```
-Expected parse errors: none
-Rules applied: 1, 2, 5 (the `div` start tag closes only an open `p`, `dt` or `dd`; none is open, so `div` is inserted at the current node and nests inside `i`), 6 (the end tag `i` matches the open `i` straight through the intervening `div` — no scope boundary applies — and truncates the stack, closing `div` first, then `i`; "z" then lands in `b` and the end tag `b` closes it), 9
+Expected parse errors: 2 adoption-agency misnesting errors for the crossing end tags `</i>` and `</b>`
+Rules applied: 1, 2, 5 (the `div` start tag is inserted at the current node and nests inside `i`), 6 (the `</i>` end tag runs the adoption agency algorithm: `div` is the furthest block, so a replacement `i` is created inside `div` and the still-active `i` and `b` are reconstructed there; "z" lands inside the reconstructed `b`, and the later `</b>` runs the adoption agency algorithm again), 9
 
 ### nested-same-name-b-nests
 

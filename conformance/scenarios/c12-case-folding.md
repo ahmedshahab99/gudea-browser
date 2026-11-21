@@ -103,15 +103,16 @@ Expected DOM outline (indented, one node per line, text in double quotes, attrib
         b
           i
             "x"
-      span
-        "y"
+      b
+        span
+          "y"
 ```
 Expected serialization (the fixed point):
 ```html
-<!DOCTYPE html><html><head></head><body><div><b><i>x</i></b></div><span>y</span></body></html>
+<!DOCTYPE html><html><head></head><body><div><b><i>x</i></b></div><b><span>y</span></b></body></html>
 ```
-Expected parse errors: stray end tag `</b>` dropped (no matching open element)
-Rules applied: 2, 6 (`</DiV>` matches the open `div` case-insensitively and truncates the stack, closing `i` first, then `b`, then `div` — crossing formatting tags simply nest, with no scope boundaries and no adoption agency; the later `</b>` matches nothing open, is dropped as a stray end tag, and does not insert an empty `b`), 7 (end-tag names fold to lowercase, so `</DiV>` compares equal to `div` and `</b>` to `b`), 9 (the nested formatting elements serialize with explicit balanced end tags, which is the fixed point)
+Expected parse errors: none — the trailing `</b>` is consumed by the adoption agency reconstruction of the active `b`
+Rules applied: 2, 6 (`</DiV>` matches the open `div` case-insensitively and truncates the stack through `i`, `b` and `div`; the `b` remains in the list of active formatting elements, so the `<SPAN>` start tag reconstructs it around the new `span`, and the later `</b>` closes that reconstructed element instead of being dropped), 7 (names fold to lowercase, so `</DiV>` compares equal to `div` and `</b>` to `b`), 9 (the nested formatting elements serialize with explicit balanced end tags, which is the fixed point)
 
 ### s5-void-element-name-folding-in-end-tags
 Input (HTML):

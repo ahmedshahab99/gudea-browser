@@ -74,9 +74,14 @@ pub fn render_to_file(
 
 /// The PPM (P6) file bytes for `canvas` (alpha dropped, see module docs).
 pub fn encode_ppm(canvas: &Canvas) -> Vec<u8> {
-    let mut out =
-        Vec::with_capacity(32 + canvas.width() * canvas.height() * 3);
-    write!(&mut out, "P6\n{} {}\n255\n", canvas.width(), canvas.height()).unwrap();
+    let mut out = Vec::with_capacity(32 + canvas.width() * canvas.height() * 3);
+    write!(
+        &mut out,
+        "P6\n{} {}\n255\n",
+        canvas.width(),
+        canvas.height()
+    )
+    .unwrap();
     for px in canvas.pixels().chunks_exact(4) {
         out.push(px[0]);
         out.push(px[1]);

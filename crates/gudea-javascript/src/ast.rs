@@ -1138,10 +1138,13 @@ fn w(out: &mut String, s: &str) {
 
 fn dump_program(p: &Program, out: &mut String) {
     w(out, "Program[");
-    w(out, match p.kind {
-        ProgramKind::Script => "Script]",
-        ProgramKind::Module => "Module]",
-    });
+    w(
+        out,
+        match p.kind {
+            ProgramKind::Script => "Script]",
+            ProgramKind::Module => "Module]",
+        },
+    );
     dump_stmt_list(&p.body, out);
 }
 
@@ -1455,7 +1458,14 @@ fn dump_pattern(p: &Pattern, out: &mut String) {
             optional,
             ..
         } => {
-            w(out, if *optional { "PatOptMember(" } else { "PatMember(" });
+            w(
+                out,
+                if *optional {
+                    "PatOptMember("
+                } else {
+                    "PatMember("
+                },
+            );
             dump_expr(object, out);
             w(out, ", ");
             dump_key(property, out);
@@ -1625,7 +1635,9 @@ fn dump_import(d: &ImportDecl, out: &mut String) {
                     w(out, &local.name);
                     w(out, ")");
                 }
-                ImportSpecifier::Named { imported, local, .. } => {
+                ImportSpecifier::Named {
+                    imported, local, ..
+                } => {
                     w(out, "ImportNamed(");
                     dump_name(imported, out);
                     w(out, ", ");
@@ -1643,9 +1655,7 @@ fn dump_import(d: &ImportDecl, out: &mut String) {
 fn dump_export(d: &ExportDecl, out: &mut String) {
     match d {
         ExportDecl::Named {
-            specifiers,
-            source,
-            ..
+            specifiers, source, ..
         } => {
             w(out, "ExportNamed([");
             for (i, s) in specifiers.iter().enumerate() {
@@ -1666,9 +1676,7 @@ fn dump_export(d: &ExportDecl, out: &mut String) {
             w(out, ")");
         }
         ExportDecl::All {
-            namespace,
-            source,
-            ..
+            namespace, source, ..
         } => {
             w(out, "ExportAll(");
             match namespace {
@@ -1774,9 +1782,7 @@ fn dump_expr(e: &Expr, out: &mut String) {
             dump_expr(source, out);
             w(out, ")");
         }
-        Expr::Regex {
-            pattern, flags, ..
-        } => {
+        Expr::Regex { pattern, flags, .. } => {
             w(out, "Regex(/");
             w(out, pattern);
             w(out, "/");
@@ -1809,14 +1815,7 @@ fn dump_expr(e: &Expr, out: &mut String) {
         }
         Expr::Function(f) => dump_function(f, out),
         Expr::Arrow(a) => {
-            w(
-                out,
-                if a.is_async {
-                    "AsyncArrow("
-                } else {
-                    "Arrow("
-                },
-            );
+            w(out, if a.is_async { "AsyncArrow(" } else { "Arrow(" });
             dump_pattern_slice(&a.params, out);
             w(out, ", ");
             match &a.body {
@@ -1839,9 +1838,7 @@ fn dump_expr(e: &Expr, out: &mut String) {
             dump_expr(&s.argument, out);
             w(out, ")");
         }
-        Expr::Unary {
-            op, argument, ..
-        } => {
+        Expr::Unary { op, argument, .. } => {
             w(out, "Unary(");
             w(out, op.as_str());
             w(out, ", ");
@@ -1867,10 +1864,7 @@ fn dump_expr(e: &Expr, out: &mut String) {
             w(out, ")");
         }
         Expr::Binary {
-            op,
-            left,
-            right,
-            ..
+            op, left, right, ..
         } => {
             w(out, "Binary(");
             w(out, op.as_str());
@@ -1881,10 +1875,7 @@ fn dump_expr(e: &Expr, out: &mut String) {
             w(out, ")");
         }
         Expr::Logical {
-            op,
-            left,
-            right,
-            ..
+            op, left, right, ..
         } => {
             w(out, "Logical(");
             w(out, op.as_str());
@@ -1895,10 +1886,7 @@ fn dump_expr(e: &Expr, out: &mut String) {
             w(out, ")");
         }
         Expr::Assign {
-            op,
-            target,
-            value,
-            ..
+            op, target, value, ..
         } => {
             w(out, "Assign(");
             w(out, op.as_str());
@@ -1965,9 +1953,7 @@ fn dump_expr(e: &Expr, out: &mut String) {
             w(out, ")");
         }
         Expr::Yield {
-            argument,
-            delegate,
-            ..
+            argument, delegate, ..
         } => {
             w(out, if *delegate { "YieldStar(" } else { "Yield(" });
             if let Some(a) = argument {
@@ -2014,4 +2000,3 @@ mod tests {
         );
     }
 }
-
