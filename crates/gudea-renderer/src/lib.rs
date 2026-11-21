@@ -40,7 +40,7 @@
 //!
 //! **Implemented and tested** (see `src/tests/`, real `cargo test` output):
 //! * Display list ([`display_list`]): `FillRect`, `DrawBorder`, `DrawText`,
-//!   `PushClip`/`PopClip`, `PushLayer`/`PopLayer`.
+//!   `DrawImage`, `PushClip`/`PopClip`, `PushLayer`/`PopLayer`.
 //! * Builder ([`builder`]): paint order (background → border → text →
 //!   children), tree order z (later siblings paint above), overflow clip
 //!   push/pop around content and descendants, exactly-once text emission
@@ -52,7 +52,11 @@
 //! * Software rasterizer ([`raster`]): RGBA32 canvas, src-over alpha
 //!   blending (straight alpha), pixel-centre rect coverage, clip stack with
 //!   intersection, group-opacity layers via offscreen compositing,
-//!   deterministic integer output, text via the micro-font.
+//!   deterministic integer output, text via the micro-font, and image draws
+//!   with nearest/bilinear sampling, opacity and clipping.
+//! * Image decoding ([`image`]): format sniffing + PNG/JPEG/GIF/WebP decode
+//!   to straight RGBA8 via the approved `image` crate (decode-only features),
+//!   shared behind an `Arc`, plus a deterministic broken-image placeholder.
 //! * Image output ([`image`]): PPM (P6), PNG (RGBA, stored-deflate zlib
 //!   written by hand: CRC32 + Adler32), `render_to_file` dispatch by file
 //!   extension.
@@ -72,7 +76,7 @@
 //!   the same commands.
 //! * Real font rasterization/shaping (micro-font is a placeholder), font
 //!   fallback, bidirectional text, kerning, hinting, antialiasing.
-//! * Image decoding (PNG/JPEG/WebP/GIF), image painting commands.
+//! * Animated GIF/WebP (first frame only), colour management.
 //! * Gradients, box shadows/text shadows, transforms, animation, scrolling
 //!   and compositing of scroll layers, `z-index`/stacking contexts
 //!   (painting is tree order), border radius, blend modes, filters.
@@ -88,10 +92,13 @@ pub mod image;
 pub mod raster;
 
 pub use builder::{build_display_list, DisplayListBuilder};
-pub use display_list::{DisplayCommand, DisplayList};
+pub use display_list::{DisplayCommand, DisplayList, ImageFilter};
 pub use gudea_engine::style::{Color, EdgeF32};
 pub use gudea_layout::Rect;
-pub use image::{render_to_canvas, render_to_file, write_png, write_ppm};
+pub use image::{
+    decode_image, placeholder_image, render_to_canvas, render_to_file, write_png, write_ppm,
+    DecodedImage, ImageError, RgbaImage,
+};
 pub use raster::{Canvas, Rasterizer};
 
 #[cfg(test)]

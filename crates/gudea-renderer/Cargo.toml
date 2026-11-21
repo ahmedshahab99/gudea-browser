@@ -10,3 +10,6 @@ rust-version.workspace = true
 gudea-dom = { path = "../gudea-dom" }
 gudea-engine = { path = "../gudea-engine" }
 gudea-layout = { path = "../gudea-layout" }
+# Decode-only image support. No default features: we do not need rayon or
+# the full `default-formats` set, only PNG/JPEG/GIF/WebP decoders.
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }

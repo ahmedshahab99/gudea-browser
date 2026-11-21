@@ -62,9 +62,10 @@ Status labels used throughout the documentation: *Implemented and tested*,
 
 ## Build and run
 
-Requirements: Rust 1.74 or newer (edition 2021). The engine crates are
+Requirements: Rust 1.88 or newer (edition 2021). The engine crates are
 std-only; the optional native UI uses the approved `winit`/`wgpu`
-infrastructure crates (see [documentation/dependencies.md](documentation/dependencies.md)).
+infrastructure crates, and image decoding uses the approved `image` crate
+(see [documentation/dependencies.md](documentation/dependencies.md)).
 
 ```console
 cargo build --workspace
@@ -116,6 +117,8 @@ repository cites no benchmark numbers; run `bench` yourself to obtain them.
     ├── gudea-tabs/          # tab model, sessions, Smart Memory suspension
     ├── gudea-webapi/        # JS ↔ DOM bindings, console, timers, events
     ├── gudea-security/      # origin/site model, CSP, IPC capability tokens
+    ├── gudea-extensions/    # permissioned extension manifest/registry model
+    ├── gudea-devtools/      # DOM/style/layout/display-list inspectors + dashboards
     ├── gudea-ui/            # native window (winit + wgpu presentation only)
     ├── gudea-browser/       # CLI front end (`gudea`: parse/tokens/render/bench)
     └── gudea-tests/         # cross-crate integration tests + conformance harness
@@ -123,7 +126,7 @@ repository cites no benchmark numbers; run `bench` yourself to obtain them.
 ```
 
 Planned crates (not yet created): `gudea-downloads`,
-`gudea-extensions`, `gudea-sync`, `gudea-devtools`, `gudea-platform`. See
+`gudea-sync`, `gudea-platform`. See
 [documentation/roadmap.md](documentation/roadmap.md).
 
 ## Documentation

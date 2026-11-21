@@ -6,10 +6,9 @@ Oracle: the real `gudea_javascript::eval_program` library API. `eval` rows are
 executed and the exact `Value::to_debug_string()` completion value is compared;
 multi-line ASI programs use the Input/Expected form of the same `js` table
 scenario and are verified the same way. Expected values are ECMA-262 results,
-not copies of engine output. The only pending row is the standalone regex
-`test` call: RegExp evaluation is an explicitly **Planned** feature and is not
-faked here. The division rows, the ASI rows and the goal-symbol row are all
-machine-verified.
+not copies of engine output. RegExp evaluation is now provided by a real
+first-party matcher, so every row in this file — including the standalone
+regex `test` call — is machine-verified; there are no pending rows.
 
 | Scenario | Grammar area |
 |---|---|
@@ -17,7 +16,7 @@ machine-verified.
 | automatic-semicolon-insertion | `return` restriction (multi-line Input/Expected) |
 | asi-statement-boundaries | line terminators end `var` statements |
 | asi-postfix-restriction | newline before `++` forces ASI |
-| regex-vs-division-goal-switch | pending: regex literal evaluation is Planned |
+| regex-vs-division-goal-switch | `/` at an expression start is a regex literal; `/x/.test('x')` is true |
 | asi-regex-goal-after-newline | ASI newline resets the lexical goal to regexp |
 
 ### division-goal-after-operands
@@ -92,12 +91,14 @@ regex-literal-test :: eval :: /x/.test('x') :: true
 ```
 Oracle (ECMA-262): at the start of an expression a leading `/` begins a regular
 expression literal, and `/x/.test('x')` is `true`. The expected value above is
-the spec result and is deliberately NOT weakened. RegExp *evaluation* is an
-explicitly Planned feature (the literal is parsed but raises a non-catchable
-engine error at runtime), so this section is not machine-verified and is
-reported as PENDING rather than as a passing result.
-Verification: pending RegExp evaluation is Planned (no regex engine; parsing only)
-Status: PENDING - RegExp evaluation is Planned, spec oracle kept unchanged
+the spec result and is deliberately NOT weakened. RegExp evaluation is now
+implemented by the first-party backtracking matcher in `gudea_javascript`, so
+this row is executed against the real engine and machine-verified. The
+contrasting case `var a = 1\n/2/.test('2')` remains a SyntaxError by spec
+(the `/` can continue the initializer as division) and is covered by the
+`asi-regex-goal-after-newline` section below.
+Verification: machine
+Status: Design complete - machine verified against gudea-javascript
 
 ### asi-regex-goal-after-newline
 Input (JS):
@@ -117,7 +118,7 @@ terminator after it inserts a semicolon. The next statement therefore starts
 in expression-start (`InputElementRegExp`) goal and `/2/` is a regex literal
 even though a leading `/` after a completed operand would otherwise be a
 division operator. The function is never called, so this scenario isolates the
-goal-symbol rule without requiring RegExp evaluation (a Planned feature). The
+goal-symbol rule independently of RegExp evaluation. The
 program's completion value is `3`. A line such as `var a = 1\n/2/.test('2')`
 does NOT insert a semicolon: there the `/` can continue the initializer as
 division, so ECMA-262 treats it as a SyntaxError; this scenario deliberately

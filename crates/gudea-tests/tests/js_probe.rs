@@ -80,6 +80,11 @@ fn oracle_ground_truth_errors_asi_and_regex() {
     assert_eq!(debug("new SyntaxError('s').name"), "\"SyntaxError\"");
     assert_eq!(debug("var x = 4/2/2; x"), "1");
     assert_eq!(debug("function f(){ return\n1; }\nf()"), "undefined");
-    assert_eq!(debug("/x/.test('x')"), "ERROR:Internal");
+    // Spec: a leading `/` at expression start is a RegExp literal, and the
+    // first-party matcher makes `test` return a real boolean.
+    assert_eq!(debug("/x/.test('x')"), "true");
+    assert_eq!(debug("/x/.test('y')"), "false");
+    // A `/` that can continue the previous initializer stays division, so
+    // this program remains a SyntaxError (the parser's division goal is kept).
     assert_eq!(debug("var a = 1\n/2/.test('2')"), "ERROR:SyntaxError");
 }

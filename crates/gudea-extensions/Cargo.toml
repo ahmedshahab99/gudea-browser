@@ -1,0 +1,10 @@
+[package]
+name = "gudea-extensions"
+description = "GUDEA Extensions — permissioned extension platform data model: first-party JSON, manifest validation, deterministic registry with capability checks, and content-script matching; std-only, no unsafe."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+gudea-security = { path = "../gudea-security" }

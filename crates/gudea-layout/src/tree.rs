@@ -28,6 +28,7 @@ use gudea_engine::style::{
     ComputedStyle, DisplayMode, EdgeF32, EdgeSizes, Float, PositionMode, SizeValue,
 };
 
+use crate::image::{parse_length_attr, CachedImage, ImageBox, ImageCache};
 use crate::model::{BoxKind, LayoutBox};
 use crate::style_source::StyleSource;
 
@@ -48,8 +49,20 @@ enum Level {
 /// the style of their parent element; elements take their computed style from
 /// `styles` (missing entries are initial values).
 pub fn build_box_tree(doc: &Document, root: NodeId, styles: &dyn StyleSource) -> Option<LayoutBox> {
+    let empty = ImageCache::new();
+    build_box_tree_with_images(doc, root, styles, &empty)
+}
+
+/// Like [`build_box_tree`], but resolves `<img>` elements against a decoded
+/// [`ImageCache`]. Missing sources become documented broken-image boxes.
+pub fn build_box_tree_with_images(
+    doc: &Document,
+    root: NodeId,
+    styles: &dyn StyleSource,
+    images: &ImageCache,
+) -> Option<LayoutBox> {
     let initial = ComputedStyle::default();
-    build_node(doc, root, styles, &initial).map(|(b, _level)| b)
+    build_node(doc, root, styles, &initial, images).map(|(b, _level)| b)
 }
 
 fn is_out_of_flow(style: &ComputedStyle) -> bool {
@@ -61,6 +74,7 @@ fn build_node(
     id: NodeId,
     styles: &dyn StyleSource,
     inherited: &ComputedStyle,
+    images: &ImageCache,
 ) -> Option<(LayoutBox, Level)> {
     match doc.data(id)? {
         NodeData::Comment(_) | NodeData::Doctype { .. } => None,
@@ -74,15 +88,16 @@ fn build_node(
             let mut style = ComputedStyle::default();
             style.display = DisplayMode::Block;
             let mut b = LayoutBox::new(BoxKind::Block, style, Some(id));
-            b.children = build_children(doc, id, styles, &style, BoxKind::Block);
+            b.children = build_children(doc, id, styles, &style, BoxKind::Block, images);
             Some((b, Level::Block))
         }
-        NodeData::Element { .. } => {
+        NodeData::Element { tag_name, .. } => {
             let style = styles.style(doc, id);
             if style.display == DisplayMode::None {
                 return None;
             }
             let out_of_flow = is_out_of_flow(&style);
+            let is_img = tag_name.eq_ignore_ascii_case("img");
             let kind = if out_of_flow {
                 // Absolutely/fixed positioned boxes are blockified
                 // (documented simplification). Out-of-flow wins over float:
@@ -93,6 +108,10 @@ fn build_node(
                 // as atomic inline-level boxes so surrounding line boxes can
                 // wrap around them (documented float subset).
                 BoxKind::Float
+            } else if is_img {
+                // A replaced element: atomic inline by default, block-like
+                // when CSS says so (see `LayoutBox::is_block_level`).
+                BoxKind::Image
             } else {
                 match style.display {
                     DisplayMode::Block => BoxKind::Block,
@@ -106,15 +125,25 @@ fn build_node(
                     DisplayMode::None => return None,
                 }
             };
+            let mut b = LayoutBox::new(kind, style, Some(id));
+            if is_img {
+                let src = doc.attribute(id, "src").unwrap_or("").to_string();
+                let cached = images
+                    .get(&src)
+                    .cloned()
+                    .unwrap_or_else(|| CachedImage::broken());
+                let aw = parse_length_attr(doc.attribute(id, "width"));
+                let ah = parse_length_attr(doc.attribute(id, "height"));
+                b.image = Some(ImageBox::from_cached(&src, &cached, aw, ah));
+            }
             let level = if out_of_flow {
                 Level::OutOfFlow
-            } else if kind.is_inline_level() {
-                Level::Inline
-            } else {
+            } else if b.is_block_level() {
                 Level::Block
+            } else {
+                Level::Inline
             };
-            let mut b = LayoutBox::new(kind, style, Some(id));
-            b.children = build_children(doc, id, styles, &style, kind);
+            b.children = build_children(doc, id, styles, &style, kind, images);
             Some((b, level))
         }
     }
@@ -126,6 +155,7 @@ fn build_children(
     styles: &dyn StyleSource,
     parent_style: &ComputedStyle,
     parent_kind: BoxKind,
+    images: &ImageCache,
 ) -> Vec<LayoutBox> {
     let mut raw: Vec<(LayoutBox, Level)> = Vec::new();
     if parent_kind == BoxKind::ListItem {
@@ -134,7 +164,7 @@ fn build_children(
         raw.push((marker, Level::Inline));
     }
     for &child in doc.children(parent) {
-        if let Some((b, level)) = build_node(doc, child, styles, parent_style) {
+        if let Some((b, level)) = build_node(doc, child, styles, parent_style, images) {
             // A block-level child inside an inline box becomes an atomic
             // inline (documented simplification of the CSS "split the inline
             // box" algorithm).

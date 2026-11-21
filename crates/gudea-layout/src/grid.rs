@@ -66,7 +66,6 @@ struct Placement {
 
 /// A grid item before placement: fixed line indices where specified.
 struct Item {
-    idx: usize,
     col: Option<usize>,
     col_span: usize,
     row: Option<usize>,
@@ -306,7 +305,6 @@ pub(crate) fn layout_grid_children(
         let (col, col_span) = axis_range(s.grid_column_start, s.grid_column_end, ncols);
         let (row, row_span) = axis_range(s.grid_row_start, s.grid_row_end, nrows);
         items.push(Item {
-            idx,
             col,
             col_span: col_span.max(1).min(ncols),
             row,

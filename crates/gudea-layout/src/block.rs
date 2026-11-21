@@ -6,7 +6,7 @@
 //! (the box's `border_box.y` is `0.0`). The caller places the box with
 //! [`crate::model::LayoutBox::place_at`], which shifts the whole subtree.
 
-use gudea_engine::style::SizeValue;
+use gudea_engine::style::{BoxSizing, SizeValue};
 
 use crate::geometry::{
     resolve_or_zero, shrink_to_fit, specified_content_height, specified_content_width, Rect,
@@ -83,6 +83,20 @@ pub(crate) fn layout_block(
     let border_pad_h = bw.left + pad.left + pad.right + bw.right;
     let border_pad_v = bw.top + pad.top + pad.bottom + bw.bottom;
 
+    // Replaced images substitute intrinsic/HTML-attribute sizes for CSS
+    // `auto` dimensions, preserving the aspect ratio when only one axis is
+    // given (see `image::image_content_size`). Author CSS wins.
+    let image_size = b.image.as_ref().map(|img| {
+        crate::image::image_content_size(
+            img,
+            specified_content_width(&style, cb.width, border_pad_h),
+            specified_content_height(&style, cb.height, border_pad_v),
+            border_pad_h,
+            border_pad_v,
+            style.box_sizing == BoxSizing::BorderBox,
+        )
+    });
+
     // ---- horizontal geometry (CSS 2.1 §10.3.3) ----
     let explicit = match width_mode {
         WidthMode::Explicit {
@@ -97,7 +111,10 @@ pub(crate) fn layout_block(
     let (content_width, _margin_left, _margin_right, border_x) = match explicit {
         Some(e) => e,
         None => {
-            let specified = specified_content_width(&style, cb.width, border_pad_h);
+            let mut specified = specified_content_width(&style, cb.width, border_pad_h);
+            if let Some((Some(w), _)) = image_size {
+                specified = Some(w);
+            }
             let ml_spec = resolve_or_zero(style.margin.left, cb.width);
             let mr_spec = resolve_or_zero(style.margin.right, cb.width);
             let ml_auto = matches!(style.margin.left, SizeValue::Auto);
@@ -141,8 +158,11 @@ pub(crate) fn layout_block(
         }
     };
     // ---- vertical geometry ----
-    let content_h_spec =
-        forced_content_height.or_else(|| specified_content_height(&style, cb.height, border_pad_v));
+    let content_h_spec = forced_content_height.or_else(|| {
+        image_size
+            .and_then(|(_, h)| h)
+            .or_else(|| specified_content_height(&style, cb.height, border_pad_v))
+    });
 
     let content_top = bw.top + pad.top;
     b.border_box = Rect::new(border_x, 0.0, content_width + border_pad_h, 0.0);
@@ -166,10 +186,8 @@ pub(crate) fn layout_block(
     let in_flow: Vec<usize> = (0..b.children.len())
         .filter(|&i| !b.children[i].is_out_of_flow())
         .collect();
-    let has_block = in_flow.iter().any(|&i| b.children[i].kind.is_block_level());
-    let has_inline = in_flow
-        .iter()
-        .any(|&i| b.children[i].kind.is_inline_level());
+    let has_block = in_flow.iter().any(|&i| b.children[i].is_block_level());
+    let has_inline = in_flow.iter().any(|&i| b.children[i].is_inline_level());
 
     let collapse_top_through = allow_margin_collapse && pad.top == 0.0 && bw.top == 0.0;
     let collapse_bottom_through =
@@ -353,7 +371,7 @@ fn layout_block_children(
     let mut float_bottom_right = 0.0f32;
 
     for &i in in_flow {
-        if !b.children[i].kind.is_block_level() {
+        if !b.children[i].is_block_level() {
             continue;
         }
         // `clear` pushes this block's border edge below the relevant floats.

@@ -7,9 +7,10 @@
 //! `overflow != visible` record a clip rect.
 
 use gudea_dom::NodeId;
-use gudea_engine::style::ComputedStyle;
+use gudea_engine::style::{ComputedStyle, DisplayMode};
 
 use crate::geometry::Rect;
+use crate::image::ImageBox;
 
 /// The role a box plays in the box tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +43,11 @@ pub enum BoxKind {
     Text,
     /// A list-item marker (simplified: a fixed `"• "` string).
     Marker,
+    /// A replaced `<img>` element. It is an atomic inline-level box by
+    /// default (normal HTML participation); when its computed `display` is
+    /// block-like, [`LayoutBox::is_block_level`] reports it as block-level so
+    /// it participates in block formatting normally too.
+    Image,
 }
 
 impl BoxKind {
@@ -120,6 +126,9 @@ pub struct LayoutBox {
     pub fragments: Vec<TextFragment>,
     /// Clip rectangle for boxes with `overflow != visible`.
     pub clip_rect: Option<Rect>,
+    /// Replaced-image data, present only for [`BoxKind::Image`] boxes. The
+    /// renderer uses it to emit a `DrawImage` command (or a placeholder).
+    pub image: Option<ImageBox>,
     /// Child boxes in document order.
     pub children: Vec<LayoutBox>,
 }
@@ -138,8 +147,32 @@ impl LayoutBox {
             lines: Vec::new(),
             fragments: Vec::new(),
             clip_rect: None,
+            image: None,
             children: Vec::new(),
         }
+    }
+
+    /// `true` when this box occupies whole lines in its containing block.
+    ///
+    /// This is [`BoxKind::is_block_level`] plus the replaced-image rule: an
+    /// `<img>` whose computed `display` is block-like participates as a block
+    /// (normal block/inline participation), while the default inline image is
+    /// an atomic inline box.
+    pub fn is_block_level(&self) -> bool {
+        self.kind.is_block_level()
+            || (self.kind == BoxKind::Image
+                && matches!(
+                    self.style.display,
+                    DisplayMode::Block
+                        | DisplayMode::Flex
+                        | DisplayMode::Grid
+                        | DisplayMode::ListItem
+                ))
+    }
+
+    /// `true` when this box participates as an inline-level box.
+    pub fn is_inline_level(&self) -> bool {
+        !self.is_block_level()
     }
 
     /// Moves this box and its entire subtree by `(dx, dy)`.

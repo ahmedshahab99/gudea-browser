@@ -1,0 +1,75 @@
+# Changelog
+
+All entries are verified milestones: every wave was built, tested, audited and
+pushed only after a green workspace run. No performance or compatibility
+number appears here without a live measurement behind it; see
+[documentation/status.md](documentation/status.md) for the authoritative
+feature matrix and [documentation/benchmarks.md](documentation/benchmarks.md)
+for how measurements are produced.
+
+## Wave 11
+
+- First-party RegExp engine in `gudea-javascript`: literals, `test`/`exec`,
+  captures, flags, backreferences and bounded backtracking; the last pending
+  conformance scenario is now verified.
+- `<img>` rendering: approved `image` decoder, image boxes with intrinsic and
+  attribute sizing, display-list `DrawImage`, local/data-URL sources only.
+- HTTP/2 framing subset: strict frame codec, preface/SETTINGS, HPACK-lite and
+  an injected-stream connection state machine (no Huffman or multiplexing).
+- New `gudea-devtools` (inspectors + benchmark dashboard) and
+  `gudea-extensions` (manifest/permissions/registry) crates.
+- Native window reader mode (F3) with first-party article extraction.
+- Workspace MSRV raised to 1.88 for `image`; audits re-run clean.
+
+Verification: 1824 tests passed, 0 failed; conformance 76 files / 315
+scenarios / 314 verified / 1 allowlisted / 0 failing / 0 pending.
+
+## Wave 10 (pushed as `ae31f13`)
+
+- CSS Grid subset: explicit/fractional/percentage/repeat tracks, gaps, lines,
+  spans, sparse auto-placement and alignment, with geometry tests.
+- Web APIs: synchronous `fetchText`/`fetchStatus`, URI encoding and
+  origin-scoped `localStorage`/`sessionStorage`.
+- Privacy Shield enforced in `FetchSession` (blocked requests never reach a
+  socket) and in page rendering (`##` element hiding).
+- Native window: engine-rasterized on-screen address bar and two-tab strip.
+- JS fixes found by the test262-style corpus: sloppy `this`, `charAt(-1)`,
+  `SyntaxError` constructor, regex-vs-division goal at ASI boundaries.
+- Conformance c69–c76; benchmark harness expanded to 16 live stages.
+
+Verification: 1499 tests passed, 0 failed; conformance 76 files / 315
+scenarios / 313 verified / 1 allowlisted / 0 failing / 1 pending (RegExp
+evaluation); `cargo deny check` and `cargo audit` clean.
+
+## Wave 9 (pushed as `51f97fb`)
+
+- Inline page scripts execute against the DOM before style/layout/raster;
+  Web APIs gained node creation/mutation, `classList`, `innerHTML` subset,
+  `Event` objects and listener removal.
+- Strict HTML tree construction: `in select` mode, spec `</body>` handling and
+  empty-`p` insertion for stray `</p>`; oracles reconciled with html5lib/parse5.
+- CSS float/clear subset with exact geometry tests.
+- `FetchSession` integrates cache freshness/304 revalidation and cookies.
+- Origin-scoped `WebStorage` with quotas and persistence.
+- Deterministic parser robustness fuzz tests and conformance c61–c68.
+
+Verification: 1274 tests passed, 0 failed.
+
+## Wave 8
+
+- Benchmark harness completed: eight live-measured engine stages, text/JSON
+  reports, no cited numbers.
+- Six parallel agent waves: JS builtins, flexbox, HTTP cache/HTTPS-first,
+  element hiding, Smart Memory/session persistence and `gudea-security`
+  (origin model, CSP decisions, IPC capabilities).
+- Native `gudea-ui` window: winit + wgpu presentation of the engine's own
+  raster output, URL navigation via rustls, reload and keyboard URL entry.
+- JS ↔ DOM bindings in the new `gudea-webapi` crate.
+
+## Wave 5 (baseline of this repository snapshot)
+
+- JS tokenizer/parser/interpreter, tab manager, border-color pipeline and
+  conformance triage.
+
+Earlier milestones (waves 1–4) built the DOM, HTML, CSS, style, layout,
+renderer, networking, privacy and storage crates from scratch in Rust.

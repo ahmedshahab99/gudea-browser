@@ -6,8 +6,8 @@
 //! This file adds:
 //!
 //! - per-file checks that the passing scenarios really are clean;
-//! - checks that four previously divergent rows are now spec-correct and
-//!   verified, and that the one RegExp-evaluation row is honestly pending;
+//! - checks that four previously divergent rows and the RegExp-evaluation
+//!   row are now spec-correct and machine-verified (pending count is zero);
 //! - negative tests proving a wrong expected value fails hard, so a forged
 //!   "passing" conformance table cannot be produced.
 
@@ -32,10 +32,10 @@ const SLICE: [&str; 8] = [
     "c76-js-asi-regex-division.md",
 ];
 
-/// The one scenario that is still honestly pending: RegExp evaluation is a
-/// documented Planned feature. It is asserted to remain pending, never
-/// counted as verified and never silently waived.
-const PENDING_SCENARIOS: [&str; 1] = ["regex-vs-division-goal-switch"];
+/// No scenario may be pending. RegExp evaluation is now implemented and its
+/// c76 row is machine-verified; this list is deliberately empty and any
+/// future pending row must be justified explicitly in a harness test.
+const PENDING_SCENARIOS: [&str; 0] = [];
 
 static RUNS: OnceLock<Vec<(String, TableRun)>> = OnceLock::new();
 
@@ -166,25 +166,14 @@ fn every_new_scenario_has_status_rows_and_machine_verification() {
         let scenarios = extract_table_file(&text, &rel, ScenarioKind::Js);
         assert!(!scenarios.is_empty(), "{name} has no `### ` scenarios");
         for s in scenarios {
-            if let Verification::Pending(reason) = &s.verification {
-                assert!(
-                    name.contains("c76")
-                        && s.name == "regex-vs-division-goal-switch"
-                        && reason.to_ascii_lowercase().contains("regexp"),
-                    "unjustified pending scenario {} / {}: {}",
-                    name,
-                    s.name,
-                    reason
-                );
-            } else {
-                assert_eq!(
-                    s.verification,
-                    Verification::Machine,
-                    "{} / {}",
-                    name,
-                    s.name
-                );
-            }
+            assert_eq!(
+                s.verification,
+                Verification::Machine,
+                "{} / {} must be machine-verified: {:?}",
+                name,
+                s.name,
+                s.verification
+            );
             assert!(!s.status.is_empty(), "{} / {} has no Status", name, s.name);
             assert!(
                 !s.rows.is_empty() || s.input.is_some(),
@@ -212,17 +201,22 @@ fn new_slice_has_at_least_twenty_scenarios() {
 }
 
 #[test]
-fn only_regexp_evaluation_is_pending() {
+fn no_scenario_is_pending() {
     for (name, run) in runs() {
+        assert!(
+            run.pending.is_empty(),
+            "{name} still has pending scenarios: {:?}",
+            run.pending
+        );
         for (file, scenario, reason) in &run.pending {
             assert!(
-                file.contains("c76") && PENDING_SCENARIOS.contains(&scenario.as_str()),
+                PENDING_SCENARIOS.contains(&scenario.as_str()),
                 "unjustified pending scenario {scenario} in {file}: {reason}"
             );
         }
     }
     let total: usize = runs().iter().map(|(_, r)| r.pending.len()).sum();
-    assert_eq!(total, 1, "exactly one documented pending scenario expected");
+    assert_eq!(total, 0, "no pending scenarios may remain");
 }
 
 #[test]
@@ -250,8 +244,8 @@ fn new_slice_uses_no_waivers_and_reports_all_failures() {
     assert_eq!(failures, 0, "unexpected failure count: {failures}");
     assert_eq!(
         scenarios - verified,
-        1,
-        "only the documented RegExp-evaluation scenario stays unverified"
+        0,
+        "every scenario must be machine-verified (including RegExp evaluation)"
     );
 }
 
@@ -345,6 +339,7 @@ fn c76_division_and_plain_asi_rows_pass() {
             "automatic-semicolon-insertion",
             "asi-statement-boundaries",
             "asi-postfix-restriction",
+            "regex-vs-division-goal-switch",
             "asi-regex-goal-after-newline",
         ],
     );
@@ -355,14 +350,11 @@ fn c76_division_and_plain_asi_rows_pass() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn regexp_evaluation_row_is_honestly_pending() {
+fn regexp_evaluation_row_is_machine_verified() {
     let run = run_for("c76-js-asi-regex-division.md");
     assert!(
-        run.pending.iter().any(
-            |(_, scenario, reason)| scenario == "regex-vs-division-goal-switch"
-                && reason.to_ascii_lowercase().contains("regexp")
-        ),
-        "RegExp row must remain pending with an honest reason: {:?}",
+        run.pending.is_empty(),
+        "the c76 RegExp row must no longer be pending: {:?}",
         run.pending
     );
     assert!(
@@ -371,7 +363,12 @@ fn regexp_evaluation_row_is_honestly_pending() {
             "regex-vs-division-goal-switch"
         )
         .is_empty(),
-        "pending is not a waiver: a real mismatch must still fail"
+        "the c76 RegExp row must be clean, not waived"
+    );
+    assert_eq!(
+        eval_debug("/x/.test('x')"),
+        "true",
+        "the spec-correct oracle result must be produced by the real engine"
     );
 }
 
@@ -552,7 +549,7 @@ fn error_debug_encoding_is_stable() {
 }
 
 #[test]
-fn pending_scenario_names_are_unique_and_all_present() {
+fn c76_regex_scenario_exists_once_and_is_machine_verified() {
     let mut all: Vec<String> = Vec::new();
     for name in SLICE {
         let text = std::fs::read_to_string(support::corpus_dir().join(name)).unwrap();
@@ -561,11 +558,23 @@ fn pending_scenario_names_are_unique_and_all_present() {
             all.push(s.name);
         }
     }
-    for d in PENDING_SCENARIOS {
-        assert_eq!(
-            all.iter().filter(|n| *n == d).count(),
-            1,
-            "pending scenario {d} must appear exactly once"
-        );
-    }
+    let target = "regex-vs-division-goal-switch";
+    assert_eq!(
+        all.iter().filter(|n| *n == target).count(),
+        1,
+        "{target} must appear exactly once"
+    );
+    let text = std::fs::read_to_string(support::corpus_dir().join("c76-js-asi-regex-division.md"))
+        .unwrap();
+    let scenarios = extract_table_file(
+        &text,
+        "conformance/scenarios/c76-js-asi-regex-division.md",
+        ScenarioKind::Js,
+    );
+    let regex = scenarios.iter().find(|s| s.name == target).unwrap();
+    assert_eq!(regex.verification, Verification::Machine);
+    assert!(regex
+        .rows
+        .iter()
+        .any(|r| r.input == "/x/.test('x')" && r.expected == "true"));
 }

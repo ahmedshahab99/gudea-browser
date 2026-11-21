@@ -17,15 +17,20 @@
 //! (no antialiasing). Rendering is a simple reference implementation —
 //! performance work is **Planned** alongside the GPU (wgpu) back end.
 //!
+//! Image draws sample the source with either nearest-neighbour or bilinear
+//! filtering, then use the same straight-alpha src-over arithmetic as rects
+//! (with `opacity`), clipped by the current clip stack and confined to layers.
+//!
 //! **Implemented and tested** (see `src/tests/`): everything above.
 //! **Planned**: antialiasing, gamma-correct blending, subpixel text,
-//! transforms, gradients, images, GPU back end.
+//! transforms, gradients, GPU back end.
 
 use gudea_engine::style::Color;
 use gudea_layout::Rect;
 
-use crate::display_list::DisplayList;
+use crate::display_list::{DisplayList, ImageFilter};
 use crate::font;
+use crate::image::RgbaImage;
 
 /// Straight-alpha src-over blend of `src` onto `dst`.
 ///
@@ -233,6 +238,114 @@ impl Canvas {
             }
         }
     }
+
+    /// Src-over composites `image` stretched to `rect`, with uniform
+    /// `opacity` and an optional clip rect. `filter` selects nearest or
+    /// bilinear source sampling. Out-of-range samples are clamped to the
+    /// image edge; zero-sized inputs are a no-op.
+    pub fn draw_image(
+        &mut self,
+        rect: Rect,
+        image: &RgbaImage,
+        opacity: f64,
+        filter: ImageFilter,
+        clip: Option<Rect>,
+    ) {
+        let (iw, ih) = image.dimensions();
+        if iw == 0 || ih == 0 || rect.width <= 0.0 || rect.height <= 0.0 || opacity <= 0.0 {
+            return;
+        }
+        let mut x0 = rect.x;
+        let mut y0 = rect.y;
+        let mut x1 = rect.right();
+        let mut y1 = rect.bottom();
+        if let Some(c) = clip {
+            x0 = x0.max(c.x);
+            y0 = y0.max(c.y);
+            x1 = x1.min(c.right());
+            y1 = y1.min(c.bottom());
+        }
+        let (x0, y0, x1, y1) = pixel_bounds(x0, y0, x1, y1, self.width, self.height);
+        let (iwf, ihf) = (iw as f64, ih as f64);
+        for y in y0..y1 {
+            let v = (y as f64 + 0.5 - rect.y as f64) / rect.height as f64 * ihf;
+            for x in x0..x1 {
+                let u = (x as f64 + 0.5 - rect.x as f64) / rect.width as f64 * iwf;
+                let src = match filter {
+                    ImageFilter::Nearest => sample_nearest(image, u, v),
+                    ImageFilter::Bilinear => sample_bilinear(image, u, v),
+                };
+                if src.a == 0 {
+                    continue;
+                }
+                let i = (y * self.width + x) * 4;
+                let dst = Color {
+                    r: self.pixels[i],
+                    g: self.pixels[i + 1],
+                    b: self.pixels[i + 2],
+                    a: self.pixels[i + 3],
+                };
+                let out = blend(dst, src, opacity);
+                self.pixels[i] = out.r;
+                self.pixels[i + 1] = out.g;
+                self.pixels[i + 2] = out.b;
+                self.pixels[i + 3] = out.a;
+            }
+        }
+    }
+}
+
+/// Nearest-neighbour sample at continuous coordinates `(u, v)` in source
+/// pixel space (texel centres at integer coordinates), clamped to the edge.
+fn sample_nearest(image: &RgbaImage, u: f64, v: f64) -> Color {
+    let (w, h) = image.dimensions();
+    let sx = u.floor() as i64;
+    let sy = v.floor() as i64;
+    let sx = sx.clamp(0, w as i64 - 1) as u32;
+    let sy = sy.clamp(0, h as i64 - 1) as u32;
+    let p = image.get_pixel(sx, sy).0;
+    Color {
+        r: p[0],
+        g: p[1],
+        b: p[2],
+        a: p[3],
+    }
+}
+
+/// Bilinear sample at continuous `(u, v)` in "texel centre" coordinates:
+/// `u = dest_centre_in_source_pixels - 0.5`. Four taps are clamped to the
+/// edge and interpolated in straight RGBA space.
+fn sample_bilinear(image: &RgbaImage, u: f64, v: f64) -> Color {
+    let (w, h) = image.dimensions();
+    let fu = u - 0.5;
+    let fv = v - 0.5;
+    let x0 = fu.floor();
+    let y0 = fv.floor();
+    let tx = fu - x0;
+    let ty = fv - y0;
+    let clamp_x = |v: i64| v.clamp(0, w as i64 - 1) as u32;
+    let clamp_y = |v: i64| v.clamp(0, h as i64 - 1) as u32;
+    let p00 = image.get_pixel(clamp_x(x0 as i64), clamp_y(y0 as i64)).0;
+    let p10 = image
+        .get_pixel(clamp_x(x0 as i64 + 1), clamp_y(y0 as i64))
+        .0;
+    let p01 = image
+        .get_pixel(clamp_x(x0 as i64), clamp_y(y0 as i64 + 1))
+        .0;
+    let p11 = image
+        .get_pixel(clamp_x(x0 as i64 + 1), clamp_y(y0 as i64 + 1))
+        .0;
+    let ch = |i: usize| -> u8 {
+        let top = p00[i] as f64 * (1.0 - tx) + p10[i] as f64 * tx;
+        let bot = p01[i] as f64 * (1.0 - tx) + p11[i] as f64 * tx;
+        (top * (1.0 - ty) + bot * ty).round().clamp(0.0, 255.0) as u8
+    };
+    Color {
+        r: ch(0),
+        g: ch(1),
+        b: ch(2),
+        a: ch(3),
+    }
 }
 
 /// Replays display lists onto a [`Canvas`].
@@ -325,6 +438,21 @@ impl Rasterizer {
                 } => {
                     let clip = self.current_clip();
                     self.draw_text(*x, *y, text, *font_size, *color, clip);
+                }
+                crate::display_list::DisplayCommand::DrawImage {
+                    rect,
+                    image,
+                    opacity,
+                    filter,
+                } => {
+                    let clip = self.current_clip();
+                    self.canvas.draw_image(
+                        *rect,
+                        image,
+                        (*opacity as f64).clamp(0.0, 1.0),
+                        *filter,
+                        clip,
+                    );
                 }
                 crate::display_list::DisplayCommand::PushClip { rect } => {
                     self.clip_stack.push(*rect);

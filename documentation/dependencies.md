@@ -38,6 +38,7 @@ crates from §3. Nothing from the absolute deny list (§4) is present.
 | all engine crates (`gudea-dom`, `-html`, `-css`, `-engine`, `-layout`, `-renderer`, `-javascript`, `-network`, `-privacy`, `-storage`, `-tabs`, `-security`, `-tests`, `-browser`, `-benchmarks`) | none — first-party path deps only | `Cargo.toml` + `Cargo.lock` |
 | `gudea-ui` | `winit 0.29.15`, `wgpu 0.19.4` (see below) | `Cargo.toml` + `Cargo.lock` + audits |
 | `gudea-network` | `rustls 0.23.46`, `webpki-roots 0.26.11` (see below) | `Cargo.toml` + `Cargo.lock` + audits |
+| `gudea-renderer` | `image 0.25.10` (see below) | `Cargo.toml` + `Cargo.lock` + audits |
 
 ### Adoption record: native UI infrastructure
 
@@ -52,6 +53,16 @@ crates from §3. Nothing from the absolute deny list (§4) is present.
 | --- | --- | --- | --- |
 | `rustls 0.23.46` | TLS 1.2/1.3 client for `gudea_network::fetch` | TLS is security-critical; hand-rolling it is rejected by policy. `rustls` is a reviewed, memory-safe implementation | `ring`, `std`, `tls12`, `logging` (default features, including AWS-LC/quantum features, disabled) |
 | `webpki-roots 0.26.11` | Trust anchors for certificate validation | Audited root set; no platform-specific code in the engine crate | default |
+
+### Adoption record: image decoding
+
+| Crate | Role | Justification | Features enabled |
+| --- | --- | --- | --- |
+| `image 0.25.10` | Decode PNG/JPEG/GIF/WebP for `<img>` elements | Decoders are a classic vulnerability source; an audited decoder with fuzz history is safer than a home-grown one. All pixel work, layout, painting and compositing stay first-party | `png`, `jpeg`, `gif`, `webp` only (default features off); no encoders beyond those required by decoder tests |
+
+`image 0.25.10` declares MSRV 1.88, so the workspace `rust-version` was raised
+from 1.74 to 1.88. Only the first frame of animated images is used; no
+colour-management or gamma-correct blending is claimed.
 
 `webpki-roots` is a data-only crate licensed `CDLA-Permissive-2.0`. It is
 permissive and MIT-compatible (no copyleft, no field-of-use restriction) and

@@ -40,6 +40,7 @@
 //! | --- | --- | --- | --- |
 //! | 1 | HTML parse | `gudea_html::parse` | *Implemented and tested* (gudea-html) |
 //! | 1a | Page scripts | DOM walk of every `<script>` element in document order, each evaluated through `gudea_webapi::Runtime` against the same document **before** style collection ([`run_page_scripts`], [`run_page_scripts_in`]) | *Implemented and tested* (this crate) |
+//! | 1b | `<img>` sources | DOM walk of every `<img src>`; `data:image/png\|jpeg;base64,...` and relative local files decoded through `gudea_renderer`; failures become documented placeholder boxes ([`collect_images`]) | *Implemented and tested* (this crate) |
 //! | 2 | `<style>` extraction | DOM walk; the text of every `<style>` element, concatenated in document order ([`collect_style_text`]) | *Implemented and tested* (this crate) |
 //! | 3 | CSS parse | `gudea_css::parse_stylesheet` | *Implemented and tested* (gudea-css) |
 //! | 4 | Cascade + compute | `gudea_engine::style::StyleEngine::add_stylesheet` (registration order = source order), then per-element `StyleEngine::compute` through gudea-layout's `StyleSource` impl for `StyleEngine` | *Implemented and tested* (gudea-engine); the wiring is *Implemented and tested* here |
@@ -82,6 +83,11 @@
 //!   (e.g. `html`/`body`/headings/lists/tables → `display` defaults;
 //!   `head`, `style`, `script`, `title`, `meta`, `link` → `display: none`),
 //!   not a CSS file. Author rules cascade over it normally.
+//! * **Images are static and local only.** `data:image/png;base64,...` and
+//!   `data:image/jpeg;base64,...` plus paths relative to the input document
+//!   are supported. Network URLs, GIF/WebP animation, sprites and CSS
+//!   `background-image` are **non-goals**; unsupported sources render a
+//!   gray/red-cross placeholder box (never a panic).
 //! * Text is drawn with `gudea-renderer`'s documented micro-font
 //!   placeholder (embedded 5×7 ASCII bitmap, integer scaling, bi-level
 //!   pixels — no shaping, hinting, kerning, antialiasing or font
@@ -98,8 +104,12 @@
 
 #![forbid(unsafe_code)]
 
+pub mod images;
 pub mod privacy;
 
+pub use images::{
+    base64_decode, collect_images, load_image, resolve_src, Base64Error, ImageSourceError,
+};
 pub use privacy::{
     hide_elements_in_source, BlockedRequest, PolicyError, PrivacyPolicy, RequestDecision,
 };
@@ -822,7 +832,18 @@ pub struct RenderedPage {
 /// Page scripts run **before** style collection/layout/raster; their errors
 /// are printed to stderr and never abort the render.
 pub fn render_html_source(source: &str, width: u32) -> Result<RenderedPage, RenderError> {
-    let (page, script_errors) = render_html_source_with_scripts(source, width)?;
+    render_html_source_in(source, width, None)
+}
+
+/// Like [`render_html_source`], but resolves relative local `<img src>`
+/// paths against `base_dir`. `None` means the process working directory.
+/// Data URLs need no base directory. No network source is ever fetched.
+pub fn render_html_source_in(
+    source: &str,
+    width: u32,
+    base_dir: Option<&Path>,
+) -> Result<RenderedPage, RenderError> {
+    let (page, script_errors) = render_html_source_with_scripts_in(source, width, base_dir)?;
     let mut stderr = std::io::stderr();
     report_page_script_errors(&script_errors, &mut stderr);
     Ok(page)
@@ -835,12 +856,21 @@ pub fn render_html_source_with_scripts(
     source: &str,
     width: u32,
 ) -> Result<(RenderedPage, Vec<PageScriptError>), RenderError> {
+    render_html_source_with_scripts_in(source, width, None)
+}
+
+/// The base-directory-aware form of [`render_html_source_with_scripts`].
+pub fn render_html_source_with_scripts_in(
+    source: &str,
+    width: u32,
+    base_dir: Option<&Path>,
+) -> Result<(RenderedPage, Vec<PageScriptError>), RenderError> {
     // Stage 1: HTML parse.
     let parsed = gudea_html::parse(source);
     for error in &parsed.errors {
         eprintln!("parse error: {}", error.message);
     }
-    render_document(parsed.document, width)
+    render_document(parsed.document, width, base_dir)
 }
 
 /// Stages 1a–8 of the render pipeline over an already parsed (and, for the
@@ -849,6 +879,7 @@ pub fn render_html_source_with_scripts(
 fn render_document(
     doc: Document,
     width: u32,
+    base_dir: Option<&Path>,
 ) -> Result<(RenderedPage, Vec<PageScriptError>), RenderError> {
     // Stage 1a: run page scripts against this very document BEFORE any CSS
     // collection, cascade, layout or raster. Scripts share one interpreter,
@@ -880,16 +911,20 @@ fn render_document(
     // percentage heights and position: fixed); the image height below is
     // content-driven. Text metrics use the documented placeholder
     // measurer until GUDEA's font stack lands.
+    // <img> sources are resolved before layout: data: URLs and local files
+    // only (no network). Failures become documented placeholder boxes.
+    let image_cache = collect_images(&doc, base_dir);
     let measurer = FixedWidthMeasurer::new();
     let viewport_width = width as f32;
     let viewport_height = (width as f32) * 3.0 / 4.0;
-    let layout = gudea_layout::layout_document(
+    let layout = gudea_layout::layout_document_with_images(
         &doc,
         doc.root(),
         styles,
         &measurer,
         viewport_width,
         viewport_height,
+        &image_cache,
     )
     .ok_or(RenderError::NoLayout)?;
 
@@ -964,7 +999,7 @@ pub fn render_html_source_with_privacy(
         .filter(|decision| decision.is_blocked())
         .cloned()
         .collect();
-    let (page, script_errors) = render_document(doc, width)?;
+    let (page, script_errors) = render_document(doc, width, None)?;
     Ok(PrivacyRenderResult {
         page,
         script_errors,
@@ -994,7 +1029,9 @@ pub fn render_html_file(
         error,
     })?;
 
-    let page = render_html_source(&source, width)?;
+    // Relative <img src> paths resolve against the input document's folder.
+    let base_dir = input.parent().filter(|p| !p.as_os_str().is_empty());
+    let page = render_html_source_in(&source, width, base_dir)?;
     let image_width = page.canvas.width() as u32;
     let image_height = page.canvas.height() as u32;
 

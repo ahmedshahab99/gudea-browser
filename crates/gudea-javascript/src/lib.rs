@@ -117,11 +117,15 @@
 //!   `min`/`max`/`floor`/`ceil`/`round`/`pow`/`sqrt`/`sign`/`trunc` — no
 //!   `random`), global `Number`/`Boolean`/`String` conversions and
 //!   `Array.isArray`, alongside the `Error` family and `undefined`/`NaN`/
-//!   `Infinity`. The rest (`JSON`/`RegExp`/`Map`/`Set`/`Promise`/`globalThis`,
-//!   boxed `new Number(...)`, `Math.random`, full prototype objects) is
-//!   **Planned**. RegExp *literals* raise an engine error at runtime. BigInt —
-//!   **Planned** (literals error at runtime). `with` and direct `eval` —
-//!   **Planned**.
+//!   `Infinity`. The rest (`JSON`/`Map`/`Set`/`Promise`/`globalThis`, boxed
+//!   `new Number(...)`, `Math.random`, full prototype objects) is **Planned**.
+//!   BigInt — **Planned** (literals error at runtime). `with` and direct `eval`
+//!   — **Planned**.
+//! - **RegExp** ([`regexp`], this milestone): a first-party backtracking
+//!   matcher. Regex literals and the `RegExp` constructor produce first-class
+//!   objects with `test`/`exec`, `source`/`flags`, flag accessors and mutable
+//!   `lastIndex`. The exact supported subset and non-goals are documented in
+//!   [`regexp`].
 //! - **Class fields, private names (`#x`), static blocks** — **Planned**
 //!   (evaluating a class containing them raises an engine error).
 //! - **Proxies, Reflect, Symbols, property attributes**
@@ -133,8 +137,9 @@
 //!   (`Function.prototype.toString` fidelity) and **`LineMap`** (persistent
 //!   offset→line/column index; errors currently compute line/column by
 //!   scanning the source) — **Planned**.
-//! - **Regex engine** (b15) — **Planned** (literals capture pattern/flags
-//!   only; runtime evaluation errors).
+//! - **Full regex engine** (b15) — the documented subset in [`regexp`] is
+//!   implemented; lookbehind, named groups, Unicode property escapes and
+//!   Unicode Sets remain **Planned** (never faked).
 //! - **Error recovery** (multi-error, re-sync) — **Planned** (v1 stops at
 //!   the first error).
 //! - **Annex B web-compat grammar extensions** (function-in-if-head etc.),
@@ -154,6 +159,7 @@ pub mod env;
 pub mod error;
 pub mod interp;
 pub mod parser;
+pub mod regexp;
 pub mod span;
 pub mod token;
 pub mod tokenizer;

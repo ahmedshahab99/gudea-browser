@@ -35,8 +35,12 @@
 //! - `ToPrimitive`/`ToNumber`/`ToString`/`ToBoolean`, `==`/`===`, `typeof`
 //!   — **Implemented and tested** for the common cases; exotic cases below.
 //! - `to_debug_string` — **Implemented and tested** (stable, test-friendly).
+//! - RegExp exotic objects with a first-party matcher (see [`crate::regexp`])
+//!   are **Implemented and tested**; RegExp literals and the `RegExp`
+//!   constructor produce them. The remaining builtin prototypes
+//!   (`JSON`/`Promise`/`Map`/`Set`, ...) are still **Planned**.
 //! - **Planned** (never faked): BigInt, Symbol, full builtin prototypes
-//!   (`Object`/`Array`/`String`/`Number`/`Math`/`JSON`/`Promise`/`RegExp`/
+//!   (`Object`/`Array`/`String`/`Number`/`Math`/`JSON`/`Promise`/
 //!   `Map`/`Set`), property attributes (writable/enumerable/configurable),
 //!   Proxy, typed arrays. A deterministic builtin subset lives in
 //!   [`crate::builtins`] and is resolved *by name* in
@@ -49,6 +53,7 @@
 use crate::ast::{Expr, Pattern, Stmt};
 use crate::env::EnvRef;
 use crate::error::JsError;
+use crate::regexp::RegExpRef;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;
@@ -166,6 +171,9 @@ pub enum ObjectKind {
     Function(Rc<JsFunction>),
     /// Native Rust function.
     Native(Rc<NativeFn>),
+    /// RegExp exotic object holding a first-party compiled pattern and its
+    /// mutable `lastIndex` (see [`crate::regexp`]).
+    RegExp(RegExpRef),
 }
 
 impl fmt::Debug for ObjectKind {
@@ -175,6 +183,7 @@ impl fmt::Debug for ObjectKind {
             ObjectKind::Array => write!(f, "Array"),
             ObjectKind::Function(fun) => write!(f, "Function({:?})", fun.name),
             ObjectKind::Native(n) => write!(f, "Native({:?})", n.name),
+            ObjectKind::RegExp(_) => write!(f, "RegExp"),
         }
     }
 }
@@ -648,6 +657,10 @@ fn default_to_string_tag(v: &Value) -> String {
                     parts.join(",")
                 }
                 ObjectKind::Function(_) | ObjectKind::Native(_) => "[object Function]".to_string(),
+                ObjectKind::RegExp(re) => {
+                    let re = re.borrow();
+                    format!("/{}/{}", re.source(), re.flags_string())
+                }
                 _ => "[object Object]".to_string(),
             }
         }
@@ -742,6 +755,10 @@ fn debug_object(o: &ObjectRef) -> String {
             None => "[Function]".to_string(),
         },
         ObjectKind::Native(n) => format!("[Function: {}]", n.name),
+        ObjectKind::RegExp(re) => {
+            let re = re.borrow();
+            format!("/{}/{}", re.source(), re.flags_string())
+        }
         ObjectKind::Array => {
             let mut parts = Vec::new();
             for slot in &obj.elements {

@@ -5,6 +5,7 @@
 pub mod display_tests;
 pub mod e2e_tests;
 pub mod font_tests;
+pub mod image_decode_tests;
 pub mod image_tests;
 pub mod raster_tests;
 

@@ -8,12 +8,27 @@
 //! stacks simply unwind at the end).
 //!
 //! **Implemented and tested**: the command model and
-//! [`DisplayList`](DisplayList) container (see `src/tests/`).
-//! **Planned**: non-rectangular paths, images, gradients, shadows,
-//! transforms — the enum is designed to grow additively.
+//! [`DisplayList`](DisplayList) container (see `src/tests/`), including
+//! [`DisplayCommand::DrawImage`].
+//! **Planned**: non-rectangular paths, gradients, shadows, transforms — the
+//! enum is designed to grow additively.
+
+use std::sync::Arc;
 
 use gudea_engine::style::{BorderColors, Color, EdgeF32};
 use gudea_layout::Rect;
+
+use crate::image::RgbaImage;
+
+/// How source pixels are sampled when an image is scaled into its rect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ImageFilter {
+    /// Pick the single nearest source texel (crisp for pixel art).
+    #[default]
+    Nearest,
+    /// Bilinear interpolation of the four neighbouring texels (smooth).
+    Bilinear,
+}
 
 /// One drawing/state command of a display list.
 ///
@@ -40,6 +55,16 @@ pub enum DisplayCommand {
         text: String,
         font_size: f32,
         color: Color,
+    },
+    /// Draws a decoded image into `rect` (the image is stretched to fill the
+    /// rect), using `filter` to sample source pixels and src-over compositing
+    /// with the source alpha multiplied by `opacity` (`0.0`–`1.0`). Clip and
+    /// layer scopes apply like to every other command.
+    DrawImage {
+        rect: Rect,
+        image: Arc<RgbaImage>,
+        opacity: f32,
+        filter: ImageFilter,
     },
     /// Intersects the clip stack with `rect` until the matching [`Self::PopClip`].
     PushClip { rect: Rect },

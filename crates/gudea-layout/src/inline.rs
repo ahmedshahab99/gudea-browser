@@ -658,7 +658,7 @@ pub(crate) fn preferred_widths(
     containing_width: f32,
 ) -> (f32, f32) {
     let kids: Vec<&LayoutBox> = b.children.iter().filter(|c| !c.is_out_of_flow()).collect();
-    let block_level = kids.iter().any(|c| c.kind.is_block_level());
+    let block_level = kids.iter().any(|c| c.is_block_level());
     let mut min = 0.0f32;
     let mut max = 0.0f32;
     for c in &kids {
@@ -695,6 +695,21 @@ fn pref_box(b: &LayoutBox, measurer: &dyn TextMeasurer, cw: f32) -> (f32, f32) {
                     (min, max)
                 }
             }
+        }
+        BoxKind::Image => {
+            // Replaced elements have a definite intrinsic width when no
+            // explicit width is present.
+            let w = b.style.width;
+            let used = crate::geometry::resolve_px(w, cw)
+                .or_else(|| {
+                    b.image
+                        .as_ref()
+                        .and_then(|i| i.attr_width.map(|v| v as f32))
+                })
+                .or_else(|| b.image.as_ref().map(|i| i.intrinsic.width as f32))
+                .unwrap_or(0.0);
+            let total = used + margins + pad_h;
+            (total, total)
         }
         _ => {
             let (mut mn, mut mx) = preferred_widths(b, measurer, cw);

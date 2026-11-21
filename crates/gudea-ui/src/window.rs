@@ -71,19 +71,19 @@ pub fn load_source(options: &UiOptions) -> Result<String, String> {
 }
 
 /// Map a winit key event to a toolkit-independent intent. Ctrl+R is kept as
-/// an alias for F5; Ctrl+Tab and Ctrl+1/Ctrl+2 switch tabs.
+/// an alias for F5; Ctrl+Tab and Ctrl+1/Ctrl+2 switch tabs; F3 toggles reader
+/// mode for the active tab.
 fn map_key(event: &KeyEvent, ctrl: bool) -> InputKey {
     let code = match event.physical_key {
         PhysicalKey::Code(code) => code,
-        PhysicalKey::Unidentified(_) => {
-            return event
-                .text
-                .as_deref()
-                .and_then(|text| text.chars().next())
-                .map(InputKey::Char)
-                .unwrap_or(InputKey::Other);
-        }
+        PhysicalKey::Unidentified(_) => return text_key(event.text.as_deref()),
     };
+    map_code(code, event.text.as_deref(), ctrl)
+}
+
+/// Pure key mapping, kept separate from winit's `KeyEvent` (which downstream
+/// code cannot construct) so the bindings are directly unit-testable.
+fn map_code(code: KeyCode, text: Option<&str>, ctrl: bool) -> InputKey {
     if ctrl {
         match code {
             KeyCode::KeyR => return InputKey::Reload,
@@ -98,13 +98,15 @@ fn map_key(event: &KeyEvent, ctrl: bool) -> InputKey {
         KeyCode::Enter | KeyCode::NumpadEnter => InputKey::Enter,
         KeyCode::Escape => InputKey::Escape,
         KeyCode::F5 => InputKey::Reload,
-        _ => event
-            .text
-            .as_deref()
-            .and_then(|text| text.chars().next())
-            .map(InputKey::Char)
-            .unwrap_or(InputKey::Other),
+        KeyCode::F3 => InputKey::ToggleReader,
+        _ => text_key(text),
     }
+}
+
+fn text_key(text: Option<&str>) -> InputKey {
+    text.and_then(|text| text.chars().next())
+        .map(InputKey::Char)
+        .unwrap_or(InputKey::Other)
 }
 
 /// Opens the window and runs the event loop until the user closes it.
@@ -155,6 +157,12 @@ pub fn run(options: UiOptions) -> Result<(), String> {
                                     eprintln!("{error}");
                                 }
                             }
+                            InputAction::ToggleReader => {
+                                if let Err(error) = app.toggle_reader_active(viewport_width) {
+                                    eprintln!("{error}");
+                                }
+                                app.sync_chrome();
+                            }
                             InputAction::Navigate(location) => {
                                 if let Err(error) = app.navigate_active(&location, viewport_width) {
                                     eprintln!("{error}");
@@ -202,6 +210,9 @@ struct App {
     modifiers: ModifiersState,
     /// One cached render per tab; `None` until that tab is first displayed.
     pages: Vec<Option<CachedPage>>,
+    /// Unmodified HTML source per tab, kept so F3 can re-render without a
+    /// network/disk fetch and toggle back to the exact original page.
+    originals: Vec<Option<String>>,
     /// The engine-rasterized chrome strip (tab labels + address bar).
     chrome: RenderedChrome,
     device: wgpu::Device,
@@ -329,7 +340,8 @@ impl App {
         });
 
         let tabs = BrowserTabs::new(source_label(&source), source);
-        let pages = vec![None; tabs.len()];
+        let tab_count = tabs.len();
+        let pages = vec![None; tab_count];
         let mut app = App {
             window,
             viewport_width,
@@ -337,6 +349,7 @@ impl App {
             input: AddressInput::new(),
             modifiers: ModifiersState::empty(),
             pages,
+            originals: vec![None; tab_count],
             chrome: RenderedChrome {
                 pixels: Vec::new(),
                 width: viewport_width,
@@ -354,7 +367,7 @@ impl App {
             bind_group: None,
             last_draw: None,
         };
-        app.store_page(0, source_html, viewport_width)?;
+        app.store_source(0, source_html, viewport_width)?;
         app.upload_chrome_and_compose(viewport_width)?;
         Ok(app)
     }
@@ -363,7 +376,11 @@ impl App {
     /// The on-screen address bar is refreshed separately by `sync_chrome`.
     fn update_title(&self) {
         let label = source_label(self.tabs.active_source());
-        self.window.set_title(&title_for(&label, &self.input));
+        let mut title = title_for(&label, &self.input);
+        if self.tabs.reader_active() {
+            title.push_str(" [Reader]");
+        }
+        self.window.set_title(&title);
     }
 
     /// Rebuild the chrome strip and the combined GPU texture. Called on every
@@ -377,10 +394,21 @@ impl App {
         self.update_title();
     }
 
-    /// Render `html` with the page pipeline (scripts first) and cache it for
-    /// `index`.
-    fn store_page(&mut self, index: usize, html: &str, viewport_width: u32) -> Result<(), String> {
-        let page = crate::scripts::render_page(html, viewport_width)?;
+    /// Renders the effective HTML for a tab — the reader transform when that
+    /// tab has reader mode on, otherwise the untouched original source — and
+    /// caches the resulting RGBA canvas.
+    fn render_source(
+        &mut self,
+        index: usize,
+        original: &str,
+        viewport_width: u32,
+    ) -> Result<(), String> {
+        let effective = if self.tabs.reader_active_at(index) {
+            crate::reader::to_reader_html(original)
+        } else {
+            original.to_string()
+        };
+        let page = crate::scripts::render_page(&effective, viewport_width)?;
         let width = page.canvas.width() as u32;
         let height = page.canvas.height() as u32;
         let limit = self.device.limits().max_texture_dimension_2d;
@@ -397,21 +425,34 @@ impl App {
         Ok(())
     }
 
-    /// Ensures the tab at `index` has a cached page, loading its source when
-    /// it is shown for the first time.
+    /// Remembers the unmodified source for `index` and renders it under the
+    /// tab's current reader state.
+    fn store_source(
+        &mut self,
+        index: usize,
+        html: &str,
+        viewport_width: u32,
+    ) -> Result<(), String> {
+        self.originals[index] = Some(html.to_string());
+        self.render_source(index, html, viewport_width)
+    }
+
+    /// Ensures the tab at `index` has a cached page and original source,
+    /// loading it from disk/network when it is shown for the first time.
     fn ensure_page(&mut self, index: usize, viewport_width: u32) -> Result<(), String> {
-        if self.pages[index].is_some() {
+        if self.pages[index].is_some() && self.originals[index].is_some() {
             return Ok(());
         }
         let html = load_source_for(&self.tabs.tab(index).source)?;
-        self.store_page(index, &html, viewport_width)
+        self.store_source(index, &html, viewport_width)
     }
 
     /// Navigate the active tab to a typed location and remember its source.
+    /// The tab's reader state is preserved; F3 toggles it independently.
     fn navigate_active(&mut self, location: &str, viewport_width: u32) -> Result<(), String> {
         let html = crate::navigation::load_location(location)?;
         let index = self.tabs.active_index();
-        self.store_page(index, &html, viewport_width)?;
+        self.store_source(index, &html, viewport_width)?;
         self.tabs.set_active_url(location.to_string());
         self.tabs.set_active_source(source_for_location(location));
         self.input.clear();
@@ -419,14 +460,33 @@ impl App {
         Ok(())
     }
 
-    /// Re-fetch/re-read the current tab's source with the engine.
+    /// Re-fetch/re-read the current tab's source with the engine. Any reader
+    /// transformation is re-applied, and the original source is refreshed.
     fn reload_active(&mut self, viewport_width: u32) -> Result<(), String> {
         let index = self.tabs.active_index();
         let html = load_source_for(self.tabs.active_source())?;
-        self.store_page(index, &html, viewport_width)?;
+        self.store_source(index, &html, viewport_width)?;
         self.input.clear();
         self.upload_chrome_and_compose(viewport_width)?;
         self.update_title();
+        Ok(())
+    }
+
+    /// F3: flip the active tab's reader state and re-render from the cached
+    /// original source. On a render failure the state is reverted so the
+    /// chrome never claims a mode the canvas is not showing.
+    fn toggle_reader_active(&mut self, viewport_width: u32) -> Result<(), String> {
+        let index = self.tabs.active_index();
+        self.ensure_page(index, viewport_width)?;
+        let previous = self.tabs.reader_active_at(index);
+        self.tabs.set_reader_active_at(index, !previous);
+        let original = self.originals[index]
+            .clone()
+            .ok_or_else(|| "gudea-window: no source cached for reader toggle".to_string())?;
+        if let Err(error) = self.render_source(index, &original, viewport_width) {
+            self.tabs.set_reader_active_at(index, previous);
+            return Err(error);
+        }
         Ok(())
     }
 
@@ -574,5 +634,36 @@ impl App {
         }
         self.queue.submit(std::iter::once(encoder.finish()));
         frame.present();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn f3_maps_to_the_reader_toggle_intent() {
+        assert_eq!(map_code(KeyCode::F3, None, false), InputKey::ToggleReader);
+        assert_eq!(map_code(KeyCode::F3, None, true), InputKey::ToggleReader);
+    }
+
+    #[test]
+    fn existing_reload_and_tab_bindings_still_map_correctly() {
+        assert_eq!(map_code(KeyCode::F5, None, false), InputKey::Reload);
+        assert_eq!(map_code(KeyCode::KeyR, None, true), InputKey::Reload);
+        assert_eq!(map_code(KeyCode::Tab, None, true), InputKey::NextTab);
+        assert_eq!(
+            map_code(KeyCode::Digit2, None, true),
+            InputKey::TabNumber(2)
+        );
+    }
+
+    #[test]
+    fn printable_keys_still_produce_characters() {
+        assert_eq!(
+            map_code(KeyCode::KeyA, Some("a"), false),
+            InputKey::Char('a')
+        );
+        assert_eq!(map_code(KeyCode::KeyA, None, false), InputKey::Other);
     }
 }

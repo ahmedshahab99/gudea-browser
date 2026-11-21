@@ -21,6 +21,10 @@
 //!   input buffer, Backspace edits, Enter navigates, Escape exits,
 //!   `F5`/`Ctrl+R` reloads, and `Ctrl+Tab` / `Ctrl+1` / `Ctrl+2` switch tabs.
 //!   The typed buffer is shown live in the on-screen address bar.
+//! * `F3` toggles a deterministic reader mode for the active tab
+//!   ([`reader`]): the current source is re-rendered through the extractor
+//!   before painting, and `F3` again restores the original source. Reader
+//!   state is per tab and is visible in the on-screen chrome.
 //! * GPU upload of the combined (chrome + page) RGBA buffer as one texture,
 //!   nearest-filtered onto a fullscreen triangle, plus resize handling.
 //! * A pure, unit-tested CLI/options layer, tab model, chrome HTML generator,
@@ -44,6 +48,7 @@ pub mod chrome;
 pub mod navigation;
 pub mod options;
 pub mod pixels;
+pub mod reader;
 pub mod scripts;
 pub mod window;
 
@@ -53,5 +58,6 @@ pub use chrome::{
 };
 pub use navigation::{load_location, AddressInput, InputAction, InputKey};
 pub use options::{parse_args, usage, PageSource, UiOptions};
+pub use reader::{to_reader_html, Block, BlockKind, ReaderArticle};
 pub use scripts::{render_page, render_page_reporting};
 pub use window::{load_source, load_source_for, run};

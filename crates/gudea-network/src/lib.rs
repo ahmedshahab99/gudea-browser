@@ -33,6 +33,13 @@
 //!   HTTP over TCP and HTTPS via rustls + webpki-roots, reusing the HTTP
 //!   response parser. **Status: Implemented and tested** (loopback tests;
 //!   live-internet test `#[ignore]`d).
+//! * [`h2`] — HTTP/2 subset: strict 9-byte frame codec, client preface and
+//!   SETTINGS negotiation (capped limits, ACKs, flow-control bookkeeping),
+//!   a static-table/literal HPACK subset, and a single-stream GET connection
+//!   state machine over an injected `Read + Write`. **Status: Partially
+//!   implemented (documented subset)** — see [`h2`] for explicit non-goals
+//!   (no Huffman, no dynamic HPACK table, no multiplexing, no push, no TLS
+//!   integration). HTTP/1.1 and fetch code is unchanged.
 //!
 //! ## Coverage
 //!
@@ -108,9 +115,17 @@
 //!   readiness is exposed via [`http::message_completeness`] and used by
 //!   [`connection`].
 //!
+//! ### Partially implemented (honest scope)
+//!
+//! * **HTTP/2** ([`h2`]): frames, preface/SETTINGS, a static-table HPACK
+//!   subset and a single-stream GET exchange are implemented and tested.
+//!   Huffman coding, the HPACK dynamic table, multiplexed streams, server
+//!   push, DATA bodies and TLS/ALPN integration remain **Planned** and are
+//!   documented in the module.
+//!
 //! ### Planned (not implemented — never faked)
 //!
-//! * **HTTP/2**, **HTTP/3 (QUIC)**.
+//! * **HTTP/3 (QUIC)**.
 //! * **DNS resolution** (custom resolver; today name resolution uses the
 //!   operating system via `std::net::ToSocketAddrs`).
 //! * **Proxy support** (CONNECT tunnels, `Proxy-*`), shared-cache directives
@@ -133,5 +148,6 @@ pub mod cache;
 pub mod connection;
 pub mod cookies;
 pub mod fetch;
+pub mod h2;
 pub mod http;
 pub mod https_first;

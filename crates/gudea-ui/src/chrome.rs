@@ -25,6 +25,8 @@ pub struct Tab {
     pub url: String,
     /// Source reloaded when this tab is made active or F5 is pressed on it.
     pub source: PageSource,
+    /// Whether this tab currently renders its source through reader mode.
+    pub reader: bool,
 }
 
 impl Tab {
@@ -32,6 +34,7 @@ impl Tab {
         Tab {
             url: url.into(),
             source,
+            reader: false,
         }
     }
 }
@@ -122,6 +125,28 @@ impl BrowserTabs {
     pub fn set_active_source(&mut self, source: PageSource) {
         self.tabs[self.active].source = source;
     }
+
+    /// Reader state of the tab at `index`.
+    pub fn reader_active_at(&self, index: usize) -> bool {
+        self.tabs[index].reader
+    }
+
+    /// Reader state of the active tab.
+    pub fn reader_active(&self) -> bool {
+        self.tabs[self.active].reader
+    }
+
+    /// Sets reader state for the tab at `index`.
+    pub fn set_reader_active_at(&mut self, index: usize, active: bool) {
+        self.tabs[index].reader = active;
+    }
+
+    /// Flips reader state for the active tab and returns the new state.
+    pub fn toggle_reader_active(&mut self) -> bool {
+        let tab = &mut self.tabs[self.active];
+        tab.reader = !tab.reader;
+        tab.reader
+    }
 }
 
 /// Escapes text so a URL can be inserted into the chrome document safely.
@@ -166,12 +191,22 @@ pub fn chrome_html(omnibox: &str, tabs: &BrowserTabs) -> String {
         } else {
             ""
         };
+        let reader_badge = if tabs.reader_active_at(index) {
+            " <span class=\"reader-badge\">READER</span>"
+        } else {
+            ""
+        };
         tab_markup.push_str(&format!(
-            "<span class=\"tab{active_class}\">{number}: {label}</span>",
+            "<span class=\"tab{active_class}\">{number}: {label}{reader_badge}</span>",
             number = index + 1,
             label = escape_html(label),
         ));
     }
+    let mode = if tabs.reader_active() {
+        "mode: reader"
+    } else {
+        "mode: web"
+    };
 
     format!(
         "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><style>\
@@ -185,12 +220,17 @@ pub fn chrome_html(omnibox: &str, tabs: &BrowserTabs) -> String {
          .active-tab {{ background-color: #4a6fb0; color: #ffffff; }}\
          .omnibox {{ height: 22px; background-color: #101318; color: #7fe0a8; \
          border: 2px solid #5b6473; padding: 2px 6px; }}\
+          .mode {{ background-color: #101318; color: #e6e9ef; \
+          font-size: 12px; padding: 1px 6px; }}\
+          .reader-badge {{ color: #ffd479; }}\
          </style></head><body><div id=\"chrome\">\
          <div class=\"tabs\">{tabs}</div>\
          <div class=\"omnibox\">{omnibox}</div>\
+          <div class=\"mode\">{mode}</div>\
          </div></body></html>",
         tabs = tab_markup,
         omnibox = escape_html(omnibox),
+        mode = mode,
     )
 }
 
@@ -405,6 +445,25 @@ mod tests {
         );
     }
 
+    #[test]
+    fn reader_state_is_independent_per_tab() {
+        let mut tabs = tabs();
+        assert!(!tabs.reader_active());
+        assert!(tabs.toggle_reader_active());
+        assert!(tabs.reader_active_at(0));
+        assert!(!tabs.reader_active_at(1));
+        tabs.set_active(1);
+        assert!(!tabs.reader_active());
+        assert!(tabs.toggle_reader_active());
+        assert!(tabs.reader_active_at(1));
+        assert!(tabs.reader_active_at(0));
+        tabs.set_active(0);
+        assert!(tabs.reader_active());
+        tabs.set_reader_active_at(0, false);
+        assert!(!tabs.reader_active_at(0));
+        assert!(tabs.reader_active_at(1));
+    }
+
     // ---- HTML / escape / omnibox (7 tests) ---------------------------------
 
     #[test]
@@ -463,6 +522,24 @@ mod tests {
         let a = chrome_html("https://a.test", &tabs());
         let b = chrome_html("https://a.test", &tabs());
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn chrome_html_shows_reader_state_in_tabs_and_mode_line() {
+        let mut tabs = tabs();
+        let web = chrome_html("x", &tabs);
+        assert!(web.contains("mode: web"));
+        assert!(!web.contains("mode: reader"));
+        assert!(!web.contains("<span class=\"reader-badge\">"));
+
+        tabs.toggle_reader_active();
+        let reader = chrome_html("x", &tabs);
+        assert!(reader.contains("mode: reader"));
+        assert!(
+            reader.contains("1: https://example.test/ <span class=\"reader-badge\">READER</span>")
+        );
+        assert!(!reader.contains("2: about:welcome <span class=\"reader-badge\">"));
+        assert_ne!(web, reader);
     }
 
     // ---- Raster / ASCII / compositing (10 tests) ---------------------------

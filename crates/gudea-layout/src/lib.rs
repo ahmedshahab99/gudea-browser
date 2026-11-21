@@ -97,6 +97,11 @@
 //!   fixed` against the viewport, relative offsets (percentages against the
 //!   containing block) without affecting siblings.
 //! * Overflow: clip rects recorded on boxes with `overflow != visible`.
+//! * Replaced `<img>` boxes ([`image`]): intrinsic sizing from decoded
+//!   dimensions, HTML `width`/`height` presentational hints, aspect-ratio
+//!   preservation when only one axis is given, block/inline participation,
+//!   a documented placeholder box for broken sources, and a 64-entry LRU
+//!   decode cache keyed by source string.
 //!
 //! **Implemented but not fully tested**:
 //! * Shrink-to-fit widths (inline-block `width: auto`, absolute boxes with a
@@ -138,6 +143,7 @@
 #![forbid(unsafe_code)]
 
 pub mod geometry;
+pub mod image;
 pub mod model;
 pub mod style_source;
 pub mod text;
@@ -150,10 +156,14 @@ mod position;
 mod tree;
 
 pub use geometry::Rect;
+pub use image::{
+    parse_length_attr, CachedImage, ImageBox, ImageCache, ImageHandle, ImageSize,
+    BROKEN_IMAGE_SIZE, DEFAULT_IMAGE_CACHE_CAP,
+};
 pub use model::{BoxKind, LayoutBox, LayoutResult, LineFragment, TextFragment};
 pub use style_source::{StyleMap, StyleSource};
 pub use text::{FixedWidthMeasurer, TextMeasurer};
-pub use tree::{build_box_tree, MARKER_TEXT};
+pub use tree::{build_box_tree, build_box_tree_with_images, MARKER_TEXT};
 
 use gudea_dom::{Document, NodeId};
 
@@ -174,7 +184,35 @@ pub fn layout_document(
     viewport_width: f32,
     viewport_height: f32,
 ) -> Option<LayoutResult> {
-    let mut root_box = tree::build_box_tree(doc, root, styles)?;
+    let empty = ImageCache::new();
+    layout_document_with_images(
+        doc,
+        root,
+        styles,
+        measurer,
+        viewport_width,
+        viewport_height,
+        &empty,
+    )
+}
+
+/// Lays out a document with decoded images available for `<img>` elements.
+///
+/// `images` is a cache keyed by the exact `src` string (see [`ImageCache`]).
+/// Each `<img>` is built as a replaced [`BoxKind::Image`] with intrinsic
+/// sizing from the cached dimensions and its HTML `width`/`height`
+/// attributes; missing or broken entries produce the documented placeholder
+/// box. All other stages are identical to [`layout_document`].
+pub fn layout_document_with_images(
+    doc: &Document,
+    root: NodeId,
+    styles: &dyn StyleSource,
+    measurer: &dyn TextMeasurer,
+    viewport_width: f32,
+    viewport_height: f32,
+    images: &ImageCache,
+) -> Option<LayoutResult> {
+    let mut root_box = tree::build_box_tree_with_images(doc, root, styles, images)?;
     let viewport = Rect::new(0.0, 0.0, viewport_width, viewport_height);
     let cb = block::ContainingBlock {
         x: 0.0,

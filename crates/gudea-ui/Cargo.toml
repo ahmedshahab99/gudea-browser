@@ -16,6 +16,8 @@ path = "src/main.rs"
 
 [dependencies]
 gudea-browser = { path = "../gudea-browser" }
+gudea-dom = { path = "../gudea-dom" }
+gudea-html = { path = "../gudea-html" }
 gudea-network = { path = "../gudea-network" }
 winit = "0.29.15"
 wgpu = { version = "0.19.4", default-features = false, features = [

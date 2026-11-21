@@ -26,6 +26,10 @@
 //!    the `fragments` of ancestor inline boxes; painting from the leaf
 //!    `Text`/`Marker` boxes only guarantees exactly-once emission with the
 //!    right clip nesting.
+//! 4a. **Images** — a replaced [`BoxKind::Image`] emits one
+//!    [`DisplayCommand::DrawImage`] over its content box, using the decoded
+//!    pixel handle attached by layout. A broken or missing handle emits the
+//!    documented gray-with-red-cross placeholder instead; never a panic.
 //! 5. **Children** — recursively, in document order. Sequential emission
 //!    gives z order: later siblings paint above earlier ones.
 //!
@@ -37,9 +41,12 @@
 //!
 //! [`ComputedStyle`]: gudea_engine::style::ComputedStyle
 
+use std::sync::Arc;
+
 use gudea_layout::{BoxKind, LayoutBox};
 
-use crate::display_list::{DisplayCommand, DisplayList};
+use crate::display_list::{DisplayCommand, DisplayList, ImageFilter};
+use crate::image::{placeholder_image, RgbaImage};
 
 /// Builds [`DisplayList`]s from laid-out box trees.
 pub struct DisplayListBuilder;
@@ -104,6 +111,27 @@ fn paint_box(b: &LayoutBox, out: &mut DisplayList) {
                 color: b.style.color,
             });
         }
+    }
+
+    // 4a. Replaced image content over the box's content box. The handle is
+    //     an opaque Any attached by gudea-layout; downcast failure is treated
+    //     exactly like a broken image (placeholder), never a panic.
+    if let Some(img) = &b.image {
+        let rect = b.content_box;
+        let w = rect.width.max(0.0) as u32;
+        let h = rect.height.max(0.0) as u32;
+        let pixels = img
+            .handle
+            .as_ref()
+            .and_then(|handle| handle.downcast_ref::<Arc<RgbaImage>>())
+            .cloned()
+            .unwrap_or_else(|| placeholder_image(w, h));
+        out.push(DisplayCommand::DrawImage {
+            rect,
+            image: pixels,
+            opacity: 1.0,
+            filter: ImageFilter::Bilinear,
+        });
     }
 
     // 5. Children in document order (later siblings paint above).

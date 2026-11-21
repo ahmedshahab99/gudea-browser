@@ -89,6 +89,7 @@ use crate::ast::{
 };
 use crate::env::{BindingKind, Env, EnvRef};
 use crate::error::{JsError, JsErrorKind};
+use crate::regexp::RegExpData;
 use crate::span::Span;
 use crate::value::{
     find_property_raw, number_to_js_string, parse_array_index, parse_number_literal, ClassInfo,
@@ -136,6 +137,10 @@ pub struct Interp {
     /// not on this object, because global object property semantics are
     /// **Planned**; this value exists so `this !== undefined` in sloppy calls.
     global_this: Value,
+    /// The synthetic `RegExp.prototype` object. RegExp literals use it as
+    /// their prototype so `test`, `exec`, `source`, `flags` and `lastIndex`
+    /// resolve through the same path as `new RegExp(...)` instances.
+    regexp_proto: ObjectRef,
 }
 
 impl Interp {
@@ -144,10 +149,18 @@ impl Interp {
     pub fn new(source: &str) -> Interp {
         let global = Env::global();
         install_builtins(&global);
+        let regexp_proto = match Env::try_get(&global, "RegExp").ok().flatten() {
+            Some(regexp) => match find_property_raw(&regexp, "prototype") {
+                Some(Property::Data(Value::Object(o))) => o,
+                _ => JsObject::ordinary(None),
+            },
+            None => JsObject::ordinary(None),
+        };
         Interp {
             source: Rc::from(source),
             global,
             global_this: Value::Object(JsObject::ordinary(None)),
+            regexp_proto,
         }
     }
 
@@ -1227,10 +1240,18 @@ impl Interp {
             Expr::ImportMeta { span } | Expr::ImportCall { span, .. } => {
                 Err(self.ierr("module evaluation is not supported (Planned)", *span))
             }
-            Expr::Regex { span, .. } => Err(self.ierr(
-                "RegExp literals are not supported at runtime (Planned)",
-                *span,
-            )),
+            Expr::Regex {
+                pattern,
+                flags,
+                span,
+            } => {
+                let data = RegExpData::new(pattern, flags)
+                    .map_err(|msg| self.wrap(JsError::new(JsErrorKind::SyntaxError, msg, *span)))?;
+                Ok(Value::Object(JsObject::new(
+                    Some(self.regexp_proto.clone()),
+                    ObjectKind::RegExp(Rc::new(std::cell::RefCell::new(data))),
+                )))
+            }
             Expr::Yield { span, .. } => {
                 Err(self.ierr("generators/`yield` are not supported (Planned)", *span))
             }

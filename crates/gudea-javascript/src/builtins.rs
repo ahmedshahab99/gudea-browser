@@ -32,10 +32,12 @@
 //! shares the original source, so their locations remain correct.
 
 use crate::env::{BindingKind, Env, EnvRef};
-use crate::error::JsError;
+use crate::error::{JsError, JsErrorKind};
 use crate::interp::call_raw_with_source;
+use crate::regexp::{RegExpData, RegExpRef};
 use crate::span::Span;
 use crate::value::{find_property_raw, JsObject, NativeFn, ObjectKind, ObjectRef, Property, Value};
+use std::cell::RefCell;
 use std::rc::Rc;
 
 // ---------------------------------------------------------------------------
@@ -70,6 +72,18 @@ fn set_prop(obj: &Value, key: &str, value: Value) {
             b.prop_order.push(key.to_string());
         }
         b.props.insert(key.to_string(), Property::Data(value));
+    }
+}
+
+/// Set an own accessor property directly (used for RegExp.prototype slots).
+fn set_accessor(obj: &Value, key: &str, getter: Option<Value>, setter: Option<Value>) {
+    if let Value::Object(o) = obj {
+        let mut b = o.borrow_mut();
+        if !b.props.contains_key(key) {
+            b.prop_order.push(key.to_string());
+        }
+        b.props
+            .insert(key.to_string(), Property::Accessor { getter, setter });
     }
 }
 
@@ -729,6 +743,163 @@ fn math_max(_this: Option<Value>, args: &[Value]) -> NativeResult {
 }
 
 // ---------------------------------------------------------------------------
+// RegExp
+// ---------------------------------------------------------------------------
+
+fn this_regexp(this: Option<Value>, method: &str) -> Result<ObjectRef, JsError> {
+    match this {
+        Some(Value::Object(o)) if matches!(o.borrow().kind, ObjectKind::RegExp(_)) => Ok(o),
+        _ => Err(type_error(format!(
+            "RegExp.prototype.{method} called on a non-RegExp"
+        ))),
+    }
+}
+
+fn regexp_ref(o: &ObjectRef) -> RegExpRef {
+    match &o.borrow().kind {
+        ObjectKind::RegExp(re) => re.clone(),
+        _ => unreachable!("this_regexp validated the object kind"),
+    }
+}
+
+fn regexp_pattern_arg(v: &Value) -> Result<String, JsError> {
+    if let Value::Object(o) = v {
+        if let ObjectKind::RegExp(re) = &o.borrow().kind {
+            return Ok(re.borrow().source_text().to_string());
+        }
+    }
+    if v.is_undefined() {
+        Ok(String::new())
+    } else {
+        v.to_js_string()
+    }
+}
+
+fn regexp_flags_arg(v: &Value) -> Result<String, JsError> {
+    if let Value::Object(o) = v {
+        if let ObjectKind::RegExp(re) = &o.borrow().kind {
+            return Ok(re.borrow().flags_string());
+        }
+    }
+    if v.is_undefined() {
+        Ok(String::new())
+    } else {
+        v.to_js_string()
+    }
+}
+
+fn regexp_constructor(_this: Option<Value>, args: &[Value], proto: &ObjectRef) -> NativeResult {
+    let pattern = regexp_pattern_arg(args.first().unwrap_or(&Value::Undefined))?;
+    let flags = regexp_flags_arg(args.get(1).unwrap_or(&Value::Undefined))?;
+    let data = RegExpData::new(&pattern, &flags)
+        .map_err(|msg| JsError::new(JsErrorKind::SyntaxError, msg, Span::default()))?;
+    // Like the spec, both `RegExp(...)` and `new RegExp(...)` return a fresh
+    // object, so the temporary `this` supplied by `new` is intentionally unused.
+    Ok(Value::Object(JsObject::new(
+        Some(proto.clone()),
+        ObjectKind::RegExp(Rc::new(RefCell::new(data))),
+    )))
+}
+
+fn regexp_get_source(this: Option<Value>, _args: &[Value]) -> NativeResult {
+    let o = this_regexp(this, "source")?;
+    Ok(Value::str(regexp_ref(&o).borrow().source()))
+}
+
+fn regexp_get_flags(this: Option<Value>, _args: &[Value]) -> NativeResult {
+    let o = this_regexp(this, "flags")?;
+    Ok(Value::str(regexp_ref(&o).borrow().flags_string()))
+}
+
+fn regexp_get_last_index(this: Option<Value>, _args: &[Value]) -> NativeResult {
+    let o = this_regexp(this, "lastIndex")?;
+    Ok(Value::Number(regexp_ref(&o).borrow().last_index() as f64))
+}
+
+fn regexp_set_last_index(this: Option<Value>, args: &[Value]) -> NativeResult {
+    let o = this_regexp(this, "lastIndex")?;
+    let n = arg_number(args, 0, 0.0)?;
+    let idx = if n.is_nan() || n <= 0.0 {
+        0
+    } else if n.is_infinite() {
+        usize::MAX
+    } else {
+        n.trunc() as usize
+    };
+    regexp_ref(&o).borrow_mut().set_last_index(idx);
+    Ok(Value::Undefined)
+}
+
+fn regexp_flag_getter(name: &'static str) -> Value {
+    native(name, move |this, _args| {
+        let o = this_regexp(this, name)?;
+        let f = regexp_ref(&o).borrow().flags();
+        Ok(Value::Bool(match name {
+            "global" => f.global,
+            "ignoreCase" => f.ignore_case,
+            "multiline" => f.multiline,
+            "dotAll" => f.dot_all,
+            _ => f.unicode,
+        }))
+    })
+}
+
+fn regexp_to_string(this: Option<Value>, _args: &[Value]) -> NativeResult {
+    let o = this_regexp(this, "toString")?;
+    let re = regexp_ref(&o);
+    let re = re.borrow();
+    Ok(Value::str(format!(
+        "/{}/{}",
+        re.source(),
+        re.flags_string()
+    )))
+}
+
+fn regexp_test(this: Option<Value>, args: &[Value]) -> NativeResult {
+    let o = this_regexp(this, "test")?;
+    let input = arg_string(args, 0)?;
+    Ok(Value::Bool(regexp_ref(&o).borrow_mut().test(&input)))
+}
+
+fn regexp_exec(this: Option<Value>, args: &[Value]) -> NativeResult {
+    let o = this_regexp(this, "exec")?;
+    let input = arg_string(args, 0)?;
+    let matched = regexp_ref(&o).borrow_mut().exec(&input);
+    let matched = match matched {
+        Some(m) => m,
+        None => return Ok(Value::Null),
+    };
+    let chars: Vec<char> = input.chars().collect();
+    let arr = JsObject::array();
+    {
+        let mut b = arr.borrow_mut();
+        for range in &matched.captures {
+            let value = match range {
+                Some((a, z)) => Value::str(chars[*a..*z].iter().collect::<String>()),
+                None => Value::Undefined,
+            };
+            b.elements.push(Some(value));
+        }
+        for (key, value) in [
+            ("index", Value::Number(matched.start as f64)),
+            ("input", Value::str(input.clone())),
+            ("groups", Value::Undefined),
+        ] {
+            b.prop_order.push(key.to_string());
+            b.props.insert(key.to_string(), Property::Data(value));
+        }
+    }
+    Ok(Value::Object(arr))
+}
+
+fn arg_string(args: &[Value], index: usize) -> Result<String, JsError> {
+    match args.get(index) {
+        Some(v) => v.to_js_string(),
+        None => Ok("undefined".to_string()),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Installation
 // ---------------------------------------------------------------------------
 
@@ -815,4 +986,38 @@ pub(crate) fn install(global: &EnvRef) {
         }),
     );
     Env::declare(global, "Array", array_fn, BindingKind::Builtin);
+
+    // ---- RegExp constructor + prototype ---------------------------------
+    let regexp_proto = JsObject::ordinary(None);
+    let proto_val = Value::Object(regexp_proto.clone());
+    let proto_for_ctor = regexp_proto.clone();
+    let regexp_ctor = native("RegExp", move |this, args| {
+        regexp_constructor(this, args, &proto_for_ctor)
+    });
+    set_prop(&proto_val, "test", native("test", regexp_test));
+    set_prop(&proto_val, "exec", native("exec", regexp_exec));
+    set_prop(&proto_val, "toString", native("toString", regexp_to_string));
+    set_accessor(
+        &proto_val,
+        "source",
+        Some(native("get source", regexp_get_source)),
+        None,
+    );
+    set_accessor(
+        &proto_val,
+        "flags",
+        Some(native("get flags", regexp_get_flags)),
+        None,
+    );
+    set_accessor(
+        &proto_val,
+        "lastIndex",
+        Some(native("get lastIndex", regexp_get_last_index)),
+        Some(native("set lastIndex", regexp_set_last_index)),
+    );
+    for name in ["global", "ignoreCase", "multiline", "dotAll", "unicode"] {
+        set_accessor(&proto_val, name, Some(regexp_flag_getter(name)), None);
+    }
+    set_prop(&regexp_ctor, "prototype", proto_val);
+    Env::declare(global, "RegExp", regexp_ctor, BindingKind::Builtin);
 }

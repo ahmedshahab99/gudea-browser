@@ -22,6 +22,8 @@ pub enum InputKey {
     NextTab,
     /// Ctrl+1/Ctrl+2: select a tab by its 1-based number.
     TabNumber(usize),
+    /// F3: toggle reader mode for the active tab.
+    ToggleReader,
     Other,
 }
 
@@ -36,6 +38,8 @@ pub enum InputAction {
     NextTab,
     /// Switch to the 1-based tab number (Ctrl+1/Ctrl+2).
     SelectTab(usize),
+    /// Toggle reader mode for the active tab (F3).
+    ToggleReader,
 }
 
 /// The typed address buffer. Printable characters append, Backspace pops one
@@ -99,6 +103,7 @@ impl AddressInput {
             InputKey::Reload => InputAction::Reload,
             InputKey::NextTab => InputAction::NextTab,
             InputKey::TabNumber(number) => InputAction::SelectTab(number),
+            InputKey::ToggleReader => InputAction::ToggleReader,
             InputKey::Other => InputAction::None,
         }
     }
@@ -279,6 +284,23 @@ mod tests {
         input.push_char('a');
         input.process(InputKey::NextTab);
         input.process(InputKey::TabNumber(1));
+        assert_eq!(input.buffer(), "a");
+    }
+
+    #[test]
+    fn toggle_reader_key_maps_to_reader_action() {
+        let mut input = AddressInput::new();
+        assert_eq!(
+            input.process(InputKey::ToggleReader),
+            InputAction::ToggleReader
+        );
+    }
+
+    #[test]
+    fn reader_key_does_not_touch_the_address_buffer() {
+        let mut input = AddressInput::new();
+        input.push_char('a');
+        input.process(InputKey::ToggleReader);
         assert_eq!(input.buffer(), "a");
     }
 

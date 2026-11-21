@@ -33,7 +33,8 @@
 //! - Comments, hashbang `#!`, Annex B `-->`/`<!--` line comments —
 //!   **Implemented and tested**.
 //! - Regex literal scanning (body/flags, class state) — **Implemented and
-//!   tested**; regex *semantics* are **Planned** (no regex engine).
+//!   tested**; regex semantics are provided by the first-party matcher in
+//!   [`crate::regexp`].
 //! - Full Unicode ID_Start/ID_Continue tables — **Planned**; the scanner
 //!   approximates with `char::is_alphabetic`/`is_alphanumeric` plus `$ _`
 //!   and the ZWNJ/ZWJ joiners (see §Identifier classification in the docs).

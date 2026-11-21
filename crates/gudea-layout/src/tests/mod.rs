@@ -66,5 +66,6 @@ mod block_tests;
 mod flex_tests;
 mod float_tests;
 mod grid_tests;
+mod image_tests;
 mod inline_tests;
 mod position_tests;
