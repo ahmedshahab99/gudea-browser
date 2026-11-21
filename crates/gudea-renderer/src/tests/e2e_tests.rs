@@ -2,7 +2,7 @@
 //! (no StyleEngine::compute — the renderer consumes laid-out trees), run
 //! through the builder and rasterizer, with exact pixel assertions.
 
-use gudea_engine::style::{Color, ComputedStyle, OverflowMode};
+use gudea_engine::style::{BorderColors, Color, ComputedStyle, OverflowMode};
 use gudea_layout::{BoxKind, Rect};
 
 use crate::builder::build_display_list;
@@ -149,4 +149,37 @@ fn end_to_end_render_smoke_files() {
     assert_px(&canvas, 3, 3, rgb(248, 120, 120));
     assert_px(&canvas, 1, 1, rgb(240, 240, 240)); // root background
     assert_px(&canvas, 0, 5, rgb(0, 0, 0)); // root border
+}
+
+/// Per-side `border_color` on a directly built `ComputedStyle` renders as
+/// declared: sampled border pixels carry that side's color.
+#[test]
+fn end_to_end_per_side_border_colors() {
+    let mut style = style_with(Color::TRANSPARENT, Color::TRANSPARENT, 2.0);
+    style.border_color = BorderColors {
+        top: rgb(255, 0, 0),
+        right: rgb(0, 255, 0),
+        bottom: rgb(0, 0, 255),
+        left: rgb(255, 255, 0),
+    };
+    let box_ = make_box(BoxKind::Block, style, Rect::new(0.0, 0.0, 20.0, 20.0));
+
+    let list = build_display_list(&box_);
+    assert_eq!(list.len(), 1, "one DrawBorder, transparent background");
+
+    let canvas = render_to_canvas(&list, 20, 20, Some(rgb(255, 255, 255)));
+    // Top edge strip (y 0..2) is red.
+    assert_px(&canvas, 10, 0, rgb(255, 0, 0));
+    assert_px(&canvas, 5, 1, rgb(255, 0, 0));
+    // Right edge strip (x 18..20) is green.
+    assert_px(&canvas, 19, 10, rgb(0, 255, 0));
+    assert_px(&canvas, 18, 15, rgb(0, 255, 0));
+    // Bottom edge strip (y 18..20) is blue.
+    assert_px(&canvas, 10, 19, rgb(0, 0, 255));
+    assert_px(&canvas, 5, 18, rgb(0, 0, 255));
+    // Left edge strip (x 0..2) is yellow.
+    assert_px(&canvas, 0, 10, rgb(255, 255, 0));
+    assert_px(&canvas, 1, 15, rgb(255, 255, 0));
+    // Interior is untouched.
+    assert_px(&canvas, 10, 10, rgb(255, 255, 255));
 }

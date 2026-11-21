@@ -71,6 +71,13 @@ name = "gudea-storage"
 version = "0.1.0"
 
 [[package]]
+name = "gudea-tabs"
+version = "0.1.0"
+dependencies = [
+ "gudea-storage",
+]
+
+[[package]]
 name = "gudea-tests"
 version = "0.1.0"
 dependencies = [

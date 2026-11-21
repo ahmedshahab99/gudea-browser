@@ -8,7 +8,7 @@ pub mod font_tests;
 pub mod image_tests;
 pub mod raster_tests;
 
-use gudea_engine::style::{Color, ComputedStyle, EdgeF32};
+use gudea_engine::style::{BorderColors, Color, ComputedStyle, EdgeF32};
 use gudea_layout::{BoxKind, LayoutBox, Rect, TextFragment};
 
 use crate::display_list::{DisplayCommand, DisplayList};
@@ -51,7 +51,8 @@ pub(crate) fn raster(
     rasterizer.into_canvas()
 }
 
-/// A style with background/text color and a uniform border width.
+/// A style with background/text color and a uniform border width. Border
+/// colors follow the CSS initial value `currentColor` (= `color`).
 pub(crate) fn style_with(bg: Color, color: Color, border: f32) -> ComputedStyle {
     ComputedStyle {
         background_color: bg,
@@ -61,6 +62,12 @@ pub(crate) fn style_with(bg: Color, color: Color, border: f32) -> ComputedStyle 
             right: border,
             bottom: border,
             left: border,
+        },
+        border_color: BorderColors {
+            top: color,
+            right: color,
+            bottom: color,
+            left: color,
         },
         ..ComputedStyle::default()
     }

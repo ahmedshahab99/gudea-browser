@@ -1,0 +1,3098 @@
+//! The GUDEA JavaScript interpreter: AST-walking evaluation core.
+//!
+//! # Architecture choice (honest note)
+//!
+//! The b04/b05 blueprints describe a bytecode compiler + register VM. That
+//! design is **Planned**; this milestone implements a correct **AST-walking
+//! interpreter** over the existing parser output instead (the standard
+//! "reference evaluator" of b05 §7). The evaluator walks [`crate::ast`]
+//! nodes directly with lexical [`crate::env`] chains. No bytecode exists or
+//! is claimed; the GC (b09) is likewise **Planned** — `Rc<RefCell<_>>`
+//! reference cycles (closure ↔ environment) leak until then (documented in
+//! [`crate::value`] and [`crate::env`]).
+//!
+//! # Coverage and status
+//!
+//! ## Implemented and tested
+//!
+//! - **Expressions**: literals (incl. all numeric literal forms), identifiers
+//!   (with `typeof` undeclared handling), `this`, `new.target`, member and
+//!   computed access, optional chains (`?.`), calls, `new`, unary (`! - + ~
+//!   typeof void delete`), `++`/`--`, all binary arithmetic/bitwise/shift/
+//!   comparison operators with real `ToPrimitive`/`ToNumber`/`ToString`
+//!   coercion for common cases (string `+` concat vs. numeric add, `==` vs
+//!   `===`), relational string-vs-number comparison, `in`, `instanceof`,
+//!   logical `&&`/`||`/`??` with short-circuit value return, conditional,
+//!   assignment incl. all compound forms, destructuring assignment (array/
+//!   object patterns, defaults, rest), spread in array literals and call
+//!   arguments, template literals with `${}`, comma sequences.
+//! - **Statements**: blocks, `var`/`let`/`const` (see [`crate::env`] for the
+//!   exact hoisting/TDZ rules), `if`, `while`, `do-while`, `for` (all heads,
+//!   with correct per-iteration `let` capture), `for-in` (object keys,
+//!   insertion order), `for-of` (arrays and strings), `switch` with
+//!   fall-through and `default` semantics, `try`/`catch`/`finally` incl.
+//!   `finally` overriding pending returns/throws, `throw` of any value,
+//!   labeled statements, `break`/`continue` (incl. labels), `return`,
+//!   empty statements, `debugger` (no-op), function declarations,
+//!   minimal classes (constructor + methods + getters/setters + `extends` +
+//!   `super(...)`/`super.x`), object-literal methods and accessors.
+//! - **Functions**: declarations/expressions/arrows, closures over the
+//!   defining environment, `this` (strict-style; arrows capture lexically),
+//!   `new` + constructors + `new.target`, minimal `arguments` array.
+//! - **Errors**: [`JsError`] with message + line/column from AST spans;
+//!   thrown JS values vs. engine errors distinguished (see
+//!   [`crate::error`]).
+//!
+//! ## Planned / unsupported at runtime (parsed but never faked)
+//!
+//! - Bytecode compiler + VM (b04/b05), GC (b09).
+//! - `yield`/generators, `await`/`async`, `for await` — **Planned**
+//!   (raising a non-catchable engine error at runtime, never faked).
+//! - Modules (`import`/`export` evaluation, `import.meta`, `import()`) —
+//!   parse-only, **Planned** at runtime.
+//! - RegExp literals — **Planned** (runtime raises an engine error).
+//! - BigInt — **Planned**. `with` — **Planned**. Direct `eval` — **Planned**.
+//! - Class fields, private names (`#x`), static blocks, computed method keys
+//!   with side effects ordering quirks — fields/private/static blocks raise
+//!   an engine error when a class containing them is evaluated.
+//! - Full builtin library (`Object`/`Array`/`String`/`Number`/`Math`/`JSON`/
+//!   `Promise`/`RegExp`/`Map`/`Set`, `globalThis`) — **Planned**. Only the
+//!   `Error`/`TypeError`/`ReferenceError`/`RangeError` constructors and the
+//!   `undefined`/`NaN`/`Infinity` globals exist.
+//! - Property attributes (writable/enumerable/configurable), symbols,
+//!   proxies, proper tail calls — **Planned**.
+//!
+//! Documented divergences: all code behaves strict-ish — `this` in plain
+//! calls is `undefined` (no sloppy global `this`), writes to primitive
+//! receivers throw `TypeError`, `delete` of bare identifiers is rejected,
+//! duplicate `let` names are not diagnosed, `for-in` key order is integer
+//! indices ascending then property insertion order (spec agrees for
+//! ordinary objects), string comparison uses code-point order (spec uses
+//! UTF-16 code units — divergent only for astral vs. some BMP characters).
+//!
+//! AST note: [`Stmt::ForIn`]/[`Stmt::ForOf`] do not record the head's
+//! declaration kind (`var`/`let`/`const` is dropped by the parser). The
+//! interpreter recovers it from the source text between the head
+//! parenthesis and the target pattern (exactly the one keyword token the
+//! parser consumed there) — see [`for_head_decl_kind`].
+
+use crate::ast::{
+    ArrowBody, Class, ClassMember, Expr, ForInit, Function, MethodDef, MethodKind,
+    ObjectPatProp, ObjectProp, Pattern, Program, PropKey, Stmt, TemplateExpr, VarDecl, VarKind,
+};
+use crate::env::{BindingKind, Env, EnvRef};
+use crate::error::{JsError, JsErrorKind};
+use crate::span::Span;
+use crate::value::{
+    number_to_js_string, parse_array_index, parse_number_literal, ClassInfo, FuncBody, JsFunction,
+    JsObject, NativeFn, ObjectKind, ObjectRef, Property, Value,
+};
+use std::rc::Rc;
+
+/// Statement completion: normal (with an optional completion value) or an
+/// abrupt completion. Thrown errors travel as `Err(JsError)`.
+pub(crate) enum Flow {
+    /// Normal completion; `Some(v)` produced a completion value.
+    Normal(Option<Value>),
+    /// `break [label]`.
+    Break(Option<String>),
+    /// `continue [label]`.
+    Continue(Option<String>),
+    /// `return [value]`.
+    Return(Value),
+}
+
+/// Per-call evaluation context: `this`, `new.target`, `super` home.
+pub(crate) struct Ctx {
+    pub this: Value,
+    pub new_target: Value,
+    pub super_info: Option<Rc<ClassInfo>>,
+}
+
+impl Default for Ctx {
+    fn default() -> Self {
+        Ctx {
+            this: Value::Undefined,
+            new_target: Value::Undefined,
+            super_info: None,
+        }
+    }
+}
+
+/// The AST-walking interpreter (see module docs).
+pub struct Interp {
+    source: Rc<str>,
+    global: EnvRef,
+}
+
+impl Interp {
+    /// Create an interpreter with a fresh global environment (builtins
+    /// installed) for `source` (used for error locations).
+    pub fn new(source: &str) -> Interp {
+        let global = Env::global();
+        install_builtins(&global);
+        Interp {
+            source: Rc::from(source),
+            global,
+        }
+    }
+
+    /// Evaluate a parsed program; returns the program completion value.
+    pub fn run_program(&mut self, program: &Program) -> Result<Value, JsError> {
+        let mut ctx = Ctx::default();
+        let env = self.global.clone();
+        let flow = self.exec_stmt_list(&program.body, &env, &mut ctx)?;
+        Ok(match flow {
+            Flow::Normal(Some(v)) => v,
+            _ => Value::Undefined,
+        })
+    }
+
+    // -- error helpers (attach line/column from the source) ----------------
+
+    fn wrap(&self, e: JsError) -> JsError {
+        e.at(&self.source)
+    }
+
+    fn terr(&self, msg: impl Into<String>, span: Span) -> JsError {
+        self.wrap(JsError::type_error(msg, span))
+    }
+
+    fn rerr(&self, msg: impl Into<String>, span: Span) -> JsError {
+        self.wrap(JsError::reference(msg, span))
+    }
+
+    fn ierr(&self, msg: impl Into<String>, span: Span) -> JsError {
+        self.wrap(JsError::internal(msg, span))
+    }
+
+    fn thrown(&self, value: Value, span: Span) -> JsError {
+        self.wrap(JsError::thrown(value, span))
+    }
+}
+
+/// Call a function value with no interpreter state (used by coercion's
+/// `ToPrimitive`, e.g. user-defined `toString`/`valueOf`). The callee's
+/// captured environment chain already contains its globals.
+pub fn call_raw(f: &Value, this: Value, args: Vec<Value>) -> Result<Value, JsError> {
+    let mut interp = Interp::new("");
+    interp.call_value(f, this, args, Value::Undefined, Span::default())
+}
+
+/// Install the minimal global bindings (`undefined`, `NaN`, `Infinity` and
+/// the `Error` family). The full builtin library is **Planned**.
+fn install_builtins(global: &EnvRef) {
+    Env::declare(global, "undefined", Value::Undefined, BindingKind::Builtin);
+    Env::declare(global, "NaN", Value::Number(f64::NAN), BindingKind::Builtin);
+    Env::declare(
+        global,
+        "Infinity",
+        Value::Number(f64::INFINITY),
+        BindingKind::Builtin,
+    );
+    for name in ["Error", "TypeError", "ReferenceError", "RangeError"] {
+        let n = name.to_string();
+        let f = NativeFn {
+            name: n.clone(),
+            func: Rc::new(move |this, args| Ok(make_error_value(&n, this, args))),
+        };
+        Env::declare(
+            global,
+            name,
+            Value::Object(JsObject::new(None, ObjectKind::Native(Rc::new(f)))),
+            BindingKind::Builtin,
+        );
+    }
+}
+
+/// Build a minimal error object (`name`, `message` own properties). Used by
+/// the `Error` constructors and by `catch` for engine errors.
+fn make_error_value(name: &str, this: Option<Value>, args: &[Value]) -> Value {
+    let target = match this {
+        Some(Value::Object(o)) => Value::Object(o),
+        _ => Value::Object(JsObject::ordinary(None)),
+    };
+    let message = args
+        .first()
+        .and_then(|v| v.to_js_string().ok())
+        .unwrap_or_default();
+    let _ = set_own_data(&target, "name", Value::str(name));
+    let _ = set_own_data(&target, "message", Value::str(message));
+    target
+}
+
+/// Set an own data property directly (no setters/prototypes involved).
+fn set_own_data(obj: &Value, key: &str, value: Value) -> Result<(), JsError> {
+    if let Value::Object(o) = obj {
+        let mut ob = o.borrow_mut();
+        if parse_array_index(key).is_some() {
+            let idx = parse_array_index(key).unwrap() as usize;
+            if idx >= ob.elements.len() {
+                ob.elements.resize(idx + 1, None);
+            }
+            ob.elements[idx] = Some(value);
+        } else if !ob.props.contains_key(key) {
+            ob.props.insert(key.to_string(), Property::Data(value));
+            ob.prop_order.push(key.to_string());
+        } else {
+            ob.props.insert(key.to_string(), Property::Data(value));
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Hoisting collectors
+// ---------------------------------------------------------------------------
+
+fn collect_pattern_names(pat: &Pattern, out: &mut Vec<String>) {
+    match pat {
+        Pattern::Ident(id) => out.push(id.name.clone()),
+        Pattern::Array { elements, .. } => {
+            for e in elements.iter().flatten() {
+                collect_pattern_names(e, out);
+            }
+        }
+        Pattern::Object { props, rest, .. } => {
+            for p in props {
+                match p {
+                    ObjectPatProp::Prop { value, .. } => collect_pattern_names(value, out),
+                    ObjectPatProp::Rest { target, .. } => collect_pattern_names(target, out),
+                }
+            }
+            if let Some(r) = rest {
+                collect_pattern_names(r, out);
+            }
+        }
+        Pattern::Assign { target, .. } => collect_pattern_names(target, out),
+        Pattern::Rest { target, .. } => collect_pattern_names(target, out),
+        Pattern::Member { .. } => {}
+    }
+}
+
+/// Collect `var` names hoisted from `stmt` (recursing through nested
+/// statements, stopping at nested functions/arrows/classes).
+fn collect_var_names(src: &str, stmt: &Stmt, out: &mut Vec<String>) {
+    match stmt {
+        Stmt::VarDecl { decl, .. } => {
+            if decl.kind == VarKind::Var {
+                for d in &decl.decls {
+                    collect_pattern_names(&d.pat, out);
+                }
+            }
+        }
+        Stmt::Block { body, .. } => {
+            for s in body {
+                collect_var_names(src, s, out);
+            }
+        }
+        Stmt::If {
+            consequent,
+            alternate,
+            ..
+        } => {
+            collect_var_names(src, consequent, out);
+            if let Some(a) = alternate {
+                collect_var_names(src, a, out);
+            }
+        }
+        Stmt::For { init, body, .. } => {
+            if let Some(ForInit::Var(vd)) = init {
+                if vd.kind == VarKind::Var {
+                    for d in &vd.decls {
+                        collect_pattern_names(&d.pat, out);
+                    }
+                }
+            }
+            collect_var_names(src, body, out);
+        }
+        Stmt::ForIn {
+            target,
+            object,
+            body,
+            span,
+        }
+        | Stmt::ForOf {
+            target,
+            object,
+            body,
+            span,
+            ..
+        } => {
+            if for_head_decl_kind(src, *span, target_span(target), object_span(object)) == Some(VarKind::Var)
+            {
+                collect_pattern_names(target, out);
+            }
+            collect_var_names(src, body, out);
+        }
+        Stmt::While { body, .. } | Stmt::DoWhile { body, .. } => {
+            collect_var_names(src, body, out);
+        }
+        Stmt::Switch { cases, .. } => {
+            for c in cases {
+                for s in &c.body {
+                    collect_var_names(src, s, out);
+                }
+            }
+        }
+        Stmt::Try {
+            block,
+            handler,
+            finalizer,
+            ..
+        } => {
+            for s in block {
+                collect_var_names(src, s, out);
+            }
+            if let Some(h) = handler {
+                for s in &h.body {
+                    collect_var_names(src, s, out);
+                }
+            }
+            if let Some(f) = finalizer {
+                for s in f {
+                    collect_var_names(src, s, out);
+                }
+            }
+        }
+        Stmt::Labeled { body, .. } | Stmt::With { body, .. } => {
+            collect_var_names(src, body, out);
+        }
+        _ => {}
+    }
+}
+
+fn target_span(pat: &Pattern) -> Span {
+    match pat {
+        Pattern::Ident(i) => i.span,
+        Pattern::Array { span, .. }
+        | Pattern::Object { span, .. }
+        | Pattern::Assign { span, .. }
+        | Pattern::Rest { span, .. }
+        | Pattern::Member { span, .. } => *span,
+    }
+}
+
+fn object_span(e: &Expr) -> Span {
+    expr_span(e)
+}
+
+fn expr_span(e: &Expr) -> Span {
+    use Expr::*;
+    match e {
+        Ident(i) => i.span,
+        Num { span, .. }
+        | Str { span, .. }
+        | Bool { span, .. }
+        | Null { span }
+        | This { span }
+        | Super { span }
+        | NewTarget { span }
+        | ImportMeta { span }
+        | ImportCall { span, .. }
+        | Regex { span, .. }
+        | Paren { span, .. }
+        | Unary { span, .. }
+        | Update { span, .. }
+        | Binary { span, .. }
+        | Logical { span, .. }
+        | Assign { span, .. }
+        | Cond { span, .. }
+        | Sequence { span, .. }
+        | Call { span, .. }
+        | New { span, .. }
+        | Member { span, .. }
+        | TaggedTemplate { span, .. }
+        | Yield { span, .. }
+        | Await { span, .. } => *span,
+        Template(t) => t.span,
+        Array(a) => a.span,
+        Object(o) => o.span,
+        Function(f) => f.span,
+        Arrow(a) => a.span,
+        Class(c) => c.span,
+        Spread(s) => s.span,
+    }
+}
+
+/// Recover the `var`/`let`/`const` kind of a `for-in`/`for-of` head from the
+/// source text between the statement start and the target pattern (see
+/// module docs). `None` = assignment-target form (`for (x of ...)`).
+fn for_head_decl_kind(src: &str, stmt: Span, target: Span, _object: Span) -> Option<VarKind> {
+    let start = stmt.start as usize;
+    let end = target.start as usize;
+    if start >= end || end > src.len() {
+        return None;
+    }
+    let text = &src[start..end];
+    // Mini-token scan: skip trivia (whitespace + comments), collect words
+    // and single punctuation chars. Expected: "for" ["await"] "(" [kind].
+    let mut tokens: Vec<String> = Vec::new();
+    let b = text.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b' ' | b'\t' | b'\r' | b'\n' => i += 1,
+            b'/' if i + 1 < b.len() && b[i + 1] == b'*' => {
+                i += 2;
+                while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(b.len());
+            }
+            b'/' if i + 1 < b.len() && b[i + 1] == b'/' => {
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            c if c.is_ascii_alphabetic() || c == b'_' || c == b'$' => {
+                let s = i;
+                while i < b.len()
+                    && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'$')
+                {
+                    i += 1;
+                }
+                tokens.push(text[s..i].to_string());
+            }
+            _ => {
+                tokens.push((b[i] as char).to_string());
+                i += 1;
+            }
+        }
+    }
+    // Shape: ["for", "("] or ["for", "await", "("] (+ optional kind word).
+    let n = tokens.len();
+    if n < 2 || tokens[0] != "for" {
+        return None;
+    }
+    let (paren_idx, kind_idx) = if n >= 3 && tokens[1] == "await" {
+        (2, 3)
+    } else {
+        (1, 2)
+    };
+    if tokens.get(paren_idx).map(String::as_str) != Some("(") {
+        return None;
+    }
+    match tokens.get(kind_idx).map(String::as_str) {
+        Some("var") => Some(VarKind::Var),
+        Some("let") => Some(VarKind::Let),
+        Some("const") => Some(VarKind::Const),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Statements
+// ---------------------------------------------------------------------------
+
+impl Interp {
+    /// Execute a statement list: hoist `var`/function declarations and
+    /// `let`/`const` (TDZ) first, then run statements in order. The
+    /// completion value is that of the last value-producing statement
+    /// (expression statements always produce one).
+    fn exec_stmt_list(
+        &mut self,
+        stmts: &[Stmt],
+        env: &EnvRef,
+        ctx: &mut Ctx,
+    ) -> Result<Flow, JsError> {
+        self.hoist(stmts, env, ctx)?;
+        let mut last: Option<Value> = None;
+        for s in stmts {
+            match self.exec_stmt(s, env, ctx)? {
+                Flow::Normal(v) => {
+                    if v.is_some() {
+                        last = v;
+                    }
+                }
+                abrupt => return Ok(abrupt),
+            }
+        }
+        Ok(Flow::Normal(last))
+    }
+
+    /// Hoisting for one statement list (see [`crate::env`] module docs for
+    /// the exact rules).
+    fn hoist(&mut self, stmts: &[Stmt], env: &EnvRef, ctx: &mut Ctx) -> Result<(), JsError> {
+        let mut vars: Vec<String> = Vec::new();
+        for s in stmts {
+            collect_var_names(&self.source.clone(), s, &mut vars);
+        }
+        for name in &vars {
+            Env::declare_var(env, name);
+        }
+        for s in stmts {
+            if let Stmt::VarDecl { decl, .. } = s {
+                if decl.kind != VarKind::Var {
+                    let mut names = Vec::new();
+                    for d in &decl.decls {
+                        collect_pattern_names(&d.pat, &mut names);
+                    }
+                    for name in names {
+                        Env::declare_uninitialized(env, &name, BindingKind::Let);
+                    }
+                }
+            }
+        }
+        for s in stmts {
+            if let Stmt::FunctionDecl(f) = s {
+                let v = self.make_function(f, env)?;
+                let name = f
+                    .name
+                    .as_ref()
+                    .map(|i| i.name.clone())
+                    .unwrap_or_else(|| "anonymous".to_string());
+                Env::declare(env, &name, v, BindingKind::Function);
+            }
+        }
+        let _ = ctx;
+        Ok(())
+    }
+
+    fn exec_stmt(
+        &mut self,
+        stmt: &Stmt,
+        env: &EnvRef,
+        ctx: &mut Ctx,
+    ) -> Result<Flow, JsError> {
+        self.exec_stmt_with_labels(stmt, env, ctx, &[])
+    }
+
+    fn exec_stmt_with_labels(
+        &mut self,
+        stmt: &Stmt,
+        env: &EnvRef,
+        ctx: &mut Ctx,
+        labels: &[String],
+    ) -> Result<Flow, JsError> {
+        match stmt {
+            Stmt::Expr { expr, .. } => {
+                let v = self.eval_expr(expr, env, ctx)?;
+                Ok(Flow::Normal(Some(v)))
+            }
+            Stmt::Block { body, .. } => {
+                let block_env = Env::child(env);
+                self.exec_stmt_list(body, &block_env, ctx)
+            }
+            Stmt::Empty { .. } => Ok(Flow::Normal(None)),
+            Stmt::VarDecl { decl, .. } => {
+                self.exec_var_decl(decl, env, ctx)?;
+                Ok(Flow::Normal(None))
+            }
+            Stmt::If {
+                test,
+                consequent,
+                alternate,
+                ..
+            } => {
+                let t = self.eval_expr(test, env, ctx)?;
+                if t.to_boolean() {
+                    self.exec_stmt(consequent, env, ctx)
+                } else if let Some(a) = alternate {
+                    self.exec_stmt(a, env, ctx)
+                } else {
+                    Ok(Flow::Normal(None))
+                }
+            }
+            Stmt::While { test, body, .. } => self.exec_while(test, body, env, ctx, labels),
+            Stmt::DoWhile { body, test, .. } => {
+                self.exec_do_while(body, test, env, ctx, labels)
+            }
+            Stmt::For {
+                init,
+                test,
+                update,
+                body,
+                ..
+            } => self.exec_for(init, test, update, body, env, ctx, labels),
+            Stmt::ForIn {
+                target,
+                object,
+                body,
+                span,
+            } => {
+                let kind = for_head_decl_kind(
+                    &self.source.clone(),
+                    *span,
+                    target_span(target),
+                    *span,
+                );
+                self.exec_for_in(target, object, body, kind, env, ctx, labels)
+            }
+            Stmt::ForOf {
+                target,
+                object,
+                body,
+                is_await,
+                span,
+            } => {
+                if *is_await {
+                    return Err(self.ierr("`for await` is not supported (Planned)", *span));
+                }
+                let kind = for_head_decl_kind(
+                    &self.source.clone(),
+                    *span,
+                    target_span(target),
+                    *span,
+                );
+                self.exec_for_of(target, object, body, kind, env, ctx, labels)
+            }
+            Stmt::Switch {
+                discriminant,
+                cases,
+                ..
+            } => self.exec_switch(discriminant, cases, env, ctx, labels),
+            Stmt::Try {
+                block,
+                handler,
+                finalizer,
+                span,
+            } => self.exec_try(block, handler, finalizer, *span, env, ctx),
+            Stmt::Throw { argument, span } => {
+                let v = self.eval_expr(argument, env, ctx)?;
+                Err(self.thrown(v, *span))
+            }
+            Stmt::Return { argument, .. } => {
+                let v = match argument {
+                    Some(a) => self.eval_expr(a, env, ctx)?,
+                    None => Value::Undefined,
+                };
+                Ok(Flow::Return(v))
+            }
+            Stmt::Break { label, .. } => {
+                Ok(Flow::Break(label.as_ref().map(|l| l.name.clone())))
+            }
+            Stmt::Continue { label, .. } => {
+                Ok(Flow::Continue(label.as_ref().map(|l| l.name.clone())))
+            }
+            Stmt::Labeled { label, body, .. } => {
+                // Collect the label chain wrapping an iteration/switch
+                // statement so `break`/`continue` can target any label.
+                let mut chain: Vec<String> = vec![label.name.clone()];
+                let mut cur: &Stmt = body;
+                loop {
+                    match cur {
+                        Stmt::Labeled {
+                            label: l2,
+                            body: b2,
+                            ..
+                        } => {
+                            chain.push(l2.name.clone());
+                            cur = b2;
+                        }
+                        _ => break,
+                    }
+                }
+                match cur {
+                    Stmt::While { .. }
+                    | Stmt::DoWhile { .. }
+                    | Stmt::For { .. }
+                    | Stmt::ForIn { .. }
+                    | Stmt::ForOf { .. }
+                    | Stmt::Switch { .. } => {
+                        self.exec_stmt_with_labels(cur, env, ctx, &chain)
+                    }
+                    _ => match self.exec_stmt(cur, env, ctx)? {
+                        Flow::Break(Some(l)) if chain.contains(&l) => Ok(Flow::Normal(None)),
+                        f => Ok(f),
+                    },
+                }
+            }
+            Stmt::Debugger { .. } => Ok(Flow::Normal(None)),
+            Stmt::FunctionDecl(f) => {
+                let v = self.make_function(f, env)?;
+                let name = f
+                    .name
+                    .as_ref()
+                    .map(|i| i.name.clone())
+                    .unwrap_or_else(|| "anonymous".to_string());
+                Env::declare(env, &name, v, BindingKind::Function);
+                Ok(Flow::Normal(None))
+            }
+            Stmt::ClassDecl(c) => {
+                let v = self.eval_class(c, env, ctx)?;
+                let name = c
+                    .name
+                    .as_ref()
+                    .map(|i| i.name.clone())
+                    .unwrap_or_else(|| "anonymous".to_string());
+                Env::initialize(env, &name, v, BindingKind::Let);
+                Ok(Flow::Normal(None))
+            }
+            Stmt::With { span, .. } => Err(self.ierr("`with` is not supported (Planned)", *span)),
+            Stmt::Import(d) => Err(self.ierr(
+                "module evaluation is not supported (parse-only, Planned)",
+                d.span,
+            )),
+            Stmt::Export(d) => Err(self.ierr(
+                "module evaluation is not supported (parse-only, Planned)",
+                export_span(d),
+            )),
+        }
+    }
+
+    /// `var`/`let`/`const` declaration execution.
+    fn exec_var_decl(
+        &mut self,
+        decl: &VarDecl,
+        env: &EnvRef,
+        ctx: &mut Ctx,
+    ) -> Result<(), JsError> {
+        for d in &decl.decls {
+            match (&d.init, decl.kind) {
+                (None, VarKind::Var) => {
+                    let mut names = Vec::new();
+                    collect_pattern_names(&d.pat, &mut names);
+                    for n in names {
+                        Env::declare_var(env, &n);
+                    }
+                }
+                (init, kind) => {
+                    let v = match init {
+                        Some(e) => self.eval_expr(e, env, ctx)?,
+                        None => Value::Undefined,
+                    };
+                    self.bind_pattern(&d.pat, &v, env, ctx, binding_kind(kind))?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Interp {
+    /// `while (test) body`.
+    fn exec_while(
+        &mut self,
+        test: &Expr,
+        body: &Stmt,
+        env: &EnvRef,
+        ctx: &mut Ctx,
+        labels: &[String],
+    ) -> Result<Flow, JsError> {
+        let mut last: Option<Value> = None;
+        loop {
+            let t = self.eval_expr(test, env, ctx)?;
+            if !t.to_boolean() {
+                break;
+            }
+            match self.exec_stmt(body, env, ctx)? {
+                Flow::Normal(v) => {
+                    if v.is_some() {
+                        last = v;
+                    }
+                }
+                Flow::Break(None) => break,
+                Flow::Continue(None) => {}
+                Flow::Break(Some(l)) if labels.contains(&l) => break,
+                Flow::Continue(Some(l)) if labels.contains(&l) => {}
+                other => return Ok(other),
+            }
+        }
+        Ok(Flow::Normal(last))
+    }
+
+    /// `do body while (test)`.
+    fn exec_do_while(
+        &mut self,
+        body: &Stmt,
+        test: &Expr,
+        env: &EnvRef,
+        ctx: &mut Ctx,
+        labels: &[String],
+    ) -> Result<Flow, JsError> {
+        let mut last: Option<Value> = None;
+        loop {
+            match self.exec_stmt(body, env, ctx)? {
+                Flow::Normal(v) => {
+                    if v.is_some() {
+                        last = v;
+                    }
+                }
+                Flow::Break(None) => break,
+                Flow::Continue(None) => {}
+                Flow::Break(Some(l)) if labels.contains(&l) => break,
+                Flow::Continue(Some(l)) if labels.contains(&l) => {}
+                other => return Ok(other),
+            }
+            let t = self.eval_expr(test, env, ctx)?;
+            if !t.to_boolean() {
+                break;
+            }
+        }
+        Ok(Flow::Normal(last))
+    }
+
+    /// `for (init; test; update) body` — with correct per-iteration `let`
+    /// capture: each iteration's lexical bindings live in a fresh
+    /// environment, copied *before* the update runs (so closures created in
+    /// iteration k observe iteration k's final binding value).
+    fn exec_for(
+        &mut self,
+        init: &Option<ForInit>,
+        test: &Option<Expr>,
+        update: &Option<Expr>,
+        body: &Stmt,
+        env: &EnvRef,
+        ctx: &mut Ctx,
+        labels: &[String],
+    ) -> Result<Flow, JsError> {
+        let mut last: Option<Value> = None;
+        let lexical = matches!(
+            init,
+            Some(ForInit::Var(vd)) if vd.kind != VarKind::Var
+        );
+        if lexical {
+            let vd = match init {
+                Some(ForInit::Var(vd)) => vd,
+                _ => unreachable!(),
+            };
+            let mut iter_env = Env::child(env);
+            self.exec_var_decl(vd, &iter_env, ctx)?;
+            loop {
+                if let Some(t) = test {
+                    if !self.eval_expr(t, &iter_env, ctx)?.to_boolean() {
+                        break;
+                    }
+                }
+                let body_env = Env::child(&iter_env);
+                match self.exec_stmt(body, &body_env, ctx)? {
+                    Flow::Normal(v) => {
+                        if v.is_some() {
+                            last = v;
+                        }
+                    }
+                    Flow::Break(None) => break,
+                    Flow::Continue(None) => {}
+                    Flow::Break(Some(l)) if labels.contains(&l) => break,
+                    Flow::Continue(Some(l)) if labels.contains(&l) => {}
+                    other => return Ok(other),
+                }
+                // Fresh per-iteration environment; copy bindings, then run
+                // the update in the copy (see method docs).
+                let next_env = Env::child(env);
+                Env::copy_lexical(&iter_env, &next_env);
+                iter_env = next_env;
+                if let Some(u) = update {
+                    self.eval_expr(u, &iter_env, ctx)?;
+                }
+            }
+        } else {
+            match init {
+                Some(ForInit::Var(vd)) => self.exec_var_decl(vd, env, ctx)?,
+                Some(ForInit::Expr(e)) => {
+                    self.eval_expr(e, env, ctx)?;
+                }
+                None => {}
+            }
+            loop {
+                if let Some(t) = test {
+                    if !self.eval_expr(t, env, ctx)?.to_boolean() {
+                        break;
+                    }
+                }
+                match self.exec_stmt(body, env, ctx)? {
+                    Flow::Normal(v) => {
+                        if v.is_some() {
+                            last = v;
+                        }
+                    }
+                    Flow::Break(None) => break,
+                    Flow::Continue(None) => {}
+                    Flow::Break(Some(l)) if labels.contains(&l) => break,
+                    Flow::Continue(Some(l)) if labels.contains(&l) => {}
+                    other => return Ok(other),
+                }
+                if let Some(u) = update {
+                    self.eval_expr(u, env, ctx)?;
+                }
+            }
+        }
+        Ok(Flow::Normal(last))
+    }
+
+    /// Bind one iteration target of for-in/for-of. `var` names are hoisted
+    /// to the function scope; `let`/`const` get a fresh per-iteration
+    /// environment (passed in as `env`); the assignment form writes through.
+    fn bind_iteration_target(
+        &mut self,
+        target: &Pattern,
+        value: &Value,
+        env: &EnvRef,
+        ctx: &mut Ctx,
+        kind: Option<VarKind>,
+    ) -> Result<(), JsError> {
+        match kind {
+            Some(VarKind::Let) | Some(VarKind::Const) => {
+                self.bind_pattern(target, value, env, ctx, binding_kind(kind.unwrap()))
+            }
+            Some(VarKind::Var) => {
+                self.bind_pattern(target, value, env, ctx, BindingKind::Var)
+            }
+            None => {
+                self.assign_pattern(target, value, env, ctx)?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Shared skeleton for for-in/for-of over a prepared item list.
+    fn exec_for_items(
+        &mut self,
+        target: &Pattern,
+        items: Vec<Value>,
+        kind: Option<VarKind>,
+        body: &Stmt,
+        env: &EnvRef,
+        ctx: &mut Ctx,
+        labels: &[String],
+    ) -> Result<Flow, JsError> {
+        let mut last: Option<Value> = None;
+        let lexical = matches!(kind, Some(VarKind::Let) | Some(VarKind::Const));
+        for item in items {
+            let iter_env = if lexical {
+                Env::child(env)
+            } else {
+                env.clone()
+            };
+            self.bind_iteration_target(target, &item, &iter_env, ctx, kind)?;
+            match self.exec_stmt(body, &iter_env, ctx)? {
+                Flow::Normal(v) => {
+                    if v.is_some() {
+                        last = v;
+                    }
+                }
+                Flow::Break(None) => break,
+                Flow::Continue(None) => {}
+                Flow::Break(Some(l)) if labels.contains(&l) => break,
+                Flow::Continue(Some(l)) if labels.contains(&l) => {}
+                other => return Ok(other),
+            }
+        }
+        Ok(Flow::Normal(last))
+    }
+
+    /// `for (target in object)` — own keys: integer indices ascending, then
+    /// string keys in property insertion order.
+    fn exec_for_in(
+        &mut self,
+        target: &Pattern,
+        object: &Expr,
+        body: &Stmt,
+        kind: Option<VarKind>,
+        env: &EnvRef,
+        ctx: &mut Ctx,
+        labels: &[String],
+    ) -> Result<Flow, JsError> {
+        let obj_v = self.eval_expr(object, env, ctx)?;
+        let keys = self.enumerate_keys(&obj_v);
+        let items = keys.into_iter().map(Value::str).collect();
+        self.exec_for_items(target, items, kind, body, env, ctx, labels)
+    }
+
+    /// `for (target of object)` — arrays and strings (minimal iteration
+    /// protocol; user-defined `Symbol.iterator` is **Planned**).
+    fn exec_for_of(
+        &mut self,
+        target: &Pattern,
+        object: &Expr,
+        body: &Stmt,
+        kind: Option<VarKind>,
+        env: &EnvRef,
+        ctx: &mut Ctx,
+        labels: &[String],
+    ) -> Result<Flow, JsError> {
+        let obj_v = self.eval_expr(object, env, ctx)?;
+        let items = self.iter_values(&obj_v, expr_span(object))?;
+        self.exec_for_items(target, items, kind, body, env, ctx, labels)
+    }
+
+    /// `switch` with fall-through: case tests are compared with `===` in
+    /// order; when none matches, execution starts at `default` (if any) and
+    /// falls through the remaining cases.
+    fn exec_switch(
+        &mut self,
+        discriminant: &Expr,
+        cases: &[crate::ast::SwitchCase],
+        env: &EnvRef,
+        ctx: &mut Ctx,
+        labels: &[String],
+    ) -> Result<Flow, JsError> {
+        let d = self.eval_expr(discriminant, env, ctx)?;
+        let switch_env = Env::child(env);
+        // Phase 1: find the first matching case, or the default.
+        let mut start: Option<usize> = None;
+        let mut default_idx: Option<usize> = None;
+        for (i, c) in cases.iter().enumerate() {
+            match &c.test {
+                Some(t) => {
+                    let v = self.eval_expr(t, &switch_env, ctx)?;
+                    if d.strict_equals(&v) {
+                        start = Some(i);
+                        break;
+                    }
+                }
+                None => {
+                    if default_idx.is_none() {
+                        default_idx = Some(i);
+                    }
+                }
+            }
+        }
+        let start = match start {
+            Some(i) => i,
+            None => match default_idx {
+                Some(i) => i,
+                None => return Ok(Flow::Normal(None)),
+            },
+        };
+        // Phase 2: execute from the chosen case with fall-through.
+        let mut last: Option<Value> = None;
+        for c in &cases[start..] {
+            for s in &c.body {
+                match self.exec_stmt(s, &switch_env, ctx)? {
+                    Flow::Normal(v) => {
+                        if v.is_some() {
+                            last = v;
+                        }
+                    }
+                    Flow::Break(None) => return Ok(Flow::Normal(last)),
+                    Flow::Break(Some(l)) if labels.contains(&l) => {
+                        return Ok(Flow::Normal(last))
+                    }
+                    other => return Ok(other),
+                }
+            }
+        }
+        Ok(Flow::Normal(last))
+    }
+
+    /// `try`/`catch`/`finally` with correct abrupt-completion precedence: a
+    /// `return`/`break`/`continue` (or throw) in `finally` overrides a
+    /// pending completion, including a pending throw.
+    fn exec_try(
+        &mut self,
+        block: &[Stmt],
+        handler: &Option<crate::ast::CatchClause>,
+        finalizer: &Option<Vec<Stmt>>,
+        span: Span,
+        env: &EnvRef,
+        ctx: &mut Ctx,
+    ) -> Result<Flow, JsError> {
+        let mut flow = Flow::Normal(None);
+        let mut pending: Option<JsError> = None;
+        match self.exec_stmt_list(block, env, ctx) {
+            Ok(f) => flow = f,
+            Err(e) => {
+                if e.is_catchable() {
+                    if let Some(h) = handler {
+                        let catch_env = Env::child(env);
+                        if let Some(p) = &h.param {
+                            let ev = match &e.kind {
+                                JsErrorKind::Thrown(v) => v.clone(),
+                                _ => Value::Object(match make_error_value(
+                                    e.error_name(),
+                                    None,
+                                    &[Value::str(e.message.clone())],
+                                ) {
+                                    Value::Object(o) => o,
+                                    _ => unreachable!(),
+                                }),
+                            };
+                            self.bind_pattern(p, &ev, &catch_env, ctx, BindingKind::Let)?;
+                        }
+                        match self.exec_stmt_list(&h.body, &catch_env, ctx) {
+                            Ok(f) => flow = f,
+                            Err(e2) => pending = Some(e2),
+                        }
+                    } else {
+                        pending = Some(e);
+                    }
+                } else {
+                    pending = Some(e);
+                }
+            }
+        }
+        if let Some(fin) = finalizer {
+            match self.exec_stmt_list(fin, env, ctx) {
+                Ok(f) => match f {
+                    Flow::Normal(v) => {
+                        if v.is_some() && matches!(flow, Flow::Normal(_)) {
+                            flow = Flow::Normal(v);
+                        }
+                    }
+                    abrupt => {
+                        flow = abrupt;
+                        pending = None;
+                    }
+                },
+                Err(e) => {
+                    pending = Some(e);
+                    flow = Flow::Normal(None);
+                }
+            }
+        }
+        match pending {
+            Some(e) => Err(e),
+            None => {
+                let _ = span;
+                Ok(flow)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Expressions
+// ---------------------------------------------------------------------------
+
+/// A resolved assignment/update target: a name in an environment, or a
+/// property of a value.
+enum Ref {
+    Name(String, EnvRef),
+    Prop(Value, String),
+}
+
+impl Interp {
+    fn eval_expr(
+        &mut self,
+        expr: &Expr,
+        env: &EnvRef,
+        ctx: &mut Ctx,
+    ) -> Result<Value, JsError> {
+        match expr {
+            Expr::Ident(id) => match Env::try_get(env, &id.name).map_err(|e| self.wrap(e))? {
+                Some(v) => Ok(v),
+                None => Err(self.rerr(format!("{} is not defined", id.name), id.span)),
+            },
+            Expr::Num { raw, span } => {
+                parse_number_literal(raw)
+                    .map(Value::Number)
+                    .map_err(|mut e| {
+                        e.span = *span;
+                        self.wrap(e)
+                    })
+            }
+            Expr::Str { cooked, .. } => Ok(Value::str(cooked.clone())),
+            Expr::Bool { value, .. } => Ok(Value::Bool(*value)),
+            Expr::Null { .. } => Ok(Value::Null),
+            Expr::This { .. } => Ok(ctx.this.clone()),
+            Expr::NewTarget { .. } => Ok(ctx.new_target.clone()),
+            Expr::Paren { inner, .. } => self.eval_expr(inner, env, ctx),
+            Expr::Super { span } => Err(self.ierr("`super` outside a class method (unsupported)", *span)),
+            Expr::ImportMeta { span } | Expr::ImportCall { span, .. } => Err(self
+                .ierr("module evaluation is not supported (Planned)", *span)),
+            Expr::Regex { span, .. } => Err(self
+                .ierr("RegExp literals are not supported at runtime (Planned)", *span)),
+            Expr::Yield { span, .. } => Err(self
+                .ierr("generators/`yield` are not supported (Planned)", *span)),
+            Expr::Await { span, .. } => Err(self
+                .ierr("async/`await` are not supported (Planned)", *span)),
+            Expr::Spread(s) => Err(self
+                .ierr("spread in this position is not supported", s.span)),
+            Expr::Template(t) => self.eval_template(t, env, ctx),
+            Expr::Array(a) => self.eval_array(a, env, ctx),
+            Expr::Object(o) => self.eval_object(o, env, ctx),
+            Expr::Function(f) => self.eval_function_expr(f, env),
+            Expr::Arrow(a) => self.eval_arrow(a, env, ctx),
+            Expr::Class(c) => self.eval_class(c, env, ctx),
+            Expr::Unary {
+                op,
+                argument,
+                span,
+                ..
+            } => self.eval_unary(*op, argument, *span, env, ctx),
+            Expr::Update {
+                op,
+                prefix,
+                argument,
+                span,
+                ..
+            } => self.eval_update(*op, *prefix, argument, *span, env, ctx),
+            Expr::Binary {
+                op,
+                left,
+                right,
+                span,
+                ..
+            } => {
+                let l = self.eval_expr(left, env, ctx)?;
+                let r = self.eval_expr(right, env, ctx)?;
+                self.binary_op(*op, &l, &r, *span)
+            }
+            Expr::Logical {
+                op, left, right, ..
+            } => {
+                let l = self.eval_expr(left, env, ctx)?;
+                let take_right = match op {
+                    crate::ast::LogicalOp::And => l.to_boolean(),
+                    crate::ast::LogicalOp::Or => !l.to_boolean(),
+                    crate::ast::LogicalOp::Coalesce => l.is_undefined() || l.is_null(),
+                };
+                if take_right {
+                    self.eval_expr(right, env, ctx)
+                } else {
+                    Ok(l)
+                }
+            }
+            Expr::Cond {
+                test,
+                consequent,
+                alternate,
+                ..
+            } => {
+                let t = self.eval_expr(test, env, ctx)?;
+                if t.to_boolean() {
+                    self.eval_expr(consequent, env, ctx)
+                } else {
+                    self.eval_expr(alternate, env, ctx)
+                }
+            }
+            Expr::Sequence { exprs, .. } => {
+                let mut last = Value::Undefined;
+                for e in exprs {
+                    last = self.eval_expr(e, env, ctx)?;
+                }
+                Ok(last)
+            }
+            Expr::Assign {
+                op,
+                target,
+                value,
+                span,
+                ..
+            } => self.eval_assign(*op, target, value, *span, env, ctx),
+            Expr::Call { .. } | Expr::Member { .. } => {
+                // Optional-chain aware: a short-circuited chain evaluates
+                // to `undefined` while suppressing the rest of the links.
+                Ok(self.eval_chain(expr, env, ctx)?.unwrap_or(Value::Undefined))
+            }
+            Expr::New {
+                callee,
+                args,
+                span,
+                ..
+            } => {
+                let f = self.eval_expr(callee, env, ctx)?;
+                let argv = self.eval_args(args, env, ctx)?;
+                self.construct(&f, argv, *span)
+            }
+            Expr::TaggedTemplate {
+                tag,
+                template,
+                span,
+            } => self.eval_tagged_template(tag, template, *span, env, ctx),
+        }
+    }
+
+    fn eval_unary(
+        &mut self,
+        op: crate::ast::UnaryOp,
+        argument: &Expr,
+        span: Span,
+        env: &EnvRef,
+        ctx: &mut Ctx,
+    ) -> Result<Value, JsError> {
+        use crate::ast::UnaryOp;
+        match op {
+            UnaryOp::Typeof => {
+                // typeof on an unresolvable identifier is "undefined".
+                if let Expr::Ident(id) = argument {
+                    match Env::try_get(env, &id.name).map_err(|e| self.wrap(e))? {
+                        Some(v) => return Ok(Value::str(v.type_of())),
+                        None => return Ok(Value::str("undefined")),
+                    }
+                }
+                let v = self.eval_expr(argument, env, ctx)?;
+                Ok(Value::str(v.type_of()))
+            }
+            UnaryOp::Void => {
+                self.eval_expr(argument, env, ctx)?;
+                Ok(Value::Undefined)
+            }
+            UnaryOp::Not => {
+                let v = self.eval_expr(argument, env, ctx)?;
+                Ok(Value::Bool(!v.to_boolean()))
+            }
+            UnaryOp::Minus => {
+                let v = self.eval_expr(argument, env, ctx)?;
+                let n = v.to_number().map_err(|e| self.wrap(e))?;
+                Ok(Value::Number(-n))
+            }
+            UnaryOp::Plus => {
+                let v = self.eval_expr(argument, env, ctx)?;
+                let n = v.to_number().map_err(|e| self.wrap(e))?;
+                Ok(Value::Number(n))
+            }
+            UnaryOp::BitNot => {
+                let v = self.eval_expr(argument, env, ctx)?;
+                let n = v.to_number().map_err(|e| self.wrap(e))?;
+                Ok(Value::Number((!crate::value::to_int32(n)) as f64))
+            }
+            UnaryOp::Delete => match argument {
+                Expr::Member {
+                    object,
+                    property,
+                    span: mspan,
+                    ..
+                } => {
+                    if let Expr::Super { .. } = &**object {
+                        return Err(self.ierr("`delete super.x` is not supported", *mspan));
+                    }
+                    let obj = self.eval_expr(object, env, ctx)?;
+                    let key = self.prop_key_string(property, env, ctx)?;
+                    self.delete_property(&obj, &key, span)
+                }
+                Expr::Ident(id) => Err(self.ierr(
+                    "`delete` of an identifier binding is not supported (exotic)",
+                    id.span,
+                )),
+                _ => {
+                    self.eval_expr(argument, env, ctx)?;
+                    Ok(Value::Bool(true))
+                }
+            },
+        }
+    }
+
+    fn eval_update(
+        &mut self,
+        op: crate::ast::UpdateOp,
+        prefix: bool,
+        argument: &Expr,
+        span: Span,
+        env: &EnvRef,
+        ctx: &mut Ctx,
+    ) -> Result<Value, JsError> {
+        let r = self.ref_from_expr(argument, env, ctx)?;
+        let old = self.ref_get(&r, span)?;
+        let n = old.to_number().map_err(|e| self.wrap(e))?;
+        let new = match op {
+            crate::ast::UpdateOp::Inc => n + 1.0,
+            crate::ast::UpdateOp::Dec => n - 1.0,
+        };
+        self.ref_set(&r, Value::Number(new), span)?;
+        Ok(if prefix {
+            Value::Number(new)
+        } else {
+            Value::Number(n)
+        })
+    }
+
+    /// All non-logical binary operators.
+    fn binary_op(
+        &mut self,
+        op: crate::ast::BinaryOp,
+        l: &Value,
+        r: &Value,
+        span: Span,
+    ) -> Result<Value, JsError> {
+        use crate::ast::BinaryOp;
+        use crate::value::{to_int32, to_uint32};
+        let w = |e: JsError| self.wrap(e);
+        match op {
+            BinaryOp::Add => {
+                let lp = l.to_primitive(crate::value::Hint::Number).map_err(w)?;
+                let rp = r.to_primitive(crate::value::Hint::Number).map_err(w)?;
+                if matches!(lp, Value::String(_)) || matches!(rp, Value::String(_)) {
+                    let mut s = lp.to_js_string().map_err(w)?;
+                    s.push_str(&rp.to_js_string().map_err(w)?);
+                    Ok(Value::str(s))
+                } else {
+                    let a = lp.to_number().map_err(w)?;
+                    let b = rp.to_number().map_err(w)?;
+                    Ok(Value::Number(a + b))
+                }
+            }
+            BinaryOp::Sub
+            | BinaryOp::Mul
+            | BinaryOp::Div
+            | BinaryOp::Mod
+            | BinaryOp::Pow => {
+                let a = l.to_number().map_err(w)?;
+                let b = r.to_number().map_err(w)?;
+                Ok(Value::Number(match op {
+                    BinaryOp::Sub => a - b,
+                    BinaryOp::Mul => a * b,
+                    BinaryOp::Div => a / b,
+                    BinaryOp::Mod => a % b,
+                    BinaryOp::Pow => a.powf(b),
+                    _ => unreachable!(),
+                }))
+            }
+            BinaryOp::Shl => {
+                let a = to_int32(l.to_number().map_err(w)?);
+                let s = to_uint32(r.to_number().map_err(w)?) & 31;
+                Ok(Value::Number(a.wrapping_shl(s) as f64))
+            }
+            BinaryOp::Shr => {
+                let a = to_int32(l.to_number().map_err(w)?);
+                let s = to_uint32(r.to_number().map_err(w)?) & 31;
+                Ok(Value::Number((a >> s) as f64))
+            }
+            BinaryOp::Ushr => {
+                let a = to_uint32(l.to_number().map_err(w)?);
+                let s = to_uint32(r.to_number().map_err(w)?) & 31;
+                Ok(Value::Number((a >> s) as f64))
+            }
+            BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor => {
+                let a = to_int32(l.to_number().map_err(w)?);
+                let b = to_int32(r.to_number().map_err(w)?);
+                Ok(Value::Number((match op {
+                    BinaryOp::BitAnd => a & b,
+                    BinaryOp::BitOr => a | b,
+                    BinaryOp::BitXor => a ^ b,
+                    _ => unreachable!(),
+                }) as f64))
+            }
+            BinaryOp::Eq => Ok(Value::Bool(l.abstract_equals(r).map_err(w)?)),
+            BinaryOp::NotEq => Ok(Value::Bool(!l.abstract_equals(r).map_err(w)?)),
+            BinaryOp::StrictEq => Ok(Value::Bool(l.strict_equals(r))),
+            BinaryOp::StrictNotEq => Ok(Value::Bool(!l.strict_equals(r))),
+            BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
+                self.relational(op, l, r)
+            }
+            BinaryOp::In => {
+                if !r.is_object() {
+                    return Err(self.terr(
+                        "Cannot use 'in' operator to search for a non-object",
+                        span,
+                    ));
+                }
+                let key = l.to_property_key().map_err(w)?;
+                Ok(Value::Bool(self.has_property(r, &key)))
+            }
+            BinaryOp::Instanceof => self.instanceof(l, r, span),
+        }
+    }
+
+    /// `<` `<=` `>` `>=` with ToPrimitive; string-vs-string compares
+    /// strings, everything else compares numbers. NaN is incomparable:
+    /// every relational comparison with NaN is `false` (including `<=`
+    /// and `>=`).
+    fn relational(
+        &mut self,
+        op: crate::ast::BinaryOp,
+        l: &Value,
+        r: &Value,
+    ) -> Result<Value, JsError> {
+        use crate::ast::BinaryOp;
+        use std::cmp::Ordering;
+        let w = |e: JsError| self.wrap(e);
+        let lp = l.to_primitive(crate::value::Hint::Number).map_err(w)?;
+        let rp = r.to_primitive(crate::value::Hint::Number).map_err(w)?;
+        let ord: Option<Ordering> =
+            if let (Value::String(a), Value::String(b)) = (&lp, &rp) {
+                // Code-point order (documented divergence: spec uses UTF-16).
+                Some(a.chars().cmp(b.chars()))
+            } else {
+                let a = lp.to_number().map_err(w)?;
+                let b = rp.to_number().map_err(w)?;
+                a.partial_cmp(&b)
+            };
+        Ok(Value::Bool(match op {
+            BinaryOp::Lt => ord == Some(Ordering::Less),
+            BinaryOp::Le => matches!(ord, Some(Ordering::Less) | Some(Ordering::Equal)),
+            BinaryOp::Gt => ord == Some(Ordering::Greater),
+            BinaryOp::Ge => matches!(ord, Some(Ordering::Greater) | Some(Ordering::Equal)),
+            _ => unreachable!(),
+        }))
+    }
+
+    /// `lhs instanceof rhs`.
+    fn instanceof(
+        &mut self,
+        l: &Value,
+        r: &Value,
+        span: Span,
+    ) -> Result<Value, JsError> {
+        if !r.is_callable() {
+            return Err(self.terr(
+                "Right-hand side of 'instanceof' is not callable",
+                span,
+            ));
+        }
+        let proto = match self.get_property(r, "prototype", span)? {
+            Value::Object(o) => o,
+            _ => {
+                return Err(self.terr(
+                    "Right-hand side of 'instanceof' has a non-object 'prototype'",
+                    span,
+                ))
+            }
+        };
+        let mut cur = match l {
+            Value::Object(o) => Some(o.clone()),
+            _ => None,
+        };
+        while let Some(o) = cur {
+            let next = o.borrow().proto.clone();
+            if let Some(n) = &next {
+                if std::rc::Rc::ptr_eq(n, &proto) {
+                    return Ok(Value::Bool(true));
+                }
+            }
+            cur = next;
+        }
+        Ok(Value::Bool(false))
+    }
+
+    // -- references / assignment -------------------------------------------
+
+    fn ref_from_expr(
+        &mut self,
+        expr: &Expr,
+        env: &EnvRef,
+        ctx: &mut Ctx,
+    ) -> Result<Ref, JsError> {
+        match expr {
+            Expr::Ident(id) => Ok(Ref::Name(id.name.clone(), env.clone())),
+            Expr::Member {
+                object,
+                property,
+                span,
+                ..
+            } => {
+                if let Expr::Super { .. } = &**object {
+                    return Err(self.ierr("`super` as an assignment target", *span));
+                }
+                let obj = self.eval_expr(object, env, ctx)?;
+                let key = self.prop_key_string(property, env, ctx)?;
+                Ok(Ref::Prop(obj, key))
+            }
+            Expr::Paren { inner, .. } => self.ref_from_expr(inner, env, ctx),
+            other => Err(self.terr("Invalid assignment target", expr_span(other))),
+        }
+    }
+
+    fn ref_from_pattern(
+        &mut self,
+        pat: &Pattern,
+        env: &EnvRef,
+        ctx: &mut Ctx,
+    ) -> Result<Ref, JsError> {
+        match pat {
+            Pattern::Ident(id) => Ok(Ref::Name(id.name.clone(), env.clone())),
+            Pattern::Member {
+                object,
+                property,
+                span,
+                ..
+            } => {
+                if let Expr::Super { .. } = object {
+                    return Err(self.ierr("`super` as an assignment target", *span));
+                }
+                let obj = self.eval_expr(object, env, ctx)?;
+                let key = self.prop_key_string(property, env, ctx)?;
+                Ok(Ref::Prop(obj, key))
+            }
+            other => Err(self.terr(
+                "Invalid assignment target",
+                target_span(other),
+            )),
+        }
+    }
+
+    fn ref_get(&mut self, r: &Ref, span: Span) -> Result<Value, JsError> {
+        match r {
+            Ref::Name(name, e) => Env::get(e, name)
+                .map_err(|err| self.wrap(JsError::new(err.kind, err.message, span))),
+            Ref::Prop(obj, key) => self.get_property(obj, key, span),
+        }
+    }
+
+    fn ref_set(&mut self, r: &Ref, value: Value, span: Span) -> Result<(), JsError> {
+        match r {
+            Ref::Name(name, e) => {
+                if !Env::set(e, name, value.clone()).map_err(|err| {
+                    self.wrap(JsError::new(err.kind, err.message, span))
+                })? {
+                    // Implicit global (sloppy-script behavior).
+                    let top = topmost_env(e);
+                    Env::declare(&top, name, value, BindingKind::Var);
+                }
+                Ok(())
+            }
+            Ref::Prop(obj, key) => self.set_property(obj, key, value, span),
+        }
+    }
+
+    /// Assignment expression (`=`, compounds, `&&=`/`||=`/`??=`) incl.
+    /// destructuring targets.
+    fn eval_assign(
+        &mut self,
+        op: crate::ast::AssignOp,
+        target: &Pattern,
+        value: &Expr,
+        span: Span,
+        env: &EnvRef,
+        ctx: &mut Ctx,
+    ) -> Result<Value, JsError> {
+        use crate::ast::AssignOp;
+        if !matches!(target, Pattern::Ident(_) | Pattern::Member { .. }) {
+            let v = self.eval_expr(value, env, ctx)?;
+            return self.assign_pattern(target, &v, env, ctx);
+        }
+        let r = self.ref_from_pattern(target, env, ctx)?;
+        match op {
+            AssignOp::Assign => {
+                let v = self.eval_expr(value, env, ctx)?;
+                self.ref_set(&r, v.clone(), span)?;
+                Ok(v)
+            }
+            AssignOp::And => {
+                let old = self.ref_get(&r, span)?;
+                if !old.to_boolean() {
+                    Ok(old)
+                } else {
+                    let v = self.eval_expr(value, env, ctx)?;
+                    self.ref_set(&r, v.clone(), span)?;
+                    Ok(v)
+                }
+            }
+            AssignOp::Or => {
+                let old = self.ref_get(&r, span)?;
+                if old.to_boolean() {
+                    Ok(old)
+                } else {
+                    let v = self.eval_expr(value, env, ctx)?;
+                    self.ref_set(&r, v.clone(), span)?;
+                    Ok(v)
+                }
+            }
+            AssignOp::Coalesce => {
+                let old = self.ref_get(&r, span)?;
+                if !old.is_undefined() && !old.is_null() {
+                    Ok(old)
+                } else {
+                    let v = self.eval_expr(value, env, ctx)?;
+                    self.ref_set(&r, v.clone(), span)?;
+                    Ok(v)
+                }
+            }
+            _ => {
+                let old = self.ref_get(&r, span)?;
+                let rhs = self.eval_expr(value, env, ctx)?;
+                let bin = match op {
+                    AssignOp::Add => crate::ast::BinaryOp::Add,
+                    AssignOp::Sub => crate::ast::BinaryOp::Sub,
+                    AssignOp::Mul => crate::ast::BinaryOp::Mul,
+                    AssignOp::Div => crate::ast::BinaryOp::Div,
+                    AssignOp::Mod => crate::ast::BinaryOp::Mod,
+                    AssignOp::Pow => crate::ast::BinaryOp::Pow,
+                    AssignOp::Shl => crate::ast::BinaryOp::Shl,
+                    AssignOp::Shr => crate::ast::BinaryOp::Shr,
+                    AssignOp::Ushr => crate::ast::BinaryOp::Ushr,
+                    AssignOp::BitAnd => crate::ast::BinaryOp::BitAnd,
+                    AssignOp::BitOr => crate::ast::BinaryOp::BitOr,
+                    AssignOp::BitXor => crate::ast::BinaryOp::BitXor,
+                    _ => unreachable!(),
+                };
+                let v = self.binary_op(bin, &old, &rhs, span)?;
+                self.ref_set(&r, v.clone(), span)?;
+                Ok(v)
+            }
+        }
+    }
+
+    // -- calls, literals, functions ---------------------------------------
+
+    /// Evaluate an optional chain (`a?.b.c()`, ...). `Ok(None)` means the
+    /// chain short-circuited on a nullish base: the whole chain evaluates
+    /// to `undefined` and the remaining links are suppressed (parentheses
+    /// break the chain, as in the spec).
+    fn eval_chain(
+        &mut self,
+        expr: &Expr,
+        env: &EnvRef,
+        ctx: &mut Ctx,
+    ) -> Result<Option<Value>, JsError> {
+        match expr {
+            Expr::Member {
+                object,
+                property,
+                optional,
+                span,
+                ..
+            } => {
+                if let Expr::Super { .. } = &**object {
+                    let key = self.prop_key_string(property, env, ctx)?;
+                    return Ok(Some(self.super_get(&key, *span, ctx)?));
+                }
+                let base = match self.chain_base(object, env, ctx)? {
+                    Some(v) => v,
+                    None => return Ok(None),
+                };
+                if *optional && (base.is_undefined() || base.is_null()) {
+                    return Ok(None);
+                }
+                let key = self.prop_key_string(property, env, ctx)?;
+                Ok(Some(self.get_property(&base, &key, *span)?))
+            }
+            Expr::Call {
+                callee,
+                args,
+                optional,
+                span,
+            } => {
+                // `super(args)` — parent constructor call; the result is
+                // `undefined` per spec.
+                if let Expr::Super { .. } = &**callee {
+                    let ci = ctx.super_info.clone().ok_or_else(|| {
+                        self.ierr("`super()` outside a derived constructor", *span)
+                    })?;
+                    let parent = ci
+                        .parent_ctor
+                        .clone()
+                        .ok_or_else(|| self.terr("`super()` called on a base class", *span))?;
+                    let argv = self.eval_args(args, env, ctx)?;
+                    self.call_value(
+                        &parent,
+                        ctx.this.clone(),
+                        argv,
+                        ctx.new_target.clone(),
+                        *span,
+                    )?;
+                    return Ok(Some(Value::Undefined));
+                }
+                let (f, this) = if let Expr::Member {
+                    object,
+                    property,
+                    optional: mopt,
+                    span: mspan,
+                    ..
+                } = &**callee
+                {
+                    if let Expr::Super { .. } = &**object {
+                        let key = self.prop_key_string(property, env, ctx)?;
+                        let v = self.super_get(&key, *mspan, ctx)?;
+                        (v, ctx.this.clone())
+                    } else {
+                        let base = match self.chain_base(object, env, ctx)? {
+                            Some(v) => v,
+                            None => return Ok(None),
+                        };
+                        if *mopt && (base.is_undefined() || base.is_null()) {
+                            return Ok(None);
+                        }
+                        let key = self.prop_key_string(property, env, ctx)?;
+                        let f = self.get_property(&base, &key, *mspan)?;
+                        (f, base)
+                    }
+                } else if is_chain_link(callee) {
+                    // Chained call used as callee: `f()()`.
+                    let f = match self.eval_chain(callee, env, ctx)? {
+                        Some(v) => v,
+                        None => return Ok(None),
+                    };
+                    (f, Value::Undefined)
+                } else {
+                    match self.eval_callee(callee, env, ctx)? {
+                        Some(t) => t,
+                        None => return Ok(None),
+                    }
+                };
+                if *optional && (f.is_undefined() || f.is_null()) {
+                    return Ok(None);
+                }
+                let argv = self.eval_args(args, env, ctx)?;
+                Ok(Some(self.call_value(&f, this, argv, Value::Undefined, *span)?))
+            }
+            _ => Ok(Some(self.eval_expr(expr, env, ctx)?)),
+        }
+    }
+
+    /// Evaluate a chain base: chainable links go through [`Self::eval_chain`];
+    /// anything else (incl. parentheses, which break chains per spec)
+    /// evaluates normally.
+    fn chain_base(
+        &mut self,
+        object: &Expr,
+        env: &EnvRef,
+        ctx: &mut Ctx,
+    ) -> Result<Option<Value>, JsError> {
+        if is_chain_link(object) {
+            self.eval_chain(object, env, ctx)
+        } else {
+            Ok(Some(self.eval_expr(object, env, ctx)?))
+        }
+    }
+
+    /// Evaluate a callee to `(function, this)`; `None` = optional-chain
+    /// short-circuit on a nullish base.
+    fn eval_callee(
+        &mut self,
+        callee: &Expr,
+        env: &EnvRef,
+        ctx: &mut Ctx,
+    ) -> Result<Option<(Value, Value)>, JsError> {
+        match callee {
+            Expr::Member {
+                object,
+                property,
+                optional,
+                span,
+                ..
+            } => {
+                if let Expr::Super { .. } = &**object {
+                    let key = self.prop_key_string(property, env, ctx)?;
+                    let v = self.super_get(&key, *span, ctx)?;
+                    return Ok(Some((v, ctx.this.clone())));
+                }
+                let obj = self.eval_expr(object, env, ctx)?;
+                if *optional && (obj.is_undefined() || obj.is_null()) {
+                    return Ok(None);
+                }
+                let key = self.prop_key_string(property, env, ctx)?;
+                let v = self.get_property(&obj, &key, *span)?;
+                Ok(Some((v, obj)))
+            }
+            Expr::Paren { inner, .. } => self.eval_callee(inner, env, ctx),
+            other => {
+                let v = self.eval_expr(other, env, ctx)?;
+                Ok(Some((v, Value::Undefined)))
+            }
+        }
+    }
+
+    fn eval_args(
+        &mut self,
+        args: &[Expr],
+        env: &EnvRef,
+        ctx: &mut Ctx,
+    ) -> Result<Vec<Value>, JsError> {
+        let mut out = Vec::new();
+        for a in args {
+            match a {
+                Expr::Spread(s) => {
+                    let v = self.eval_expr(&s.argument, env, ctx)?;
+                    let items = self.iter_values(&v, s.span)?;
+                    out.extend(items);
+                }
+                other => out.push(self.eval_expr(other, env, ctx)?),
+            }
+        }
+        Ok(out)
+    }
+
+    fn eval_template(
+        &mut self,
+        t: &TemplateExpr,
+        env: &EnvRef,
+        ctx: &mut Ctx,
+    ) -> Result<Value, JsError> {
+        let mut s = String::new();
+        for (i, chunk) in t.chunks.iter().enumerate() {
+            s.push_str(chunk.cooked.as_deref().unwrap_or(""));
+            if i < t.substitutions.len() {
+                let v = self.eval_expr(&t.substitutions[i], env, ctx)?;
+                s.push_str(&v.to_js_string().map_err(|e| self.wrap(e))?);
+            }
+        }
+        Ok(Value::str(s))
+    }
+
+    fn eval_tagged_template(
+        &mut self,
+        tag: &Expr,
+        template: &TemplateExpr,
+        span: Span,
+        env: &EnvRef,
+        ctx: &mut Ctx,
+    ) -> Result<Value, JsError> {
+        let (f, this) = match self.eval_callee(tag, env, ctx)? {
+            Some(t) => t,
+            None => return Ok(Value::Undefined),
+        };
+        // First argument: the cooked-chunk array with a `raw` property.
+        let cooked = JsObject::array();
+        let raw = JsObject::array();
+        for c in &template.chunks {
+            {
+                let mut o = cooked.borrow_mut();
+                o.elements.push(Some(match &c.cooked {
+                    Some(s) => Value::str(s.clone()),
+                    None => Value::Undefined,
+                }));
+            }
+            {
+                let mut o = raw.borrow_mut();
+                o.elements.push(Some(Value::str(c.raw.clone())));
+            }
+        }
+        let cooked_val = Value::Object(cooked.clone());
+        set_own_data(&cooked_val, "raw", Value::Object(raw))?;
+        let mut argv = vec![cooked_val];
+        for s in &template.substitutions {
+            argv.push(self.eval_expr(s, env, ctx)?);
+        }
+        self.call_value(&f, this, argv, Value::Undefined, span)
+    }
+
+    fn eval_array(
+        &mut self,
+        a: &crate::ast::ArrayLit,
+        env: &EnvRef,
+        ctx: &mut Ctx,
+    ) -> Result<Value, JsError> {
+        let arr = JsObject::array();
+        for el in &a.elements {
+            let mut o = arr.borrow_mut();
+            match el {
+                None => o.elements.push(None),
+                Some(Expr::Spread(s)) => {
+                    drop(o);
+                    let v = self.eval_expr(&s.argument, env, ctx)?;
+                    let items = self.iter_values(&v, s.span)?;
+                    let mut o = arr.borrow_mut();
+                    for item in items {
+                        o.elements.push(Some(item));
+                    }
+                }
+                Some(e) => {
+                    drop(o);
+                    let v = self.eval_expr(e, env, ctx)?;
+                    arr.borrow_mut().elements.push(Some(v));
+                }
+            }
+        }
+        Ok(Value::Object(arr))
+    }
+
+    fn eval_object(
+        &mut self,
+        o: &crate::ast::ObjectLit,
+        env: &EnvRef,
+        ctx: &mut Ctx,
+    ) -> Result<Value, JsError> {
+        let obj = JsObject::ordinary(None);
+        let base = Value::Object(obj.clone());
+        for prop in &o.props {
+            match prop {
+                ObjectProp::Prop { key, value, span } => {
+                    let k = self.prop_key_string(key, env, ctx)?;
+                    let v = self.eval_expr(value, env, ctx)?;
+                    self.set_property(&base, &k, v, *span)?;
+                }
+                ObjectProp::Shorthand { name, .. } => {
+                    let v = Env::get(env, &name.name).map_err(|e| self.wrap(e))?;
+                    self.set_property(&base, &name.name, v, name.span)?;
+                }
+                ObjectProp::ShorthandDefault { span, .. } => {
+                    return Err(self.ierr(
+                        "shorthand-default outside a destructuring pattern",
+                        *span,
+                    ));
+                }
+                ObjectProp::Method { method } => {
+                    let k = self.prop_key_string(&method.key, env, ctx)?;
+                    match method.kind {
+                        MethodKind::Get | MethodKind::Set => {
+                            let f = self.make_method(method, env, None)?;
+                            self.define_accessor(&base, &k, f, method.kind == MethodKind::Get);
+                        }
+                        _ => {
+                            let f = self.make_method(method, env, None)?;
+                            self.set_property(&base, &k, f, method.span)?;
+                        }
+                    }
+                }
+                ObjectProp::Spread { spread } => {
+                    let v = self.eval_expr(&spread.argument, env, ctx)?;
+                    self.copy_own_properties(&v, &base, spread.span)?;
+                }
+            }
+        }
+        Ok(base)
+    }
+
+    fn eval_function_expr(
+        &mut self,
+        f: &Function,
+        env: &EnvRef,
+    ) -> Result<Value, JsError> {
+        let name = f.name.as_ref().map(|i| i.name.clone());
+        if let Some(n) = &name {
+            // Named function expressions bind their own name in an inner
+            // scope (self-reference for recursion).
+            let inner = Env::child(env);
+            let v = self.make_function(f, &inner)?;
+            Env::declare(&inner, n, v.clone(), BindingKind::Let);
+            return Ok(v);
+        }
+        self.make_function(f, env)
+    }
+
+    fn eval_arrow(
+        &mut self,
+        a: &crate::ast::ArrowFn,
+        env: &EnvRef,
+        ctx: &mut Ctx,
+    ) -> Result<Value, JsError> {
+        let body = match &a.body {
+            ArrowBody::Expr(e) => FuncBody::Expr(e.clone()),
+            ArrowBody::Block(stmts) => FuncBody::Block(stmts.clone()),
+        };
+        Ok(Value::Object(JsObject::new(
+            None,
+            ObjectKind::Function(Rc::new(JsFunction {
+                name: None,
+                params: a.params.clone(),
+                body,
+                env: env.clone(),
+                this_mode: crate::value::ThisMode::Lexical,
+                this: ctx.this.clone(),
+                is_constructor: false,
+                class: None,
+            })),
+        )))
+    }
+
+    /// Resolve a [`PropKey`] to its string key.
+    fn prop_key_string(
+        &mut self,
+        key: &PropKey,
+        env: &EnvRef,
+        ctx: &mut Ctx,
+    ) -> Result<String, JsError> {
+        match key {
+            PropKey::Ident(id) => Ok(id.name.clone()),
+            PropKey::Str { cooked, .. } => Ok(cooked.clone()),
+            PropKey::Num { raw, .. } => {
+                let n = parse_number_literal(raw).map_err(|e| self.wrap(e))?;
+                Ok(number_to_js_string(n))
+            }
+            PropKey::Computed { expr, .. } => {
+                let v = self.eval_expr(expr, env, ctx)?;
+                v.to_property_key().map_err(|e| self.wrap(e))
+            }
+            PropKey::Private { name, span } => Err(self.ierr(
+                format!("private name #{name} is not supported (Planned)"),
+                *span,
+            )),
+        }
+    }
+
+    // -- properties -------------------------------------------------------
+
+    /// Property read with prototype-chain walk. String primitives support
+    /// `length` and index access (code points; documented divergence: the
+    /// spec counts UTF-16 code units). No builtin prototypes exist yet
+    /// (Planned), so other primitive reads yield `undefined`.
+    fn get_property(
+        &mut self,
+        base: &Value,
+        key: &str,
+        span: Span,
+    ) -> Result<Value, JsError> {
+        match base {
+            Value::Object(o) => self.get_object_property(o, key, base.clone(), span),
+            Value::String(s) => {
+                if key == "length" {
+                    Ok(Value::Number(s.chars().count() as f64))
+                } else if let Some(idx) = parse_array_index(key) {
+                    Ok(s.chars()
+                        .nth(idx as usize)
+                        .map(|c| Value::str(c.to_string()))
+                        .unwrap_or(Value::Undefined))
+                } else {
+                    Ok(Value::Undefined)
+                }
+            }
+            Value::Number(_) | Value::Bool(_) => Ok(Value::Undefined),
+            Value::Undefined | Value::Null => Err(self.terr(
+                format!(
+                    "Cannot read properties of {} (reading '{}')",
+                    match base {
+                        Value::Null => "null".to_string(),
+                        _ => "undefined".to_string(),
+                    },
+                    key
+                ),
+                span,
+            )),
+        }
+    }
+
+    fn get_object_property(
+        &mut self,
+        o: &ObjectRef,
+        key: &str,
+        base: Value,
+        span: Span,
+    ) -> Result<Value, JsError> {
+        let mut cur = o.clone();
+        loop {
+            let (own, proto) = {
+                let obj = cur.borrow();
+                let own = if let Some(idx) = parse_array_index(key) {
+                    if (idx as usize) < obj.elements.len() {
+                        obj.elements[idx as usize].clone().map(Property::Data)
+                    } else {
+                        None
+                    }
+                } else if key == "length" && matches!(obj.kind, ObjectKind::Array) {
+                    // Array exotic `length` (own property).
+                    Some(Property::Data(Value::Number(obj.elements.len() as f64)))
+                } else {
+                    obj.props.get(key).cloned()
+                };
+                (own, obj.proto.clone())
+            };
+            if let Some(p) = own {
+                return match p {
+                    Property::Data(v) => Ok(v),
+                    Property::Accessor {
+                        getter: Some(g), ..
+                    } => self.call_value(&g, base.clone(), vec![], Value::Undefined, span),
+                    Property::Accessor { getter: None, .. } => Ok(Value::Undefined),
+                };
+            }
+            // Emulated `__proto__` accessor (documented minimal path; the
+            // legacy accessor normally lives on Object.prototype).
+            if key == "__proto__" {
+                return Ok(match proto.clone() {
+                    Some(p) => Value::Object(p),
+                    None => Value::Null,
+                });
+            }
+            match proto {
+                Some(p) => cur = p,
+                None => return Ok(Value::Undefined),
+            }
+        }
+    }
+
+    /// `super.name` — read from the parent prototype with `this` bound.
+    fn super_get(
+        &mut self,
+        key: &str,
+        span: Span,
+        ctx: &mut Ctx,
+    ) -> Result<Value, JsError> {
+        let ci = ctx
+            .super_info
+            .clone()
+            .ok_or_else(|| self.ierr("`super` outside a class method", span))?;
+        match &ci.parent_proto {
+            Some(p) => {
+                let base = ctx.this.clone();
+                self.get_object_property(p, key, base, span)
+            }
+            None => Ok(Value::Undefined),
+        }
+    }
+
+    /// Property write: own data, accessor setter (own or inherited),
+    /// `__proto__` link (documented minimal path), array `length`, the
+    /// small-int index path, or a new own data property.
+    fn set_property(
+        &mut self,
+        base: &Value,
+        key: &str,
+        value: Value,
+        span: Span,
+    ) -> Result<(), JsError> {
+        let o = match base {
+            Value::Object(o) => o.clone(),
+            Value::Undefined | Value::Null => {
+                return Err(self.terr(
+                    format!(
+                        "Cannot set properties of {} (reading '{}')",
+                        match base {
+                            Value::Null => "null".to_string(),
+                            _ => "undefined".to_string(),
+                        },
+                        key
+                    ),
+                    span,
+                ))
+            }
+            _ => {
+                return Err(self.terr(
+                    "Cannot set properties of a primitive value (strict semantics)",
+                    span,
+                ))
+            }
+        };
+        // Own property?
+        let own = {
+            let obj = o.borrow();
+            if let Some(idx) = parse_array_index(key) {
+                if (idx as usize) < obj.elements.len() {
+                    obj.elements[idx as usize].clone().map(Property::Data)
+                } else {
+                    None
+                }
+            } else {
+                obj.props.get(key).cloned()
+            }
+        };
+        match own {
+            Some(Property::Accessor { setter, .. }) => {
+                if let Some(s) = setter {
+                    self.call_value(&s, base.clone(), vec![value], Value::Undefined, span)?;
+                }
+                return Ok(());
+            }
+            Some(Property::Data(_)) => {
+                let mut obj = o.borrow_mut();
+                if let Some(idx) = parse_array_index(key) {
+                    let idx = idx as usize;
+                    if idx >= obj.elements.len() {
+                        obj.elements.resize(idx + 1, None);
+                    }
+                    obj.elements[idx] = Some(value);
+                } else {
+                    obj.props.insert(key.to_string(), Property::Data(value));
+                }
+                return Ok(());
+            }
+            None => {}
+        }
+        // `__proto__` setter (documented minimal path).
+        if key == "__proto__" {
+            let mut obj = o.borrow_mut();
+            obj.proto = match value {
+                Value::Object(p) => Some(p),
+                _ => None,
+            };
+            return Ok(());
+        }
+        // Array `length`.
+        let is_array = matches!(o.borrow().kind, ObjectKind::Array);
+        if is_array && key == "length" {
+            let n = value.to_number().map_err(|e| self.wrap(e))? as usize;
+            let mut obj = o.borrow_mut();
+            obj.elements.resize(n, None);
+            return Ok(());
+        }
+        // Inherited accessor setter?
+        let mut cur = o.borrow().proto.clone();
+        while let Some(p) = cur {
+            let (prop, next) = {
+                let obj = p.borrow();
+                (obj.props.get(key).cloned(), obj.proto.clone())
+            };
+            if let Some(Property::Accessor { setter, .. }) = prop {
+                if let Some(s) = setter {
+                    self.call_value(&s, base.clone(), vec![value], Value::Undefined, span)?;
+                }
+                return Ok(());
+            }
+            if prop.is_some() {
+                break; // inherited data property: shadow with own below
+            }
+            cur = next;
+        }
+        // Index path or new own property.
+        let mut obj = o.borrow_mut();
+        if let Some(idx) = parse_array_index(key) {
+            let idx = idx as usize;
+            if idx >= obj.elements.len() {
+                obj.elements.resize(idx + 1, None);
+            }
+            obj.elements[idx] = Some(value);
+        } else {
+            if !obj.props.contains_key(key) {
+                obj.prop_order.push(key.to_string());
+            }
+            obj.props.insert(key.to_string(), Property::Data(value));
+        }
+        Ok(())
+    }
+
+    /// Define or merge a getter/setter on `key`.
+    fn define_accessor(&mut self, base: &Value, key: &str, f: Value, is_get: bool) {
+        if let Value::Object(o) = base {
+            let mut obj = o.borrow_mut();
+            if let Some(idx) = parse_array_index(key) {
+                let idx = idx as usize;
+                if idx >= obj.elements.len() {
+                    obj.elements.resize(idx + 1, None);
+                }
+                obj.elements[idx] = Some(f);
+                return;
+            }
+            let existing = obj.props.get(key).cloned();
+            match existing {
+                Some(Property::Accessor { getter, setter }) => {
+                    let (mut g, mut s) = (getter, setter);
+                    if is_get {
+                        g = Some(f);
+                    } else {
+                        s = Some(f);
+                    }
+                    obj.props.insert(
+                        key.to_string(),
+                        Property::Accessor {
+                            getter: g,
+                            setter: s,
+                        },
+                    );
+                }
+                Some(Property::Data(_)) => {
+                    // An accessor replaces an existing data property with
+                    // only this half (documented simplification).
+                    obj.props.insert(
+                        key.to_string(),
+                        if is_get {
+                            Property::Accessor {
+                                getter: Some(f),
+                                setter: None,
+                            }
+                        } else {
+                            Property::Accessor {
+                                getter: None,
+                                setter: Some(f),
+                            }
+                        },
+                    );
+                }
+                None => {
+                    obj.prop_order.push(key.to_string());
+                    obj.props.insert(
+                        key.to_string(),
+                        if is_get {
+                            Property::Accessor {
+                                getter: Some(f),
+                                setter: None,
+                            }
+                        } else {
+                            Property::Accessor {
+                                getter: None,
+                                setter: Some(f),
+                            }
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    fn delete_property(
+        &mut self,
+        base: &Value,
+        key: &str,
+        span: Span,
+    ) -> Result<Value, JsError> {
+        if let Value::Object(o) = base {
+            let mut obj = o.borrow_mut();
+            if let Some(idx) = parse_array_index(key) {
+                let idx = idx as usize;
+                if idx < obj.elements.len() {
+                    obj.elements[idx] = None;
+                }
+            } else {
+                obj.props.remove(key);
+                obj.prop_order.retain(|k| k != key);
+            }
+            let _ = span;
+            Ok(Value::Bool(true))
+        } else {
+            Ok(Value::Bool(true))
+        }
+    }
+
+    fn has_property(&mut self, base: &Value, key: &str) -> bool {
+        if let Value::Object(o) = base {
+            let mut cur = Some(o.clone());
+            while let Some(o) = cur {
+                let (found, proto) = {
+                    let obj = o.borrow();
+                    let found = if let Some(idx) = parse_array_index(key) {
+                        (idx as usize) < obj.elements.len()
+                            && obj.elements[idx as usize].is_some()
+                    } else {
+                        obj.props.contains_key(key)
+                    };
+                    (found, obj.proto.clone())
+                };
+                if found {
+                    return true;
+                }
+                if key == "__proto__" {
+                    return true;
+                }
+                cur = proto;
+            }
+        }
+        false
+    }
+
+    /// Own enumerable keys: integer indices ascending, then string keys in
+    /// insertion order (matches the spec for ordinary objects).
+    fn enumerate_keys(&mut self, base: &Value) -> Vec<String> {
+        let mut out = Vec::new();
+        match base {
+            Value::Object(o) => {
+                let obj = o.borrow();
+                let max = obj.elements.len();
+                for i in 0..max {
+                    if obj.elements[i].is_some() {
+                        out.push(i.to_string());
+                    }
+                }
+                for k in &obj.prop_order {
+                    if !out.contains(k) {
+                        out.push(k.clone());
+                    }
+                }
+            }
+            Value::String(s) => {
+                for i in 0..s.chars().count() {
+                    out.push(i.to_string());
+                }
+            }
+            _ => {}
+        }
+        out
+    }
+
+    /// Copy own enumerable properties from `src` to `dst` (`{...src}`).
+    fn copy_own_properties(
+        &mut self,
+        src: &Value,
+        dst: &Value,
+        span: Span,
+    ) -> Result<(), JsError> {
+        let keys = self.enumerate_keys(src);
+        for k in keys {
+            let v = self.get_property(src, &k, span)?;
+            self.set_property(dst, &k, v, span)?;
+        }
+        Ok(())
+    }
+}
+
+/// Span of any export declaration variant.
+fn export_span(d: &crate::ast::ExportDecl) -> Span {
+    use crate::ast::ExportDecl;
+    match d {
+        ExportDecl::Named { span, .. }
+        | ExportDecl::All { span, .. }
+        | ExportDecl::Default { span, .. }
+        | ExportDecl::Decl { span, .. } => *span,
+    }
+}
+
+/// Map AST declaration kind to runtime binding kind.
+fn binding_kind(vk: VarKind) -> BindingKind {
+    match vk {
+        VarKind::Var => BindingKind::Var,
+        VarKind::Let => BindingKind::Let,
+        VarKind::Const => BindingKind::Const,
+    }
+}
+
+/// True when `e` is a member/call link of an optional chain.
+fn is_chain_link(e: &Expr) -> bool {
+    matches!(e, Expr::Member { .. } | Expr::Call { .. })
+}
+
+/// The outermost environment of a chain (the function's real global).
+fn topmost_env(env: &EnvRef) -> EnvRef {    let mut cur = env.clone();
+    while let Some(o) = Env::outer(&cur) {
+        cur = o;
+    }
+    cur
+}
+
+/// Build an array value from a slice.
+fn make_array(items: &[Value]) -> Value {
+    let arr = JsObject::array();
+    {
+        let mut o = arr.borrow_mut();
+        for v in items {
+            o.elements.push(Some(v.clone()));
+        }
+    }
+    Value::Object(arr)
+}
+
+enum Callee {
+    Native(Rc<NativeFn>),
+    User(Rc<JsFunction>),
+}
+
+impl Interp {
+    /// Call a function value (`this` provided by the call site).
+    fn call_value(
+        &mut self,
+        f: &Value,
+        this: Value,
+        args: Vec<Value>,
+        new_target: Value,
+        span: Span,
+    ) -> Result<Value, JsError> {
+        let callee = match f {
+            Value::Object(o) => {
+                let obj = o.borrow();
+                match &obj.kind {
+                    ObjectKind::Native(n) => Callee::Native(n.clone()),
+                    ObjectKind::Function(fun) => Callee::User(fun.clone()),
+                    _ => {
+                        return Err(self.terr(
+                            format!("{} is not a function", f.to_debug_string()),
+                            span,
+                        ))
+                    }
+                }
+            }
+            _ => {
+                return Err(self.terr(
+                    format!("{} is not a function", f.to_debug_string()),
+                    span,
+                ))
+            }
+        };
+        match callee {
+            Callee::Native(n) => (n.func)(Some(this), &args).map_err(|e| self.wrap(e)),
+            Callee::User(fun) => self.call_user_function(&fun, this, args, new_target, span),
+        }
+    }
+
+    fn call_user_function(
+        &mut self,
+        fun: &Rc<JsFunction>,
+        this: Value,
+        args: Vec<Value>,
+        new_target: Value,
+        span: Span,
+    ) -> Result<Value, JsError> {
+        let this = if fun.this_mode == crate::value::ThisMode::Lexical {
+            fun.this.clone()
+        } else {
+            this
+        };
+        let call_env = Env::function_scope(&fun.env);
+        // Minimal `arguments` (array-like): bound before parameters so a
+        // parameter named `arguments` shadows it (documented divergence:
+        // no sloppy-mode parameter aliasing).
+        if fun.this_mode == crate::value::ThisMode::Bound {
+            Env::declare(&call_env, "arguments", make_array(&args), BindingKind::Var);
+        }
+        let mut ctx = Ctx {
+            this,
+            new_target,
+            super_info: fun.class.clone(),
+        };
+        self.bind_params(&fun.params, &args, &call_env, &mut ctx)?;
+        let flow = match &fun.body {
+            FuncBody::Block(stmts) => self.exec_stmt_list(stmts, &call_env, &mut ctx)?,
+            FuncBody::Expr(e) => {
+                Flow::Normal(Some(self.eval_expr(e, &call_env, &mut ctx)?))
+            }
+            FuncBody::DefaultCtor { derived } => {
+                if *derived {
+                    if let Some(ci) = &fun.class {
+                        if let Some(parent) = &ci.parent_ctor {
+                            self.call_value(
+                                parent,
+                                ctx.this.clone(),
+                                args.clone(),
+                                ctx.new_target.clone(),
+                                span,
+                            )?;
+                        }
+                    }
+                }
+                Flow::Normal(None)
+            }
+        };
+        Ok(match flow {
+            Flow::Return(v) => v,
+            Flow::Normal(v) => v.unwrap_or(Value::Undefined),
+            _ => Value::Undefined,
+        })
+    }
+
+    /// `new C(...)`.
+    fn construct(
+        &mut self,
+        callee: &Value,
+        args: Vec<Value>,
+        span: Span,
+    ) -> Result<Value, JsError> {
+        let is_ctor = match callee {
+            Value::Object(o) => {
+                let obj = o.borrow();
+                match &obj.kind {
+                    ObjectKind::Function(f) => f.is_constructor,
+                    ObjectKind::Native(_) => true,
+                    _ => false,
+                }
+            }
+            _ => false,
+        };
+        if !is_ctor {
+            return Err(self.terr(
+                format!("{} is not a constructor", callee.to_debug_string()),
+                span,
+            ));
+        }
+        let proto = match self.get_property(callee, "prototype", span)? {
+            Value::Object(p) => Some(p),
+            _ => None,
+        };
+        let obj = JsObject::ordinary(proto);
+        let result =
+            self.call_value(callee, Value::Object(obj.clone()), args, callee.clone(), span)?;
+        Ok(if result.is_object() {
+            result
+        } else {
+            Value::Object(obj)
+        })
+    }
+
+    /// Build a function value from a declaration/expression. Async and
+    /// generator functions are rejected honestly (**Planned**).
+    fn make_function(
+        &mut self,
+        f: &Function,
+        env: &EnvRef,
+    ) -> Result<Value, JsError> {
+        if f.is_async || f.is_generator {
+            return Err(self.ierr(
+                "async functions and generators are not supported (Planned)",
+                f.span,
+            ));
+        }
+        let name = f.name.as_ref().map(|i| i.name.clone());
+        let fnval = Value::Object(JsObject::new(
+            None,
+            ObjectKind::Function(Rc::new(JsFunction {
+                name,
+                params: f.params.clone(),
+                body: FuncBody::Block(f.body.clone()),
+                env: env.clone(),
+                this_mode: crate::value::ThisMode::Bound,
+                this: Value::Undefined,
+                is_constructor: true,
+                class: None,
+            })),
+        ));
+        let proto = JsObject::ordinary(None);
+        set_own_data(&fnval, "prototype", Value::Object(proto.clone()))?;
+        set_own_data(&Value::Object(proto), "constructor", fnval.clone())?;
+        Ok(fnval)
+    }
+
+    /// Build a method value (object literals and class bodies).
+    fn make_method(
+        &mut self,
+        m: &MethodDef,
+        env: &EnvRef,
+        class: Option<Rc<ClassInfo>>,
+    ) -> Result<Value, JsError> {
+        if m.is_async || m.is_generator {
+            return Err(self.ierr(
+                "async methods and generators are not supported (Planned)",
+                m.span,
+            ));
+        }
+        let name = match &m.key {
+            PropKey::Ident(id) => Some(id.name.clone()),
+            PropKey::Str { cooked, .. } => Some(cooked.clone()),
+            PropKey::Num { raw, .. } => {
+                let n = parse_number_literal(raw).map_err(|e| self.wrap(e))?;
+                Some(number_to_js_string(n))
+            }
+            PropKey::Computed { .. } => None,
+            PropKey::Private { name, span } => {
+                return Err(self.ierr(
+                    format!("private name #{name} is not supported (Planned)"),
+                    *span,
+                ))
+            }
+        };
+        Ok(Value::Object(JsObject::new(
+            None,
+            ObjectKind::Function(Rc::new(JsFunction {
+                name,
+                params: m.params.clone(),
+                body: FuncBody::Block(m.body.clone()),
+                env: env.clone(),
+                this_mode: crate::value::ThisMode::Bound,
+                this: Value::Undefined,
+                is_constructor: m.kind == MethodKind::Constructor,
+                class,
+            })),
+        )))
+    }
+
+    fn bind_params(
+        &mut self,
+        params: &[Pattern],
+        args: &[Value],
+        env: &EnvRef,
+        ctx: &mut Ctx,
+    ) -> Result<(), JsError> {
+        for (i, p) in params.iter().enumerate() {
+            let v = args.get(i).cloned().unwrap_or(Value::Undefined);
+            self.bind_pattern(p, &v, env, ctx, BindingKind::Param)?;
+        }
+        Ok(())
+    }
+
+    /// Destructuring *binding* (declarations, parameters, catch).
+    fn bind_pattern(
+        &mut self,
+        pat: &Pattern,
+        value: &Value,
+        env: &EnvRef,
+        ctx: &mut Ctx,
+        kind: BindingKind,
+    ) -> Result<(), JsError> {
+        match pat {
+            Pattern::Ident(id) => {
+                match kind {
+                    BindingKind::Var => {
+                        Env::declare_var(env, &id.name);
+                        Env::set(env, &id.name, value.clone())
+                            .map_err(|e| self.wrap(JsError::new(e.kind, e.message, id.span)))?;
+                    }
+                    BindingKind::Let | BindingKind::Const => {
+                        Env::initialize(env, &id.name, value.clone(), kind);
+                    }
+                    _ => Env::declare(env, &id.name, value.clone(), kind),
+                }
+                Ok(())
+            }
+            Pattern::Assign {
+                target,
+                value: default,
+                ..
+            } => {
+                let v = if value.is_undefined() {
+                    self.eval_expr(default, env, ctx)?
+                } else {
+                    value.clone()
+                };
+                self.bind_pattern(target, &v, env, ctx, kind)
+            }
+            Pattern::Array {
+                elements,
+                span,
+                ..
+            } => {
+                let vals = self.iter_values(value, *span)?;
+                let mut idx = 0usize;
+                for el in elements {
+                    match el {
+                        None => idx += 1,
+                        Some(Pattern::Rest { target, .. }) => {
+                            let rest: Vec<Value> =
+                                vals.iter().skip(idx).cloned().collect();
+                            let arr = make_array(&rest);
+                            self.bind_pattern(target, &arr, env, ctx, kind)?;
+                            idx = vals.len();
+                        }
+                        Some(p) => {
+                            let v =
+                                vals.get(idx).cloned().unwrap_or(Value::Undefined);
+                            self.bind_pattern(p, &v, env, ctx, kind)?;
+                            idx += 1;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            Pattern::Object {
+                props,
+                rest,
+                span,
+            } => {
+                let mut used: Vec<String> = Vec::new();
+                for p in props {
+                    match p {
+                        ObjectPatProp::Prop {
+                            key,
+                            value: sub,
+                            span: pspan,
+                        } => {
+                            let k = self.prop_key_string(key, env, ctx)?;
+                            let v = self.get_property(value, &k, *pspan)?;
+                            used.push(k);
+                            self.bind_pattern(sub, &v, env, ctx, kind)?;
+                        }
+                        ObjectPatProp::Rest { target, .. } => {
+                            let obj = self.rest_object(value, &used, *span)?;
+                            self.bind_pattern(target, &obj, env, ctx, kind)?;
+                        }
+                    }
+                }
+                if let Some(r) = rest {
+                    let obj = self.rest_object(value, &used, *span)?;
+                    self.bind_pattern(r, &obj, env, ctx, kind)?;
+                }
+                Ok(())
+            }
+            Pattern::Rest { span, .. } => Err(self
+                .ierr("rest element outside an array/object pattern", *span)),
+            Pattern::Member { span, .. } => Err(self.ierr(
+                "member expression in a binding pattern",
+                *span,
+            )),
+        }
+    }
+
+    /// Build the `{...rest}` object: own enumerable keys not in `used`.
+    fn rest_object(
+        &mut self,
+        value: &Value,
+        used: &[String],
+        span: Span,
+    ) -> Result<Value, JsError> {
+        let obj = JsObject::ordinary(None);
+        for k in self.enumerate_keys(value) {
+            if !used.contains(&k) {
+                let v = self.get_property(value, &k, span)?;
+                self.set_property(&Value::Object(obj.clone()), &k, v, span)?;
+            }
+        }
+        Ok(Value::Object(obj))
+    }
+
+    /// Destructuring *assignment* (assignment expressions, for-in/of heads).
+    fn assign_pattern(
+        &mut self,
+        pat: &Pattern,
+        value: &Value,
+        env: &EnvRef,
+        ctx: &mut Ctx,
+    ) -> Result<Value, JsError> {
+        match pat {
+            Pattern::Ident(id) => {
+                let r = Ref::Name(id.name.clone(), env.clone());
+                self.ref_set(&r, value.clone(), id.span)?;
+                Ok(value.clone())
+            }
+            Pattern::Member { .. } => {
+                let r = self.ref_from_pattern(pat, env, ctx)?;
+                self.ref_set(&r, value.clone(), target_span(pat))?;
+                Ok(value.clone())
+            }
+            Pattern::Assign {
+                target,
+                value: default,
+                ..
+            } => {
+                let v = if value.is_undefined() {
+                    self.eval_expr(default, env, ctx)?
+                } else {
+                    value.clone()
+                };
+                self.assign_pattern(target, &v, env, ctx)
+            }
+            Pattern::Array {
+                elements,
+                span,
+                ..
+            } => {
+                let vals = self.iter_values(value, *span)?;
+                let mut idx = 0usize;
+                for el in elements {
+                    match el {
+                        None => idx += 1,
+                        Some(Pattern::Rest { target, .. }) => {
+                            let rest: Vec<Value> =
+                                vals.iter().skip(idx).cloned().collect();
+                            let arr = make_array(&rest);
+                            self.assign_pattern(target, &arr, env, ctx)?;
+                            idx = vals.len();
+                        }
+                        Some(p) => {
+                            let v =
+                                vals.get(idx).cloned().unwrap_or(Value::Undefined);
+                            self.assign_pattern(p, &v, env, ctx)?;
+                            idx += 1;
+                        }
+                    }
+                }
+                Ok(value.clone())
+            }
+            Pattern::Object {
+                props,
+                rest,
+                span,
+            } => {
+                let mut used: Vec<String> = Vec::new();
+                for p in props {
+                    match p {
+                        ObjectPatProp::Prop {
+                            key,
+                            value: sub,
+                            span: pspan,
+                        } => {
+                            let k = self.prop_key_string(key, env, ctx)?;
+                            let v = self.get_property(value, &k, *pspan)?;
+                            used.push(k);
+                            self.assign_pattern(sub, &v, env, ctx)?;
+                        }
+                        ObjectPatProp::Rest { target, .. } => {
+                            let obj = self.rest_object(value, &used, *span)?;
+                            self.assign_pattern(target, &obj, env, ctx)?;
+                        }
+                    }
+                }
+                if let Some(r) = rest {
+                    let obj = self.rest_object(value, &used, *span)?;
+                    self.assign_pattern(r, &obj, env, ctx)?;
+                }
+                Ok(value.clone())
+            }
+            Pattern::Rest { span, .. } => Err(self
+                .ierr("rest element outside an array/object pattern", *span)),
+        }
+    }
+
+    /// Minimal iteration values: arrays (holes → `undefined`) and strings
+    /// (code points). User-defined iterators (`Symbol.iterator`) —
+    /// **Planned**.
+    fn iter_values(&mut self, v: &Value, span: Span) -> Result<Vec<Value>, JsError> {
+        match v {
+            Value::Object(o) => {
+                let obj = o.borrow();
+                match &obj.kind {
+                    ObjectKind::Array => Ok(obj
+                        .elements
+                        .iter()
+                        .map(|s| s.clone().unwrap_or(Value::Undefined))
+                        .collect()),
+                    _ => Err(self.terr(
+                        format!("{} is not iterable (arrays and strings supported)", v.to_debug_string()),
+                        span,
+                    )),
+                }
+            }
+            Value::String(s) => Ok(s
+                .chars()
+                .map(|c| Value::str(c.to_string()))
+                .collect()),
+            _ => Err(self.terr(
+                format!("{} is not iterable (arrays and strings supported)", v.to_debug_string()),
+                span,
+            )),
+        }
+    }
+
+    /// Minimal class evaluation: constructor + methods (+ getters/setters),
+    /// `extends` with `super(...)`/`super.x`. Fields, private names and
+    /// static blocks raise an honest engine error (**Planned**).
+    fn eval_class(
+        &mut self,
+        c: &Class,
+        env: &EnvRef,
+        ctx: &mut Ctx,
+    ) -> Result<Value, JsError> {
+        for m in &c.members {
+            match m {
+                ClassMember::Field { span, .. } => {
+                    return Err(self.ierr(
+                        "class fields are not supported (Planned)",
+                        *span,
+                    ))
+                }
+                ClassMember::StaticBlock { span, .. } => {
+                    return Err(self.ierr(
+                        "static blocks are not supported (Planned)",
+                        *span,
+                    ))
+                }
+                ClassMember::Method(md) => {
+                    if md.is_async || md.is_generator {
+                        return Err(self.ierr(
+                            "async/generator methods are not supported (Planned)",
+                            md.span,
+                        ));
+                    }
+                    if let PropKey::Private { span, .. } = &md.key {
+                        return Err(self.ierr(
+                            "private class members are not supported (Planned)",
+                            *span,
+                        ));
+                    }
+                }
+            }
+        }
+        let (parent_ctor, parent_proto) = match &c.super_class {
+            Some(e) => {
+                let s = self.eval_expr(e, env, ctx)?;
+                if s.is_null() || s.is_undefined() {
+                    (None, None)
+                } else if s.is_callable() {
+                    let p = match self.get_property(&s, "prototype", expr_span(e))? {
+                        Value::Object(p) => Some(p),
+                        _ => None,
+                    };
+                    (Some(s), p)
+                } else {
+                    return Err(self.terr(
+                        "class extends value is not a constructor",
+                        expr_span(e),
+                    ));
+                }
+            }
+            None => (None, None),
+        };
+        let class_env = Env::child(env);
+        let info = Rc::new(ClassInfo {
+            parent_ctor,
+            parent_proto,
+        });
+        let proto = JsObject::ordinary(info.parent_proto.clone());
+        // Constructor: explicit `constructor()` or the synthesized default.
+        let ctor_def = c.members.iter().find_map(|m| match m {
+            ClassMember::Method(md) if md.kind == MethodKind::Constructor => Some(md),
+            _ => None,
+        });
+        let ctor_val = match ctor_def {
+            Some(md) => self.make_method(md, &class_env, Some(info.clone()))?,
+            None => {
+                let derived = info.parent_ctor.is_some();
+                Value::Object(JsObject::new(
+                    None,
+                    ObjectKind::Function(Rc::new(JsFunction {
+                        name: c.name.as_ref().map(|i| i.name.clone()),
+                        params: vec![],
+                        body: FuncBody::DefaultCtor { derived },
+                        env: class_env.clone(),
+                        this_mode: crate::value::ThisMode::Bound,
+                        this: Value::Undefined,
+                        is_constructor: true,
+                        class: Some(info.clone()),
+                    })),
+                ))
+            }
+        };
+        set_own_data(&ctor_val, "prototype", Value::Object(proto.clone()))?;
+        set_own_data(&Value::Object(proto.clone()), "constructor", ctor_val.clone())?;
+        // Methods onto the prototype (instance) or the constructor (static).
+        for m in &c.members {
+            if let ClassMember::Method(md) = m {
+                if md.kind == MethodKind::Constructor {
+                    continue;
+                }
+                let k = self.prop_key_string(&md.key, env, ctx)?;
+                let f = self.make_method(md, &class_env, Some(info.clone()))?;
+                let target = if md.is_static {
+                    ctor_val.clone()
+                } else {
+                    Value::Object(proto.clone())
+                };
+                match md.kind {
+                    MethodKind::Get => self.define_accessor(&target, &k, f, true),
+                    MethodKind::Set => self.define_accessor(&target, &k, f, false),
+                    _ => self.set_property(&target, &k, f, md.span)?,
+                }
+            }
+        }
+        // Self-reference binding for the class name inside methods.
+        if let Some(n) = &c.name {
+            Env::declare(&class_env, &n.name, ctor_val.clone(), BindingKind::Let);
+        }
+        let _ = ctx;
+        Ok(ctor_val)
+    }
+}

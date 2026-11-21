@@ -316,17 +316,17 @@ impl<'a> Parser<'a> {
     }
 
     /// Directive prologue: leading `"use strict"` switches strict mode on.
+    ///
+    /// Only `"use strict"` is consumed here; any other leading string is an
+    /// ordinary expression statement (it may continue, e.g. `'a' + 1`) and
+    /// is left to [`Self::parse_statement`] — which also keeps its
+    /// completion value.
     fn parse_directives(&mut self) -> Result<(), SyntaxError> {
         loop {
             let t = self.peek(LexGoal::RegExp)?;
             match &t.kind {
                 TokenKind::StringLit { raw, .. } if *raw == "use strict" => {
                     self.strict = true;
-                    self.advance(LexGoal::RegExp)?;
-                    self.expect_semi()?;
-                }
-                TokenKind::StringLit { .. } => {
-                    // Some other directive — skip it.
                     self.advance(LexGoal::RegExp)?;
                     self.expect_semi()?;
                 }
@@ -2507,8 +2507,9 @@ impl<'a> Parser<'a> {
                             is_generator = true;
                         }
                     }
-                } else if (t0.is_ident_named("get") || t0.is_ident_named("set")) && !t0.newline_before()
-                {
+                } else if t0.is_ident_named("get") || t0.is_ident_named("set") {
+                    // `get`/`set` accessors have no LineTerminator restriction
+                    // before the keyword or the key (unlike `async`).
                     let is_get = t0.is_ident_named("get");
                     let nxt = self.lookahead2(LexGoal::RegExp, LexGoal::Div)?;
                     let starts_key = matches!(
@@ -2519,7 +2520,7 @@ impl<'a> Parser<'a> {
                             | TokenKind::Numeric { .. }
                             | TokenKind::Punctuator(Punct::LBracket)
                     );
-                    if starts_key && !nxt.newline_before() {
+                    if starts_key {
                         self.advance(LexGoal::RegExp)?;
                         accessor = Some(if is_get {
                             MethodKind::Get
@@ -2723,7 +2724,9 @@ impl<'a> Parser<'a> {
                         is_generator = true;
                     }
                 }
-            } else if (t0.is_ident_named("get") || t0.is_ident_named("set")) && !t0.newline_before() {
+            } else if t0.is_ident_named("get") || t0.is_ident_named("set") {
+                // `get`/`set` accessors have no LineTerminator restriction
+                // before the keyword or the key (unlike `async`).
                 let is_get = t0.is_ident_named("get");
                 let nxt = self.lookahead2(LexGoal::RegExp, LexGoal::Div)?;
                 let starts_key = matches!(
@@ -2735,7 +2738,7 @@ impl<'a> Parser<'a> {
                         | TokenKind::PrivateIdentifier(_)
                         | TokenKind::Punctuator(Punct::LBracket)
                 );
-                if starts_key && !nxt.newline_before() {
+                if starts_key {
                     self.advance(LexGoal::RegExp)?;
                     accessor = Some(if is_get {
                         MethodKind::Get

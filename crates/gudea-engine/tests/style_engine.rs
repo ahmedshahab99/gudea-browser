@@ -350,6 +350,167 @@ fn shorthand_declarations_expand_into_longhands() {
     assert_eq!(s.overflow_y, OverflowMode::Scroll);
     assert_eq!(s.border_width.top, 2.0);
     assert_eq!(s.border_width.left, 2.0);
+    // The `border` shorthand's color component reaches border_color too.
+    let red = Color { r: 255, g: 0, b: 0, a: 255 };
+    assert_eq!(s.border_color.top, red);
+    assert_eq!(s.border_color.right, red);
+    assert_eq!(s.border_color.bottom, red);
+    assert_eq!(s.border_color.left, red);
+}
+
+// ---------------------------------------------------------------------------
+// Border colors (additive contract extension: ComputedStyle::border_color)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn border_shorthand_sets_width_and_color() {
+    let (doc, div) = simple_doc();
+    let mut engine = StyleEngine::new();
+    add_sheet(&mut engine, "#x { border: 2px solid blue }");
+    let s = engine.compute(&doc, div);
+    assert_eq!(s.border_width.top, 2.0);
+    assert_eq!(s.border_width.right, 2.0);
+    assert_eq!(s.border_width.bottom, 2.0);
+    assert_eq!(s.border_width.left, 2.0);
+    let blue = Color { r: 0, g: 0, b: 255, a: 255 };
+    assert_eq!(s.border_color.top, blue);
+    assert_eq!(s.border_color.right, blue);
+    assert_eq!(s.border_color.bottom, blue);
+    assert_eq!(s.border_color.left, blue);
+}
+
+#[test]
+fn border_color_per_side_longhands_override_shorthand() {
+    let (doc, div) = simple_doc();
+    let mut engine = StyleEngine::new();
+    add_sheet(
+        &mut engine,
+        "#x { border-color: green; border-top-color: red; border-left-color: rgb(1, 2, 3) }",
+    );
+    let s = engine.compute(&doc, div);
+    let red = Color { r: 255, g: 0, b: 0, a: 255 };
+    let green = Color { r: 0, g: 128, b: 0, a: 255 };
+    assert_eq!(s.border_color.top, red, "border-top-color overrides the shorthand");
+    assert_eq!(s.border_color.right, green);
+    assert_eq!(s.border_color.bottom, green);
+    assert_eq!(s.border_color.left, Color { r: 1, g: 2, b: 3, a: 255 });
+
+    // The 1-4 value `border-color` shorthand maps top/right/bottom/left.
+    let (doc2, div2) = simple_doc();
+    let mut engine2 = StyleEngine::new();
+    add_sheet(&mut engine2, "#x { border-color: red green blue yellow }");
+    let s2 = engine2.compute(&doc2, div2);
+    assert_eq!(s2.border_color.top, red);
+    assert_eq!(s2.border_color.right, green);
+    assert_eq!(s2.border_color.bottom, Color { r: 0, g: 0, b: 255, a: 255 });
+    assert_eq!(s2.border_color.left, Color { r: 255, g: 255, b: 0, a: 255 });
+}
+
+#[test]
+fn border_color_currentcolor_resolves_to_own_color() {
+    // 1. An explicit `currentcolor` resolves to the element's own color.
+    let (doc, div) = simple_doc();
+    let mut engine = StyleEngine::new();
+    add_sheet(&mut engine, "#x { color: rgb(9, 8, 7); border-color: currentcolor }");
+    let s = engine.compute(&doc, div);
+    let own = Color { r: 9, g: 8, b: 7, a: 255 };
+    assert_eq!(s.border_color.top, own);
+    assert_eq!(s.border_color.right, own);
+    assert_eq!(s.border_color.bottom, own);
+    assert_eq!(s.border_color.left, own);
+
+    // 2. The CSS initial value is `currentcolor`: undeclared border colors
+    //    resolve to the element's computed `color` (pre-extension behavior).
+    let (doc2, div2) = simple_doc();
+    let mut engine2 = StyleEngine::new();
+    add_sheet(&mut engine2, "#x { color: rgb(3, 4, 5); border-width: 2px }");
+    let s2 = engine2.compute(&doc2, div2);
+    let own2 = Color { r: 3, g: 4, b: 5, a: 255 };
+    assert_eq!(s2.border_color.top, own2);
+    assert_eq!(s2.border_color.bottom, own2);
+
+    // 3. A `border` shorthand without a color component also falls back to
+    //    `currentcolor`.
+    let (doc3, div3) = simple_doc();
+    let mut engine3 = StyleEngine::new();
+    add_sheet(&mut engine3, "#x { color: rgb(7, 7, 7); border: 2px solid }");
+    let s3 = engine3.compute(&doc3, div3);
+    let own3 = Color { r: 7, g: 7, b: 7, a: 255 };
+    assert_eq!(s3.border_color.left, own3);
+    assert_eq!(s3.border_width.left, 2.0);
+
+    // 4. Nothing declared: BLACK (= currentColor of the default color).
+    let (doc4, div4) = simple_doc();
+    let engine4 = StyleEngine::new();
+    let s4 = engine4.compute(&doc4, div4);
+    assert_eq!(s4.border_color.top, Color::BLACK);
+    assert_eq!(s4.border_color.right, Color::BLACK);
+    assert_eq!(s4.border_color.bottom, Color::BLACK);
+    assert_eq!(s4.border_color.left, Color::BLACK);
+}
+
+#[test]
+fn border_color_is_not_inherited() {
+    let mut doc = Document::new();
+    let root = doc.root();
+    let html = el(&mut doc, "html", &[], root);
+    let body = el(&mut doc, "body", &[], html);
+    let div = el(&mut doc, "div", &[], body);
+    let span = el(&mut doc, "span", &[], div);
+
+    let mut engine = StyleEngine::new();
+    add_sheet(
+        &mut engine,
+        "body { border-color: red; color: rgb(1, 1, 1) } span { color: rgb(2, 2, 2) }",
+    );
+    let red = Color { r: 255, g: 0, b: 0, a: 255 };
+    assert_eq!(engine.compute(&doc, body).border_color.top, red);
+    // Children reset to `currentcolor` = their own color, NOT the parent's
+    // red border color.
+    let s_div = engine.compute(&doc, div);
+    assert_eq!(s_div.border_color.top, Color { r: 1, g: 1, b: 1, a: 255 });
+    let s_span = engine.compute(&doc, span);
+    assert_eq!(s_span.border_color.left, Color { r: 2, g: 2, b: 2, a: 255 });
+
+    // An explicit `inherit` still takes the parent's computed value.
+    let mut engine2 = StyleEngine::new();
+    add_sheet(&mut engine2, "body { border-color: red } div { border-color: inherit }");
+    assert_eq!(engine2.compute(&doc, div).border_color.bottom, red);
+}
+
+#[test]
+fn border_color_cascade_specificity() {
+    let (doc, div) = simple_doc();
+    let mut engine = StyleEngine::new();
+    // Earlier sheet, higher specificity beats later sheet, lower specificity.
+    add_sheet(&mut engine, "#x { border-color: rgb(1, 0, 0) }");
+    add_sheet(&mut engine, ".c { border-color: rgb(0, 1, 0) }");
+    let s = engine.compute(&doc, div);
+    let winner = Color { r: 1, g: 0, b: 0, a: 255 };
+    assert_eq!(s.border_color.top, winner);
+    assert_eq!(s.border_color.right, winner);
+    assert_eq!(s.border_color.bottom, winner);
+    assert_eq!(s.border_color.left, winner);
+
+    // Same specificity: the later declaration wins (source order).
+    let (doc2, div2) = simple_doc();
+    let mut engine2 = StyleEngine::new();
+    add_sheet(
+        &mut engine2,
+        "#x { border-top-color: rgb(1, 0, 0) } #x { border-top-color: rgb(0, 1, 0) }",
+    );
+    let s2 = engine2.compute(&doc2, div2);
+    assert_eq!(s2.border_color.top, Color { r: 0, g: 1, b: 0, a: 255 });
+
+    // `!important` beats specificity for border colors like any property.
+    let (doc3, div3) = simple_doc();
+    let mut engine3 = StyleEngine::new();
+    add_sheet(
+        &mut engine3,
+        "#x { border-color: rgb(1, 0, 0) } .c { border-color: rgb(0, 0, 2) !important }",
+    );
+    let s3 = engine3.compute(&doc3, div3);
+    assert_eq!(s3.border_color.top, Color { r: 0, g: 0, b: 2, a: 255 });
 }
 
 // ---------------------------------------------------------------------------

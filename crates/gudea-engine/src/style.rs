@@ -19,6 +19,16 @@
 //!   `line-height`, `text-align`, `white-space`; everything else resets to
 //!   its initial value; `inherit`/`initial`/`unset` supported —
 //!   **Implemented and tested**.
+//! - Per-side border colors ([`ComputedStyle::border_color`], an additive
+//!   extension of the frozen contract): `border-color` (1–4 values),
+//!   `border-top-color`/`border-right-color`/`border-bottom-color`/
+//!   `border-left-color`, and the color component of the `border`
+//!   shorthand — **Implemented and tested**. The CSS initial value
+//!   `currentColor` resolves at compute time to the element's computed
+//!   `color`, so default behavior (borders painting in `color`) is
+//!   unchanged. `border-color` is **not** inherited. `border-style` stays
+//!   unmodeled: borders render as solid fills at the declared width
+//!   regardless of any declared style (**Documented**, never faked).
 //! - `html`/`body` default to `display: Block` (and the rest of the UA
 //!   element table applies) regardless of which sheets are registered;
 //!   author declarations still cascade over UA defaults normally —
@@ -124,6 +134,32 @@ impl Color {
     pub const BLACK: Color = Color { r: 0, g: 0, b: 0, a: 255 };
 }
 
+/// Per-side computed border colors (the `border-*-color` longhands).
+///
+/// The CSS initial value of every side is `currentColor`, resolved at
+/// compute time to the element's computed [`ComputedStyle::color`].
+/// [`BorderColors::default`] is that resolution for the default `color`
+/// ([`Color::BLACK`]), so a default-built style paints borders in black —
+/// exactly the pre-extension behavior (borders painted in `color`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BorderColors {
+    pub top: Color,
+    pub right: Color,
+    pub bottom: Color,
+    pub left: Color,
+}
+
+impl Default for BorderColors {
+    fn default() -> Self {
+        BorderColors {
+            top: Color::BLACK,
+            right: Color::BLACK,
+            bottom: Color::BLACK,
+            left: Color::BLACK,
+        }
+    }
+}
+
 /// The fully computed style of one element — the frozen input to layout.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ComputedStyle {
@@ -135,6 +171,9 @@ pub struct ComputedStyle {
     pub padding: EdgeF32,
     /// Resolved pixels (only `px`/`em`/percent widths supported).
     pub border_width: EdgeF32,
+    /// Per-side border colors. The CSS initial value (`currentColor`) is
+    /// resolved at compute time to the element's computed [`Self::color`].
+    pub border_color: BorderColors,
     pub box_sizing: BoxSizing,
     pub position: PositionMode,
     pub top: SizeValue,
@@ -169,6 +208,7 @@ impl Default for ComputedStyle {
             },
             padding: EdgeF32 { top: 0.0, right: 0.0, bottom: 0.0, left: 0.0 },
             border_width: EdgeF32 { top: 0.0, right: 0.0, bottom: 0.0, left: 0.0 },
+            border_color: BorderColors::default(),
             box_sizing: BoxSizing::ContentBox,
             position: PositionMode::Static,
             top: SizeValue::Auto,

@@ -9,8 +9,6 @@ use crate::raster::{self, Canvas};
 
 use super::{assert_px, raster, rgb, rgba};
 
-const WHITE: (u8, u8, u8, u8) = (255, 255, 255, 255);
-
 /// Rect fills respect the pixel-centre coverage rule and bounds.
 #[test]
 fn fill_rect_covers_exact_pixels() {
@@ -150,7 +148,7 @@ fn draw_border_edges() {
     let commands = vec![DisplayCommand::DrawBorder {
         rect: Rect::new(0.0, 0.0, 10.0, 10.0),
         widths,
-        color: rgb(0, 0, 0),
+        colors: gudea_engine::style::BorderColors::default(),
     }];
     let canvas = raster(commands, 10, 10, Some(rgb(255, 255, 255)));
     assert_px(&canvas, 0, 0, rgb(0, 0, 0));
@@ -170,11 +168,53 @@ fn draw_border_edges() {
     let commands = vec![DisplayCommand::DrawBorder {
         rect: Rect::new(0.0, 0.0, 4.0, 4.0),
         widths: top_only,
-        color: rgb(7, 7, 7),
+        colors: gudea_engine::style::BorderColors {
+            top: rgb(7, 7, 7),
+            right: rgb(7, 7, 7),
+            bottom: rgb(7, 7, 7),
+            left: rgb(7, 7, 7),
+        },
     }];
     let c2 = raster(commands, 4, 4, Some(rgb(255, 255, 255)));
     assert_px(&c2, 3, 0, rgb(7, 7, 7));
     assert_px(&c2, 0, 1, rgb(255, 255, 255));
+}
+
+/// Per-side border colors paint each edge in its declared color
+/// (border pixels sampled in a rendered canvas).
+#[test]
+fn draw_border_per_side_colors() {
+    let commands = vec![DisplayCommand::DrawBorder {
+        rect: Rect::new(0.0, 0.0, 8.0, 8.0),
+        widths: gudea_engine::style::EdgeF32 {
+            top: 2.0,
+            right: 2.0,
+            bottom: 2.0,
+            left: 2.0,
+        },
+        colors: gudea_engine::style::BorderColors {
+            top: rgb(255, 0, 0),
+            right: rgb(0, 255, 0),
+            bottom: rgb(0, 0, 255),
+            left: rgb(255, 255, 0),
+        },
+    }];
+    let canvas = raster(commands, 8, 8, Some(rgb(255, 255, 255)));
+    // Top edge strip (y 0..2, full width) is red.
+    assert_px(&canvas, 3, 0, rgb(255, 0, 0));
+    assert_px(&canvas, 4, 1, rgb(255, 0, 0));
+    // Right edge strip (x 6..8, between top and bottom) is green.
+    assert_px(&canvas, 7, 3, rgb(0, 255, 0));
+    assert_px(&canvas, 6, 4, rgb(0, 255, 0));
+    // Bottom edge strip (y 6..8, full width) is blue.
+    assert_px(&canvas, 3, 7, rgb(0, 0, 255));
+    assert_px(&canvas, 2, 6, rgb(0, 0, 255));
+    // Left edge strip (x 0..2, between top and bottom) is yellow.
+    assert_px(&canvas, 0, 3, rgb(255, 255, 0));
+    assert_px(&canvas, 1, 4, rgb(255, 255, 0));
+    // Interior is untouched.
+    assert_px(&canvas, 3, 3, rgb(255, 255, 255));
+    assert_px(&canvas, 4, 4, rgb(255, 255, 255));
 }
 
 /// A 50 % layer over opaque white: opaque red inside → (255, 128, 128).

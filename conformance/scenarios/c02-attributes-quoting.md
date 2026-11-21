@@ -30,13 +30,14 @@ Expected DOM outline (indented, one node per line, text in double quotes, attrib
 #document
   <!DOCTYPE html>
   html
+    head
     body
       p class="a b" title="x & y"
         "text"
 ```
 Expected serialization (the fixed point):
 ```html
-<!DOCTYPE html><html><body><p class="a b" title="x &amp; y">text</p></body></html>
+<!DOCTYPE html><html><head></head><body><p class="a b" title="x &amp; y">text</p></body></html>
 ```
 Expected parse errors: none
 Rules applied: 1 (first doctype becomes the Doctype node, name lowercased), 2 (html and body implied; p is body-level), 7 (attribute names lowercased), 9 (`&amp;` decodes to `&` in the double-quoted value; serialization re-escapes the ampersand; a single text child stays inline).
@@ -56,13 +57,14 @@ Expected DOM outline (indented, one node per line, text in double quotes, attrib
 #document
   <!DOCTYPE html>
   html
+    head
     body
       a href="https://example.test/?a=1&b=2" title="x > y" class="first"
         "link"
 ```
 Expected serialization (the fixed point):
 ```html
-<!DOCTYPE html><html><body><a href="https://example.test/?a=1&amp;b=2" title="x > y" class="first">link</a></body></html>
+<!DOCTYPE html><html><head></head><body><a href="https://example.test/?a=1&amp;b=2" title="x > y" class="first">link</a></body></html>
 ```
 Expected parse errors: none
 Rules applied: 1, 2, 9 (single-quoted values decode `&amp;` to `&` and keep `>` literal; serialization re-escapes only `&`, `"` and non-breaking space, so `>` stays literal and the value is re-quoted with `"`), 7 (the duplicate `class` attribute silently keeps the first value `first`; no parse error is specified for duplicates).
@@ -80,12 +82,13 @@ Expected DOM outline (indented, one node per line, text in double quotes, attrib
 #document
   <!DOCTYPE html>
   html
+    head
     body
       img src="a & b.png" alt="company logo" width="48"
 ```
 Expected serialization (the fixed point):
 ```html
-<!DOCTYPE html><html><body><img src="a &amp; b.png" alt="company logo" width="48"></body></html>
+<!DOCTYPE html><html><head></head><body><img src="a &amp; b.png" alt="company logo" width="48"></body></html>
 ```
 Expected parse errors: none
 Rules applied: 1, 2, 3 (img is void: no children, no closing tag in the serialization), 7, 9 (double- and single-quoted values tokenize identically apart from the delimiter; each value keeps its internal spaces and `/`-free text verbatim; the ampersand is decoded on parse and re-escaped on serialize).

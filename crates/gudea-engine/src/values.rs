@@ -9,8 +9,12 @@
 //!
 //! - Property name mapping (ASCII case-insensitive) for the frozen property
 //!   set — **Implemented and tested**.
-//! - Shorthands `margin`, `padding`, `border-width`, `border` (width
-//!   component only), `overflow` — **Implemented and tested**.
+//! - Shorthands `margin`, `padding`, `border-width`, `border-color`,
+//!   `border` (width and color components), `overflow` — **Implemented and
+//!   tested**. The style components of `border` and the `border-style`
+//!   shorthand are validated and ignored (border-style rendering is
+//!   width-only: borders paint as solid fills at the declared width —
+//!   **Documented**).
 //! - Lengths `px` / `em` / `rem`, unitless `0`, percentages —
 //!   **Implemented and tested**.
 //! - Colors: all 147 CSS Color 3 named colors plus `rebeccapurple`
@@ -51,11 +55,15 @@
 //! - `position: sticky` (the frozen [`PositionMode`] enum cannot represent
 //!   it) — **Planned**.
 //! - `overflow: clip` — **Planned**.
-//! - `font`, `background`, `border-style`, `border-color` shorthands:
-//!   `border-style`/`border-color` longhands are parsed but ignored inside
-//!   the `border` shorthand (only its width component is used); the `font`
-//!   and `background` shorthands are unsupported declarations —
-//!   **Partially implemented**.
+//! - `font` and `background` shorthands are unsupported declarations —
+//!   **Planned**.
+//! - `border-style`, in the `border` shorthand, the `border-style`
+//!   shorthand and `border-*-style` longhands: parsed/validated where they
+//!   occur inside supported declarations but never stored — the frozen
+//!   [`crate::style::ComputedStyle`] has no border-style field and borders
+//!   render as solid fills at the declared width (width-only) —
+//!   **Documented**. `border-*-style` longhands are unknown properties
+//!   (ignored, normal CSS behavior).
 //! - Custom properties (`--x`) are not resolved (`var()` is not supported) —
 //!   **Planned**.
 
@@ -101,11 +109,15 @@ pub(crate) enum Property {
     OverflowY,
     Color,
     BackgroundColor,
+    BorderTopColor,
+    BorderRightColor,
+    BorderBottomColor,
+    BorderLeftColor,
 }
 
 impl Property {
     /// Number of longhand properties (for array indexing).
-    pub(crate) const COUNT: usize = 30;
+    pub(crate) const COUNT: usize = 34;
 
     /// Index of this property in cascade candidate arrays.
     pub(crate) fn index(self) -> usize {
@@ -139,7 +151,14 @@ pub(crate) enum Target {
     ShPadding,
     /// `border-width` → the four border-width longhands.
     ShBorderWidth,
-    /// `border` → the four border-width longhands (width component only).
+    /// `border-color` → the four border-color longhands.
+    ShBorderColor,
+    /// `border-style` → accepted and ignored (the frozen contract has no
+    /// border-style field; borders render as solid fills — width-only).
+    ShBorderStyle,
+    /// `border` → the four border-width longhands (its width component)
+    /// plus the four border-color longhands (its color component); the
+    /// style component is accepted and ignored.
     ShBorder,
     /// `overflow` → `overflow-x` + `overflow-y`.
     ShOverflow,
@@ -168,6 +187,12 @@ pub(crate) fn target_for(name: &str) -> Option<Target> {
         "border-bottom-width" => Long(BorderBottomWidth),
         "border-left-width" => Long(BorderLeftWidth),
         "border-width" => ShBorderWidth,
+        "border-top-color" => Long(BorderTopColor),
+        "border-right-color" => Long(BorderRightColor),
+        "border-bottom-color" => Long(BorderBottomColor),
+        "border-left-color" => Long(BorderLeftColor),
+        "border-color" => ShBorderColor,
+        "border-style" => ShBorderStyle,
         "border" => ShBorder,
         "box-sizing" => Long(BoxSizing),
         "position" => Long(Position),
@@ -568,7 +593,8 @@ fn parse_value_inner(prop: Property, toks: &[Token]) -> Option<SpecValue> {
         FontSize => parse_font_size(toks),
         FontWeight => parse_font_weight(toks),
         LineHeight => parse_line_height(toks),
-        Color | BackgroundColor => Some(SpecValue::Color(parse_color_spec(toks)?)),
+        Color | BackgroundColor | BorderTopColor | BorderRightColor | BorderBottomColor
+        | BorderLeftColor => Some(SpecValue::Color(parse_color_spec(toks)?)),
         Width | Height | MarginTop | MarginRight | MarginBottom | MarginLeft | Top | Right
         | Bottom | Left => {
             let s = parse_size(toks, true)?;
@@ -999,13 +1025,16 @@ fn is_border_style(s: &str) -> bool {
     )
 }
 
-/// Finds the width component of a `border` shorthand: its single
-/// `<length>`/`<percentage>`/`thin`/`medium`/`thick` component. Returns
-/// `None` when a component is neither width, style, nor color (invalid
-/// declaration) or when more than one width component is present. Falls
-/// back to `medium` when no width component exists (CSS semantics).
-fn border_width_component<'a>(comps: &[&'a str]) -> Option<&'a str> {
-    let mut width: Option<&'a str> = None;
+/// Finds the width and color components of a `border` shorthand. Every
+/// component must be a width (`<length>`/`<percentage>`/`thin`/`medium`/
+/// `thick`), a `border-style` keyword (accepted and ignored: borders
+/// render as solid fills — width-only), or a color (`currentcolor`
+/// included). At most one width and at most one color component may appear
+/// (CSS `border` grammar); omitted components fall back to their initial
+/// values: `medium` and `currentcolor`.
+fn border_components<'a>(comps: &[&'a str]) -> Option<(&'a str, &'a str)> {
+    let mut width: Option<&str> = None;
+    let mut color: Option<&str> = None;
     for c in comps {
         let toks = significant_tokens(c)?;
         if parse_border_width(&toks).is_some() {
@@ -1013,14 +1042,18 @@ fn border_width_component<'a>(comps: &[&'a str]) -> Option<&'a str> {
                 return None;
             }
             width = Some(*c);
-        } else if is_border_style(c) || parse_color(c).is_some() || c.eq_ignore_ascii_case("currentcolor")
-        {
+        } else if is_border_style(c) {
             continue;
+        } else if parse_color_spec(&toks).is_some() {
+            if color.is_some() {
+                return None;
+            }
+            color = Some(*c);
         } else {
             return None;
         }
     }
-    Some(width.unwrap_or("medium"))
+    Some((width.unwrap_or("medium"), color.unwrap_or("currentcolor")))
 }
 
 /// Expands a declaration into the longhand (property, raw value) pairs it
@@ -1036,9 +1069,14 @@ pub(crate) fn expand_shorthand<'a>(target: Target, raw: &'a str) -> Option<Vec<(
             Target::Long(p) => vec![(p, v)],
             Target::ShMargin => edge_props(MarginTop).map(|p| (p, v)).to_vec(),
             Target::ShPadding => edge_props(PaddingTop).map(|p| (p, v)).to_vec(),
-            Target::ShBorderWidth | Target::ShBorder => {
-                edge_props(BorderTopWidth).map(|p| (p, v)).to_vec()
+            Target::ShBorderWidth => edge_props(BorderTopWidth).map(|p| (p, v)).to_vec(),
+            Target::ShBorderColor => edge_props(BorderTopColor).map(|p| (p, v)).to_vec(),
+            Target::ShBorder => {
+                let mut pairs = edge_props(BorderTopWidth).map(|p| (p, v)).to_vec();
+                pairs.extend(edge_props(BorderTopColor).map(|p| (p, v)));
+                pairs
             }
+            Target::ShBorderStyle => Vec::new(),
             Target::ShOverflow => vec![(OverflowX, v), (OverflowY, v)],
         });
     }
@@ -1077,9 +1115,32 @@ pub(crate) fn expand_shorthand<'a>(target: Target, raw: &'a str) -> Option<Vec<(
                     .collect(),
             )
         }
+        Target::ShBorderColor => {
+            let e = edge_values(&comps)?;
+            Some(
+                edge_props(BorderTopColor)
+                    .iter()
+                    .zip(e.iter())
+                    .map(|(p, v)| (*p, *v))
+                    .collect(),
+            )
+        }
         Target::ShBorder => {
-            let w = border_width_component(&comps)?;
-            Some(edge_props(BorderTopWidth).map(|p| (p, w)).to_vec())
+            let (w, c) = border_components(&comps)?;
+            let mut pairs = edge_props(BorderTopWidth).map(|p| (p, w)).to_vec();
+            pairs.extend(edge_props(BorderTopColor).map(|p| (p, c)));
+            Some(pairs)
+        }
+        Target::ShBorderStyle => {
+            // Accepted and ignored: the frozen contract has no border-style
+            // field and borders render as solid fills at the declared width
+            // (width-only). Invalid values drop the declaration, matching
+            // normal shorthand validation.
+            if comps.len() <= 4 && comps.iter().all(|c| is_border_style(c)) {
+                Some(Vec::new())
+            } else {
+                None
+            }
         }
         Target::ShOverflow => match comps.len() {
             1 => Some(vec![(OverflowX, comps[0]), (OverflowY, comps[0])]),
@@ -1135,6 +1196,10 @@ impl Property {
             27 => OverflowY,
             28 => Color,
             29 => BackgroundColor,
+            30 => BorderTopColor,
+            31 => BorderRightColor,
+            32 => BorderBottomColor,
+            33 => BorderLeftColor,
             _ => panic!("property index out of range"),
         }
     }
@@ -1259,14 +1324,45 @@ mod tests {
     }
 
     #[test]
-    fn border_shorthand_width_extraction() {
+    fn border_shorthand_width_and_color_extraction() {
+        // Widths first (top/right/bottom/left), then colors, same order.
         let b = expand_shorthand(Target::ShBorder, "1px solid red").unwrap();
-        assert_eq!(b.len(), 4);
-        assert!(b.iter().all(|(_, v)| *v == "1px"));
+        assert_eq!(b.len(), 8);
+        assert!(b[..4].iter().all(|(_, v)| *v == "1px"));
+        assert!(b[4..].iter().all(|(_, v)| *v == "red"));
+        // Omitted components fall back to their CSS initial values.
         let medium = expand_shorthand(Target::ShBorder, "solid").unwrap();
-        assert!(medium.iter().all(|(_, v)| *v == "medium"));
+        assert!(medium[..4].iter().all(|(_, v)| *v == "medium"));
+        assert!(medium[4..].iter().all(|(_, v)| *v == "currentcolor"));
         assert!(expand_shorthand(Target::ShBorder, "bogus-component").is_none());
         assert!(expand_shorthand(Target::ShBorder, "1px 2px").is_none());
+        // At most one width and one color component (CSS `border` grammar).
+        assert!(expand_shorthand(Target::ShBorder, "1px solid red blue").is_none());
+        assert!(expand_shorthand(Target::ShBorder, "red 1px 2px").is_none());
+        // `currentcolor` is a valid color component.
+        let cc = expand_shorthand(Target::ShBorder, "2px solid currentcolor").unwrap();
+        assert!(cc[..4].iter().all(|(_, v)| *v == "2px"));
+        assert!(cc[4..].iter().all(|(_, v)| *v == "currentcolor"));
+        // CSS-wide keyword reaches both width and color longhands.
+        let inh = expand_shorthand(Target::ShBorder, "inherit").unwrap();
+        assert_eq!(inh.len(), 8);
+        assert!(inh.iter().all(|(_, v)| *v == "inherit"));
+    }
+
+    #[test]
+    fn border_color_shorthand_expansion() {
+        let two = expand_shorthand(Target::ShBorderColor, "red blue").unwrap();
+        assert_eq!(two, vec![
+            (Property::BorderTopColor, "red"),
+            (Property::BorderRightColor, "blue"),
+            (Property::BorderBottomColor, "red"),
+            (Property::BorderLeftColor, "blue"),
+        ]);
+        let one = expand_shorthand(Target::ShBorderColor, "currentcolor").unwrap();
+        assert!(one.iter().all(|(_, v)| *v == "currentcolor"));
+        // The `border-style` shorthand validates but contributes nothing.
+        assert_eq!(expand_shorthand(Target::ShBorderStyle, "solid dotted"), Some(Vec::new()));
+        assert!(expand_shorthand(Target::ShBorderStyle, "solid bogus").is_none());
     }
 
     #[test]
@@ -1281,9 +1377,17 @@ mod tests {
         assert_eq!(target_for("color"), Some(Target::Long(Property::Color)));
         assert_eq!(target_for("background-color"), Some(Target::Long(Property::BackgroundColor)));
         assert_eq!(target_for("margin"), Some(Target::ShMargin));
+        assert_eq!(
+            target_for("border-top-color"),
+            Some(Target::Long(Property::BorderTopColor))
+        );
+        assert_eq!(target_for("border-color"), Some(Target::ShBorderColor));
+        assert_eq!(target_for("border-style"), Some(Target::ShBorderStyle));
         assert_eq!(target_for("font"), None);
         assert_eq!(target_for("--custom"), None);
         assert!(Property::FontSize.is_inherited());
         assert!(!Property::Width.is_inherited());
+        // `border-color` is not inherited.
+        assert!(!Property::BorderTopColor.is_inherited());
     }
 }

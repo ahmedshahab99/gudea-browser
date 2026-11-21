@@ -10,10 +10,15 @@
 //!
 //! ## Entry points
 //!
+//! - [`eval_program`] — parse **and evaluate** a classic script, returning
+//!   the program completion value (the value of the last value-producing
+//!   statement; expression statements always produce one).
 //! - [`parse_script`] — parse a classic script ([`ProgramKind::Script`]).
-//! - [`parse_module`] — parse an ES module (always strict).
+//! - [`parse_module`] — parse an ES module (always strict; parse-only —
+//!   module *evaluation* is **Planned**).
 //! - [`to_debug_string`] / `Program::to_debug_string` — deterministic
 //!   structural dump of the AST (test/tooling aid, *not* a source printer).
+//! - [`Value::to_debug_string`] — stable, test-friendly value rendering.
 //!
 //! ## Coverage and status
 //!
@@ -64,32 +69,69 @@
 //! - **Hardening**: nesting-depth limit ([`parser::MAX_NESTING_DEPTH`])
 //!   returns an error instead of overflowing the stack; sources > 4 GiB
 //!   rejected (spans are `u32`).
+//! - **Interpreter** ([`interp`], this milestone — an **AST-walking**
+//!   evaluator; the bytecode/VM design of b04/b05 is **Planned**):
+//!   values ([`value`]: Undefined/Null/Bool/Number/String/Object with
+//!   prototype links, a documented small-int index path, and function
+//!   objects — user closures *and* native Rust closures); lexical
+//!   environments ([`env`]: scope chains, `var`/`let`/`const`, TDZ,
+//!   closures, per-iteration `for (let ...)` capture, minimal
+//!   `arguments`); full expression evaluation (member/call/computed
+//!   access, `new`, unary, `++`/`--`, binary arithmetic/bitwise/shift/
+//!   comparison with real `ToPrimitive`/`ToNumber`/`ToString` coercion for
+//!   common cases, `==` vs `===`, `&&`/`||`/`??` with short-circuit value
+//!   return, conditional, all compound assignments, basic destructuring
+//!   assignment, spread in calls/arrays, template literals, comma);
+//!   statements (blocks, declarations with documented hoisting rules,
+//!   `if`/`while`/`do-while`/`for` (all heads, let-per-iteration done
+//!   correctly)/`for-in`/`for-of` (arrays/strings), `switch` fall-through,
+//!   `try`/`catch`/`finally` incl. `finally` overriding returns and
+//!   throws, `throw` of any value, labeled statements, labeled
+//!   `break`/`continue`, `return`, `debugger` no-op, function
+//!   declarations, minimal classes — constructor + methods +
+//!   getters/setters + `extends` + `super(...)`/`super.x`); runtime errors
+//!   ([`JsError`]) carry message + line/column derived from AST spans, and
+//!   thrown JS values are distinguished from engine errors (engine
+//!   limitation errors are deliberately not catchable).
 //!
 //! ### Planned (not implemented — never faked)
 //!
-//! - **Bytecode** (b04) — **Planned**.
-//! - **Interpreter / evaluation** (b05) — **Planned**; `eval`-level
-//!   semantics are the next milestone. Nothing is executed today.
-//! - **GC** (b09) — **Planned**.
-//! - **Scopes/closures runtime** (b06) — **Planned** (scope *analysis* is
-//!   partial: label checks and strict binding checks exist; full scope
-//!   resolution, hoisting, and duplicate-parameter checks are **Planned**).
-//! - **Module evaluation/resolution/loading** — **Planned** (only module
-//!   *syntax* is parsed). Import attributes (`with { type: "json" }`) —
-//!   **Planned**.
-//! - **Annex B web-compat quirks** — **Planned** except: legacy octal
-//!   literals/escapes (accepted in sloppy mode, flagged), non-octal-decimal
-//!   `08`/`09`, `\8`/`\9` escapes, `-->`/`<!--` line comments. Function-
-//!   in-if-head and other Annex B grammar extensions are **Planned**.
-//! - **Regex engine** — **Planned** (literals capture pattern/flags only).
-//! - **Error recovery** (multi-error, re-sync) — **Planned** (v1 stops at
-//!   the first error).
-//! - **`Atom` interning** — **Planned** (AST names are `String`).
-//! - **Source printer** (`Function.prototype.toString` fidelity) and
-//!   `LineMap` (offset → line/column) — **Planned**.
+//! - **Bytecode / register VM** (b04/b05) — **Planned**. This milestone is
+//!   an AST-walking interpreter by design choice; no bytecode exists or is
+//!   claimed.
+//! - **GC** (b09) — **Planned**. Values/environments are `Rc<RefCell<_>>`;
+//!   **reference cycles leak memory** until the GC milestone (e.g. a
+//!   closure capturing an environment that holds the closure). This is
+//!   stated plainly in [`value`] and [`env`]; no GC is claimed anywhere.
+//! - **Generators/`yield`, async/`await`, `for await`, Promises** —
+//!   **Planned** (parse-only today; evaluating them raises a non-catchable
+//!   engine error — never faked).
+//! - **Module evaluation/resolution/loading** — **Planned** (module syntax
+//!   is parsed only). `import.meta` / `import()` — **Planned**. Import
+//!   attributes (`with { type: "json" }`) — **Planned**.
+//! - **Full builtins** `Object`/`Array`/`String`/`Number`/`Math`/`JSON`/
+//!   `RegExp`/`Map`/`Set`/`Promise`/`globalThis` — **Planned**. Only
+//!   `Error`/`TypeError`/`ReferenceError`/`RangeError` constructors and the
+//!   `undefined`/`NaN`/`Infinity` globals exist. RegExp *literals* raise an
+//!   engine error at runtime. BigInt — **Planned** (literals error at
+//!   runtime). `with` and direct `eval` — **Planned**.
+//! - **Class fields, private names (`#x`), static blocks** — **Planned**
+//!   (evaluating a class containing them raises an engine error).
+//! - **Proxies, Reflect, Symbols, property attributes**
+//!   (writable/enumerable/configurable), proper tail calls, Annex B
+//!   web-compat runtime quirks (function-in-block copies) — **Planned**.
 //! - **test262 harness / coverage matrix** — **Planned** (no conformance
 //!   percentages are claimed; only real runs will be reported).
-//! - **`__proto__` duplicate-key early error**, **`#x in obj`** brand
+//! - **`Atom` interning**, **source printer**
+//!   (`Function.prototype.toString` fidelity) and **`LineMap`** (persistent
+//!   offset→line/column index; errors currently compute line/column by
+//!   scanning the source) — **Planned**.
+//! - **Regex engine** (b15) — **Planned** (literals capture pattern/flags
+//!   only; runtime evaluation errors).
+//! - **Error recovery** (multi-error, re-sync) — **Planned** (v1 stops at
+//!   the first error).
+//! - **Annex B web-compat grammar extensions** (function-in-if-head etc.),
+//!   **`__proto__` duplicate-key early error**, **`#x in obj`** brand
 //!   checks, **decorators** — **Planned**.
 //!
 //! Known early-error imprecision: cover shorthand-default (`{ a = 1 }`)
@@ -98,13 +140,30 @@
 //! `parser.rs`); invalid programs in those corners may be accepted.
 
 pub mod ast;
+pub mod env;
 pub mod error;
+pub mod interp;
 pub mod parser;
 pub mod span;
 pub mod token;
 pub mod tokenizer;
+pub mod value;
 
 pub use crate::ast::{to_debug_string, Program, ProgramKind};
-pub use crate::error::{SyntaxError, SyntaxErrorKind};
+pub use crate::error::{JsError, JsErrorKind, SyntaxError, SyntaxErrorKind};
 pub use crate::parser::{parse_module, parse_script};
 pub use crate::span::Span;
+pub use crate::value::Value;
+
+/// Parse and evaluate a classic script; returns the program completion
+/// value (the value of the last value-producing statement — expression
+/// statements always produce one; `undefined` when none does).
+///
+/// Syntax errors surface as [`JsErrorKind::SyntaxError`]; runtime failures
+/// as the corresponding [`JsErrorKind`], with `Thrown` carrying a
+/// user-thrown value verbatim.
+pub fn eval_program(source: &str) -> Result<Value, JsError> {
+    let program = parse_script(source).map_err(|e| JsError::from_syntax(&e, source))?;
+    let mut interp = interp::Interp::new(source);
+    interp.run_program(&program).map_err(|e| e.at(source))
+}

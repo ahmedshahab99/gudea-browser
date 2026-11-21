@@ -36,7 +36,11 @@
 //!   lighter: ≤550→100, 551–749→400, ≥750→700).
 //! - Colors: see [`crate::values::parse_color`]; `currentcolor` resolves to
 //!   the element's computed `color` (for `color` itself: the inherited
-//!   color).
+//!   color). Per-side border colors (`border-color`, `border-*-color`, the
+//!   `border` shorthand's color component) are **not** inherited and have
+//!   `currentcolor` as their CSS initial value, so each side resolves to
+//!   the element's own computed `color` when undeclared — **Implemented
+//!   and tested**.
 //!
 //! # Coverage and status
 //!
@@ -52,7 +56,7 @@ use gudea_dom::{Document, NodeData, NodeId};
 use crate::cascade::{self, Candidates};
 use crate::matching;
 use crate::style::{
-    Color, ComputedStyle, DisplayMode, EdgeF32, EdgeSizes, SizeValue,
+    BorderColors, Color, ComputedStyle, DisplayMode, EdgeF32, EdgeSizes, SizeValue,
 };
 use crate::values::{
     self, AbsFontSize, ColorSpec, FontSizeSpec, FontWeightSpec, GlobalKeyword, LineHeightSpec,
@@ -469,6 +473,37 @@ fn compute_element(
         out.color,
     );
 
+    // Border colors: `border-color` is NOT inherited, and `currentcolor` —
+    // including the CSS initial value of each side — resolves to this
+    // element's own computed `color` (matching the pre-extension behavior
+    // of borders painting in `color`).
+    out.border_color = BorderColors {
+        top: resolve_border_color(
+            &cands,
+            Property::BorderTopColor,
+            pv(parent, |s| s.border_color.top, init.border_color.top),
+            out.color,
+        ),
+        right: resolve_border_color(
+            &cands,
+            Property::BorderRightColor,
+            pv(parent, |s| s.border_color.right, init.border_color.right),
+            out.color,
+        ),
+        bottom: resolve_border_color(
+            &cands,
+            Property::BorderBottomColor,
+            pv(parent, |s| s.border_color.bottom, init.border_color.bottom),
+            out.color,
+        ),
+        left: resolve_border_color(
+            &cands,
+            Property::BorderLeftColor,
+            pv(parent, |s| s.border_color.left, init.border_color.left),
+            out.color,
+        ),
+    };
+
     ParentInfo {
         style: out,
         line_height,
@@ -520,6 +555,20 @@ fn resolve_color(
         SpecValue::Color(ColorSpec::CurrentColor) => Some(current),
         _ => None,
     })
+}
+
+/// One border side's color. Border colors are not inherited (the parent
+/// value is only reachable through an explicit `inherit`); the CSS initial
+/// value of each side is `currentcolor`, resolved to the element's own
+/// computed `color` — so with no declaration borders keep painting in
+/// `color`, exactly as before the contract extension.
+fn resolve_border_color(
+    cands: &Candidates<'_>,
+    prop: Property,
+    parent_val: Color,
+    computed_color: Color,
+) -> Color {
+    resolve_color(cands, prop, parent_val, computed_color, computed_color)
 }
 
 /// `display`: no declaration → the UA default table entry.

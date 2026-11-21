@@ -106,8 +106,10 @@ fn implied_html_and_body_from_fragment() {
     let doc = &result.document;
     let root = doc.root();
     let html = child(doc, root, "html");
-    // Head is created "as needed" only: a pure body fragment has no head.
-    assert_eq!(element_children(doc, html).len(), 1);
+    // Creating the body implies an empty `head` first (real browsers always
+    // emit `<head></head>` before the body — verified against Edge), so a
+    // pure body fragment still has html > head + body.
+    assert_eq!(element_children(doc, html).len(), 2, "html has implied head + body");
     let body = child(doc, html, "body");
     let kids = element_children(doc, body);
     assert_eq!(kids.len(), 2, "second <p> implicitly closes the first");
@@ -405,7 +407,12 @@ fn comments_and_doctype_placement() {
     let body_kids = doc.children(body);
     assert!(matches!(doc.data(body_kids[0]), Some(NodeData::Text(_))));
     assert!(matches!(doc.data(body_kids[1]), Some(NodeData::Comment(c)) if c == "c3"));
-    assert_eq!(doc.serialize(root), input);
+    // The implied empty <head></head> is created with the body (real browsers
+    // always emit it — verified against Edge), after the pre-body comment.
+    assert_eq!(
+        doc.serialize(root),
+        "<!DOCTYPE html><!--c1--><html><!--c2--><head></head><body>x<!--c3--></body></html>"
+    );
 
     // The doctype becomes the first child of the document even after a comment.
     let result = parse("<!--c--><!DOCTYPE html>");

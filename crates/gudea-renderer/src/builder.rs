@@ -7,10 +7,12 @@
 //!    (`background-clip: border-box` is the only mode in the frozen style
 //!    contract); skipped when fully transparent.
 //! 2. **Border** — [`DisplayCommand::DrawBorder`] on the border box with the
-//!    box's resolved border widths. The frozen [`ComputedStyle`] carries no
-//!    `border-color`, so borders paint in `style.color` (CSS initial
-//!    `border-color` is `currentColor`); skipped when the widths are all
-//!    zero or the color is fully transparent.
+//!    box's resolved border widths and per-side [`ComputedStyle::border_color`]
+//!    values (`border-color` flows end-to-end; the CSS initial value
+//!    `currentColor` is resolved to the computed `color` in gudea-engine).
+//!    Skipped when the widths are all zero or every side color is fully
+//!    transparent. `border-style` is unmodeled: borders always paint as
+//!    solid fills at the declared width (width-only — documented).
 //! 3. **Clip** — boxes with `overflow != visible` recorded a clip rect
 //!    ([`LayoutBox::clip_rect`], their padding box). A
 //!    [`DisplayCommand::PushClip`] wraps the box's *content* (text runs and
@@ -69,15 +71,21 @@ fn paint_box(b: &LayoutBox, out: &mut DisplayList) {
         });
     }
 
-    // 2. Border on the border box, painted in currentColor (see module docs).
+    // 2. Border on the border box, painted per side in `border-color`
+    //    (see module docs).
     let widths = b.style.border_width;
     let has_border =
         widths.top > 0.0 || widths.right > 0.0 || widths.bottom > 0.0 || widths.left > 0.0;
-    if has_border && b.style.color.a > 0 {
+    let colors = b.style.border_color;
+    let any_visible = colors.top.a > 0
+        || colors.right.a > 0
+        || colors.bottom.a > 0
+        || colors.left.a > 0;
+    if has_border && any_visible {
         out.push(DisplayCommand::DrawBorder {
             rect: b.border_box,
             widths,
-            color: b.style.color,
+            colors,
         });
     }
 

@@ -2,7 +2,7 @@
 
 Conformance oracle for the common named character references `&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;` and `&nbsp;` in the three contexts where the subset decodes them (ordinary character tokens, RCDATA content, attribute values) and in the one context where it does not (RAWTEXT, rule 4). Unmatched names are out of scope here and covered by c09. Every expected serialization is a fixed point: re-parsing it and re-serializing yields the identical string, so the blocks are compact (no newlines, which would re-parse as text nodes).
 
-Notation inside the token-stream and DOM listings: `\"` stands for one U+0022 character and `\u00A0` for one U+00A0 (non-breaking space) character; every other character shown is literal. Each contiguous character run is one text node and is summarized by one `Character` line. Attribute values in DOM outlines are double-quoted and use the same escapes. Rule 2 creates `html` and `body` only when content requires them, so the body-only scenarios have no `head` node; the scenarios with `title`/`style` force `head` into existence.
+Notation inside the token-stream and DOM listings: `\"` stands for one U+0022 character and `\u00A0` for one U+00A0 (non-breaking space) character; every other character shown is literal. Each contiguous character run is one text node and is summarized by one `Character` line. Attribute values in DOM outlines are double-quoted and use the same escapes. Rule 2 creates `html`, `head` and `body` as needed: creating `body` creates an empty `head` first when no `head` exists, so the body-only scenarios carry an empty `<head></head>`; the scenarios with `title`/`style` fill that `head` with content.
 
 | Scenario | Rules | Focus |
 |---|---|---|
@@ -27,13 +27,14 @@ Expected DOM outline (indented, one node per line, text in double quotes, attrib
 #document
   <!DOCTYPE html>
   html
+    head
     body
       p
         "& < > \" ' \u00A0"
 ```
 Expected serialization (the fixed point):
 ```html
-<!DOCTYPE html><html><body><p>&amp; &lt; &gt; " ' &nbsp;</p></body></html>
+<!DOCTYPE html><html><head></head><body><p>&amp; &lt; &gt; " ' &nbsp;</p></body></html>
 ```
 Expected parse errors: none
 Rules applied: 1, 2, 9 — each name decodes to its one character (`&amp;`→U+0026, `&lt;`→U+003C, `&gt;`→U+003E, `&quot;`→U+0022, `&apos;`→U+0027, `&nbsp;`→U+00A0). Rule 9 re-escapes only U+0026, U+003C, U+003E and U+00A0 in text, so `"` and `'` are emitted literally while the rest round-trip as `&amp; &lt; &gt; … &nbsp;`. Re-parsing the serialization decodes the same six names back to the identical text node — fixed point.
@@ -53,13 +54,14 @@ Expected DOM outline (indented, one node per line, text in double quotes, attrib
 #document
   <!DOCTYPE html>
   html
+    head
     body
       a href="?a=1&b=2" title="\"'&\u00A0<>"
         "link"
 ```
 Expected serialization (the fixed point):
 ```html
-<!DOCTYPE html><html><body><a href="?a=1&amp;b=2" title="&quot;'&amp;&nbsp;<>">link</a></body></html>
+<!DOCTYPE html><html><head></head><body><a href="?a=1&amp;b=2" title="&quot;'&amp;&nbsp;<>">link</a></body></html>
 ```
 Expected parse errors: none
 Rules applied: 1, 2, 7 (attribute names lowercased), 9 — the six names decode inside attribute values exactly as in text, giving `href` the value `?a=1&b=2` and `title` the value `"'\u00A0<>`. Output escaping differs from text: rule 9 escapes U+0026, U+0022 and U+00A0 in attribute values but leaves `<`, `>` and `'` literal, so `&quot;&apos;&amp;&nbsp;&lt;&gt;` serializes as `&quot;'&amp;&nbsp;<>`. Re-parsing that value restores `"'\u00A0<>` — fixed point.
@@ -121,13 +123,14 @@ Expected DOM outline (indented, one node per line, text in double quotes, attrib
 #document
   <!DOCTYPE html>
   html
+    head
     body
       p
         "&amp; AT&T &am"
 ```
 Expected serialization (the fixed point):
 ```html
-<!DOCTYPE html><html><body><p>&amp;amp; AT&amp;T &amp;am</p></body></html>
+<!DOCTYPE html><html><head></head><body><p>&amp;amp; AT&amp;T &amp;am</p></body></html>
 ```
 Expected parse errors: none
 Rules applied: 1, 2, 9 — `&amp;amp;` matches only its first reference and produces the text `&amp;` (five literal characters); `AT&amp;T` produces `AT&T`; `&am` matches no name and is emitted as the three literal characters `&am` (the subset records no parse error for an unmatched reference, as established by c09). Rule 9 re-escapes every U+0026 in the text node (`&amp;`→`&amp;amp;`, `AT&T`→`AT&amp;T`, `&am`→`&amp;am`), so re-parsing the serialization decodes `&amp;`, `&amp;` and `&amp;` back to the identical text node — fixed point.

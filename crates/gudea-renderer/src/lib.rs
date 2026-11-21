@@ -45,8 +45,10 @@
 //!   children), tree order z (later siblings paint above), overflow clip
 //!   push/pop around content and descendants, exactly-once text emission
 //!   from `Text`/`Marker` box fragments, `background-color` fill over the
-//!   border box, borders painted in `color` (see limitations), transparent
-//!   backgrounds and zero-width borders skipped.
+//!   border box, borders painted per side in
+//!   [`ComputedStyle::border_color`](gudea_engine::style::ComputedStyle)
+//!   (see limitations), transparent backgrounds and zero-width or
+//!   fully-transparent borders skipped.
 //! * Software rasterizer ([`raster`]): RGBA32 canvas, src-over alpha
 //!   blending (straight alpha), pixel-centre rect coverage, clip stack with
 //!   intersection, group-opacity layers via offscreen compositing,
@@ -56,10 +58,10 @@
 //!   extension.
 //!
 //! **Partially implemented**:
-//! * Border painting uses `ComputedStyle::color` as the border color,
-//!   because the frozen style contract carries no `border-color` (CSS
-//!   initial `border-color` is `currentColor`, so this is reasonable but
-//!   not a substitute for the real property).
+//! * `border-style` is unmodeled (the frozen style contract has no
+//!   border-style field): borders always render as solid fills at the
+//!   declared width in the declared per-side color — border-style
+//!   rendering is width-only, **Documented**, never faked.
 //! * Per-line inline border boxes are not painted (gudea-layout reports a
 //!   union rect per inline box — its documented simplification).
 //! * Text is bi-level (no antialiasing) and integer-scaled.

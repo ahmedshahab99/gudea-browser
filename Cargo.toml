@@ -17,6 +17,7 @@ members = [
     "crates/gudea-network",
     "crates/gudea-privacy",
     "crates/gudea-storage",
+    "crates/gudea-tabs",
     "crates/gudea-browser",
     "crates/gudea-tests",
 ]

@@ -2,7 +2,7 @@
 
 Conformance oracle for attribute values written without quotes (`name=value`). An unquoted value begins at the first character after `=` and ends at the first HTML whitespace or at `>`; character references inside it are decoded on input. A `/` is **not** a value terminator: it is absorbed into the value when it directly follows value text; only a `/` in attribute-name position sets the self-closing flag that rule 8 governs.
 
-Conventions: one token per line with decoded values (`StartTag p id="foo"`); DOM outlines use `name=value` and double-quoted text; serializations double-quote attribute values (rule 9) and are fixed points — parsing them again and re-serializing yields the identical string. Rule 2 creates `head` only for head-only content, so these body-only scenarios have no head node.
+Conventions: one token per line with decoded values (`StartTag p id="foo"`); DOM outlines use `name=value` and double-quoted text; serializations double-quote attribute values (rule 9) and are fixed points — parsing them again and re-serializing yields the identical string. Rule 2 creates `head` with the body: creating `body` creates an empty `head` first when no `head` exists, so these body-only scenarios carry an explicit empty `<head></head>`.
 
 | Scenario | Focus | Rules |
 |---|---|---|
@@ -27,13 +27,14 @@ Expected DOM outline (indented, one node per line, text in double quotes, attrib
 #document
   <!DOCTYPE html>
   html
+    head
     body
       p id=foo class=bar
         "x"
 ```
 Expected serialization (the fixed point):
 ```html
-<!DOCTYPE html><html><body><p id="foo" class="bar">x</p></body></html>
+<!DOCTYPE html><html><head></head><body><p id="foo" class="bar">x</p></body></html>
 ```
 Expected parse errors: none
 Rules applied: 1, 2, 6, 9 — doctype first; html and body implied; `id=foo` ends at the space before `class`, `class=bar` ends at the `>`; each value serializes double-quoted.
@@ -51,12 +52,13 @@ Expected DOM outline (indented, one node per line, text in double quotes, attrib
 #document
   <!DOCTYPE html>
   html
+    head
     body
       img src=logo.png alt=Logo
 ```
 Expected serialization (the fixed point):
 ```html
-<!DOCTYPE html><html><body><img src="logo.png" alt="Logo"></body></html>
+<!DOCTYPE html><html><head></head><body><img src="logo.png" alt="Logo"></body></html>
 ```
 Expected parse errors: none
 Rules applied: 1, 2, 3, 9 — `src=logo.png` ends at the space before `alt`; `alt=Logo` ends directly at `>`; img is void: no children, no closing tag.
@@ -76,13 +78,14 @@ Expected DOM outline (indented, one node per line, text in double quotes, attrib
 #document
   <!DOCTYPE html>
   html
+    head
     body
       p title=A&B
         "x"
 ```
 Expected serialization (the fixed point):
 ```html
-<!DOCTYPE html><html><body><p title="A&amp;B">x</p></body></html>
+<!DOCTYPE html><html><head></head><body><p title="A&amp;B">x</p></body></html>
 ```
 Expected parse errors: none
 Rules applied: 1, 2, 6, 9 — attribute character references decode on input (`&amp;` becomes `&` in the token and DOM); serialization re-escapes the ampersand, so the fixed point re-parses to the same value.
@@ -102,13 +105,14 @@ Expected DOM outline (indented, one node per line, text in double quotes, attrib
 #document
   <!DOCTYPE html>
   html
+    head
     body
       div class=box
         "x"
 ```
 Expected serialization (the fixed point):
 ```html
-<!DOCTYPE html><html><body><div class="box">x</div></body></html>
+<!DOCTYPE html><html><head></head><body><div class="box">x</div></body></html>
 ```
 Expected parse errors: self-closing syntax on non-void element <div/> treated as a plain start tag
 Rules applied: 1, 2, 6, 8, 9 — the value `box` ends at the whitespace before `/`, so the `/` sits in attribute-name position and sets the self-closing flag; rule 8 errors and processes a plain start tag, leaving one div holding "x".
@@ -126,12 +130,13 @@ Expected DOM outline (indented, one node per line, text in double quotes, attrib
 #document
   <!DOCTYPE html>
   html
+    head
     body
       img src=logo.png/
 ```
 Expected serialization (the fixed point):
 ```html
-<!DOCTYPE html><html><body><img src="logo.png/"></body></html>
+<!DOCTYPE html><html><head></head><body><img src="logo.png/"></body></html>
 ```
 Expected parse errors: none
 Rules applied: 1, 2, 3, 9 — a `/` directly after value text is absorbed as the value's last character (`logo.png/`); no self-closing flag is set, so rule 8 does not apply; img is void.

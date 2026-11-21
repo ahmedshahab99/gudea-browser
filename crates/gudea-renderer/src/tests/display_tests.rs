@@ -1,6 +1,6 @@
 //! Builder tests: paint order, clip placement, exactly-once text emission.
 
-use gudea_engine::style::{Color, ComputedStyle, OverflowMode};
+use gudea_engine::style::{BorderColors, Color, ComputedStyle, OverflowMode};
 use gudea_layout::{BoxKind, LineFragment, Rect};
 
 use crate::builder::build_display_list;
@@ -35,13 +35,26 @@ fn nested_box_command_order() {
         }
         other => panic!("expected parent FillRect, got {:?}", other),
     }
-    // 2. parent border in currentColor with its widths.
+    // 2. parent border in its per-side border-color (currentColor = black
+    // here) with its widths.
     match &list.commands()[1] {
-        DisplayCommand::DrawBorder { rect, widths, color } => {
+        DisplayCommand::DrawBorder {
+            rect,
+            widths,
+            colors,
+        } => {
             assert_eq!(*rect, Rect::new(0.0, 0.0, 40.0, 30.0));
             assert_eq!(widths.top, 2.0);
             assert_eq!(widths.left, 2.0);
-            assert_eq!(*color, rgb(0, 0, 0));
+            assert_eq!(
+                *colors,
+                BorderColors {
+                    top: rgb(0, 0, 0),
+                    right: rgb(0, 0, 0),
+                    bottom: rgb(0, 0, 0),
+                    left: rgb(0, 0, 0),
+                }
+            );
         }
         other => panic!("expected parent DrawBorder, got {:?}", other),
     }
@@ -196,4 +209,23 @@ fn text_emitted_once_from_leaf_boxes() {
         })
         .collect();
     assert_eq!(texts, vec!["ab", "• "]);
+}
+
+/// `DrawBorder` carries the style's per-side `border_color` values.
+#[test]
+fn border_command_carries_per_side_colors() {
+    let mut style = style_with(Color::TRANSPARENT, rgb(0, 0, 0), 2.0);
+    style.border_color = BorderColors {
+        top: rgb(255, 0, 0),
+        right: rgb(0, 255, 0),
+        bottom: rgb(0, 0, 255),
+        left: rgb(255, 255, 0),
+    };
+    let box_ = make_box(BoxKind::Block, style, Rect::new(0.0, 0.0, 10.0, 10.0));
+    let list = build_display_list(&box_);
+    assert_eq!(list.len(), 1);
+    match &list.commands()[0] {
+        DisplayCommand::DrawBorder { colors, .. } => assert_eq!(*colors, style.border_color),
+        other => panic!("expected DrawBorder, got {:?}", other),
+    }
 }

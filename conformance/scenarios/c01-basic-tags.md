@@ -1,6 +1,6 @@
 # C01 — Tokenizer: Basic Start and End Tags
 
-Conformance oracle for plain start tags, end tags, name/attribute case folding, and void-element end tags. Each serialization is a fixed point: re-parsing it and re-serializing yields the identical string. Rule 2 creates `html` and `body` only when content requires them; these scenarios have no head-only content, so no `head` node appears.
+Conformance oracle for plain start tags, end tags, name/attribute case folding, and void-element end tags. Each serialization is a fixed point: re-parsing it and re-serializing yields the identical string. Rule 2 creates `html`, `head` and `body` as needed: creating `body` creates an empty `head` first when no `head` exists (as in real browsers), so these scenarios carry an explicit empty `<head></head>` even though they have no head-only content.
 
 | Scenario | Rules | Focus |
 |---|---|---|
@@ -28,6 +28,7 @@ Expected DOM outline (indented, one node per line, text in double quotes, attrib
 #document
   <!DOCTYPE html>
   html
+    head
     body
       p
         "one"
@@ -36,7 +37,7 @@ Expected DOM outline (indented, one node per line, text in double quotes, attrib
 ```
 Expected serialization (the fixed point):
 ```html
-<!DOCTYPE html><html><body><p>one</p><p>two</p></body></html>
+<!DOCTYPE html><html><head></head><body><p>one</p><p>two</p></body></html>
 ```
 Expected parse errors: none
 Rules applied: 1, 2, 6, 9 — doctype becomes the first document child (name lowercased); html and body are implied; each end tag closes its matching element.
@@ -56,13 +57,14 @@ Expected DOM outline (indented, one node per line, text in double quotes, attrib
 #document
   <!DOCTYPE html>
   html
+    head
     body
       div class=main id=x
         "text"
 ```
 Expected serialization (the fixed point):
 ```html
-<!DOCTYPE html><html><body><div class="main" id="x">text</div></body></html>
+<!DOCTYPE html><html><head></head><body><div class="main" id="x">text</div></body></html>
 ```
 Expected parse errors: none
 Rules applied: 1, 2, 7, 9 — doctype, tag and attribute names are ASCII-lowercased; the duplicate `class` keeps the first value `main`, no error; the unquoted value serializes double-quoted.
@@ -90,6 +92,7 @@ Expected DOM outline (indented, one node per line, text in double quotes, attrib
 #document
   <!DOCTYPE html>
   html
+    head
     body
       p
         "one"
@@ -103,7 +106,7 @@ Expected DOM outline (indented, one node per line, text in double quotes, attrib
 ```
 Expected serialization (the fixed point):
 ```html
-<!DOCTYPE html><html><body><p>one</p><div>two</div><ul><li>a</li><li>b</li></ul></body></html>
+<!DOCTYPE html><html><head></head><body><p>one</p><div>two</div><ul><li>a</li><li>b</li></ul></body></html>
 ```
 Expected parse errors: none
 Rules applied: 2, 5, 6, 9 — block-level `div` start tag closes the open p; the second `li` start tag closes the first li; end tag ul truncates the stack closing li first, then ul; implied end tags are not errors.
@@ -126,6 +129,7 @@ Expected DOM outline (indented, one node per line, text in double quotes, attrib
 #document
   <!DOCTYPE html>
   html
+    head
     body
       b
         i
@@ -134,7 +138,7 @@ Expected DOM outline (indented, one node per line, text in double quotes, attrib
 ```
 Expected serialization (the fixed point):
 ```html
-<!DOCTYPE html><html><body><b><i>x</i></b>y</body></html>
+<!DOCTYPE html><html><head></head><body><b><i>x</i></b>y</body></html>
 ```
 Expected parse errors: stray end tag </i> dropped
 Rules applied: 2, 6, 9 — end tag b truncates the stack, closing i first, then b; no adoption agency algorithm, so crossing formatting tags nest; "y" attaches to body; the later </i> matches nothing and is dropped.
@@ -157,6 +161,7 @@ Expected DOM outline (indented, one node per line, text in double quotes, attrib
 #document
   <!DOCTYPE html>
   html
+    head
     body
       br
       br
@@ -165,7 +170,7 @@ Expected DOM outline (indented, one node per line, text in double quotes, attrib
 ```
 Expected serialization (the fixed point):
 ```html
-<!DOCTYPE html><html><body><br><br><span>x</span></body></html>
+<!DOCTYPE html><html><head></head><body><br><br><span>x</span></body></html>
 ```
 Expected parse errors: </br> treated as start tag br; self-closing slash on non-void <span/>; stray end tag </span> dropped
 Rules applied: 2, 3, 6, 8, 9 — rule 3 turns the EndTag br token into a second br element plus an error; the slash on span is an error and span is a plain start tag; the second </span> is stray and dropped.

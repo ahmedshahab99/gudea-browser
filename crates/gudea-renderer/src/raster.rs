@@ -311,10 +311,10 @@ impl Rasterizer {
                 crate::display_list::DisplayCommand::DrawBorder {
                     rect,
                     widths,
-                    color,
+                    colors,
                 } => {
                     let clip = self.current_clip();
-                    self.draw_border(*rect, *widths, *color, clip);
+                    self.draw_border(*rect, *widths, *colors, clip);
                 }
                 crate::display_list::DisplayCommand::DrawText {
                     x,
@@ -351,8 +351,9 @@ impl Rasterizer {
     }
 
     /// Fills the four border edges of `rect` (top/bottom span the full
-    /// width; left/right run between them), clipped to `clip`.
-    fn draw_border(&mut self, rect: Rect, widths: gudea_engine::style::EdgeF32, color: Color, clip: Option<Rect>) {
+    /// width; left/right run between them), each in its own color, clipped
+    /// to `clip`. Fully transparent edges are skipped.
+    fn draw_border(&mut self, rect: Rect, widths: gudea_engine::style::EdgeF32, colors: gudea_engine::style::BorderColors, clip: Option<Rect>) {
         let w = rect.width;
         let h = rect.height;
         let t = widths.top.max(0.0);
@@ -363,10 +364,18 @@ impl Rasterizer {
         let bottom = Rect::new(rect.x, rect.bottom() - b.min(h), w, b.min(h));
         let left = Rect::new(rect.x, rect.y + t.min(h), l.min(w), (h - t.min(h) - b.min(h)).max(0.0));
         let right = Rect::new(rect.right() - r.min(w), rect.y + t.min(h), r.min(w), (h - t.min(h) - b.min(h)).max(0.0));
-        self.canvas.fill_rect(top, color, clip);
-        self.canvas.fill_rect(bottom, color, clip);
-        self.canvas.fill_rect(left, color, clip);
-        self.canvas.fill_rect(right, color, clip);
+        if colors.top.a > 0 {
+            self.canvas.fill_rect(top, colors.top, clip);
+        }
+        if colors.bottom.a > 0 {
+            self.canvas.fill_rect(bottom, colors.bottom, clip);
+        }
+        if colors.left.a > 0 {
+            self.canvas.fill_rect(left, colors.left, clip);
+        }
+        if colors.right.a > 0 {
+            self.canvas.fill_rect(right, colors.right, clip);
+        }
     }
 
     /// Draws `text` at (`x`, `y`) with the placeholder micro-font (see

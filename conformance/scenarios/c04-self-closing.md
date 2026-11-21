@@ -5,7 +5,7 @@ Conformance oracle for the `/>` self-closing slash on start tags. The tokenizer 
 Conventions used in the blocks below:
 
 - Token stream lines name one token per line; a Doctype token line is `Doctype "html"`, and a start tag whose source form ends in `/>` carries the suffix `(self-closing flag set)` after its attributes, e.g. `StartTag img src="x" (self-closing flag set)`. Attribute values appear decoded, as the tokenizer emits them.
-- DOM outlines list attributes as `name=value` and text in double quotes; rule 2 creates `head` only for head-only content, so `head` appears here exactly where the `meta` elements force it.
+- DOM outlines list attributes as `name=value` and text in double quotes; rule 2 creates `head` with the body (creating `body` creates an empty `head` first), so `head` appears either empty or wherever the `meta` elements fill it.
 - Each expected serialization is the compact fixed point of the whole tree (doctype node, then the html/head/body wrappers): parsing it again and re-serializing yields the identical string. Void elements carry no closing tag and no slash; RAWTEXT children are emitted verbatim (rule 9).
 
 | Scenario | Focus | Rules |

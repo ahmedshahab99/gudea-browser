@@ -1,0 +1,10 @@
+[package]
+name = "gudea-tabs"
+description = "GUDEA tab manager — tabs, tab groups, workspaces, suspension state machine, session save/restore and crash recovery."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+gudea-storage = { path = "../gudea-storage" }

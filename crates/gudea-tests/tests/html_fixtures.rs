@@ -388,8 +388,14 @@ fn malformed_document_recovers_with_implied_end_tags() {
     let root = doc.root();
 
     let html = find_tag(doc, root, "html").unwrap();
-    // No head-only element in the fixture: head must not be invented.
-    assert_eq!(element_children(doc, html).len(), 1, "html has only <body>");
+    // Creating the body implies an empty <head> first (real browsers always
+    // emit <head></head> for a document with a body — verified against Edge),
+    // even though the fixture has no head-only element.
+    assert_eq!(
+        element_children(doc, html).len(),
+        2,
+        "html has implied <head> + <body>"
+    );
     let body = child(doc, html, "body");
 
     let body_elements = element_children(doc, body);

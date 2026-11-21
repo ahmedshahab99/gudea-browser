@@ -19,13 +19,19 @@
 //!   of the document node. Any further doctype token is dropped with a
 //!   [`ParseError`]. Doctype names are ASCII-lowercased.
 //! * **Implied structure** — `html`, `head`, and `body` elements are created
-//!   on demand. Head-only elements (`title`, `base`, `link`, `meta`, `style`,
-//!   `head`) attach to the `head` element while the `body` has not been
-//!   created. Text and body-level elements create and go to the `body`.
-//!   Whitespace-only text encountered before the body exists attaches to the
-//!   `html` element instead of forcing a body.
+//!   on demand. Creating the `body` creates an empty `head` first when no
+//!   `head` exists, so every document with a body serializes as
+//!   `<html><head></head><body>…</body></html>` like real browsers. Head-only
+//!   elements (`title`, `base`, `link`, `meta`, `style`, `head`) attach to the
+//!   `head` element while the `body` has not been created. Text and body-level
+//!   elements create and go to the `body`. Whitespace-only text encountered
+//!   before the body exists attaches to the `html` element instead of forcing
+//!   a body.
 //! * **Comments** attach to the current node: the top of the open-element
-//!   stack, or the document node before `html` exists.
+//!   stack, or the document node before `html` exists. After `</body>` or
+//!   `</html>` has closed the content (until a new start tag or non-whitespace
+//!   text resumes it) a comment attaches to the `html` element as its last
+//!   child — where browsers put it — instead of the body.
 //! * **Void elements** (`area`, `base`, `br`, `col`, `embed`, `hr`, `img`,
 //!   `input`, `link`, `meta`, `param`, `source`, `track`, `wbr`) are inserted
 //!   with their attributes and are never pushed on the stack, so they can
@@ -39,7 +45,10 @@
 //!   or `dd`; `li` closes `li`; `option` closes `option`; `optgroup` closes
 //!   `option` and `optgroup`; `tr` closes `tr`; `td`/`th` close `td`/`th`;
 //!   `thead`/`tbody`/`tfoot` close each other; `caption`/`colgroup` close each
-//!   other and are closed by table-row and table-section start tags. `</body>`
+//!   other and are closed by table-row and table-section start tags. The
+//!   table-context closes (`tr`, `td`/`th`, table sections, `caption`,
+//!   `colgroup`) are scoped to the current `table`, so a nested table never
+//!   closes the outer table's rows or cells. `</body>`
 //!   and `</html>` close every element above the `body` element (so they close
 //!   an open `p`).
 //! * **End tags** otherwise close the nearest matching open element by
@@ -50,9 +59,11 @@
 //! * **Attributes** — tag names and doctype names are ASCII-lowercased at
 //!   tree-construction time (attribute names are lowercased defensively; the
 //!   tokenizer already lowercases them and drops duplicates). A repeated
-//!   `<html>`/`<head>`/`<body>` start tag merges its attributes into the
-//!   existing element and records a [`ParseError`] if that element was already
-//!   created by an explicit tag.
+//!   `<html>`/`<body>` start tag merges its attributes into the existing
+//!   element and records a [`ParseError`] if that element was already created
+//!   by an explicit tag. A `<head>` start tag after the body is open is
+//!   ignored entirely — attributes and all (the standard ignores it in the
+//!   body, and browsers drop it; verified against Edge).
 //! * **Self-closing syntax** (`<div/>`) on a non-void HTML element records a
 //!   [`ParseError`]; the tag is processed as a plain start tag.
 //!
@@ -76,9 +87,12 @@
 //!   milestone's head-only list), so a leading `<script>` goes into `body`.
 //! * `</body>` and `</html>` close all elements above the `body` element, but
 //!   the `body`/`html` elements themselves stay on the stack until the end of
-//!   input so trailing content has a well-defined home (`body`).
+//!   input so trailing content has a well-defined home (`body`). A trailing
+//!   comment is the one exception: it attaches to `html`, like browsers.
 //! * End-tag matching does not use scope boundaries: an end tag closes the
-//!   nearest matching element even across `table`/`body` boundaries.
+//!   nearest matching element even across `table`/`body` boundaries. (The
+//!   start-tag implied end tags for table contexts *are* scoped to the current
+//!   `table`, so nested tables keep their own rows and cells.)
 //! * `</p>` with no open `p` is a stray end tag (dropped with an error); the
 //!   standard's empty-`<p>`-insertion quirk is not implemented.
 //! * A doctype token is always placed as the first child of the document,
@@ -114,7 +128,8 @@
 //! * Doctype inserted as the first child of the document; duplicate doctype
 //!   tokens dropped with an error — **Implemented but not fully tested**.
 //! * Implied `html`/`head`/`body` creation ("as needed"; an empty input
-//!   produces an empty document) — **Implemented but not fully tested**.
+//!   produces an empty document, and creating `body` creates an empty `head`
+//!   first when no `head` exists) — **Implemented but not fully tested**.
 //! * Head-only elements (`title base link meta style head`) attach to `head`
 //!   while the body has not opened; body-level elements and non-whitespace
 //!   text go to `body` — **Implemented but not fully tested**.
@@ -326,6 +341,9 @@ struct TreeBuilder {
     html_explicit: bool,
     head_explicit: bool,
     body_explicit: bool,
+    /// Set once `</body>`/`</html>` closed the content; comments then attach
+    /// to `html` (browsers' "after body" behaviour) until content resumes.
+    after_body: bool,
 }
 
 impl TreeBuilder {
@@ -341,6 +359,7 @@ impl TreeBuilder {
             html_explicit: false,
             head_explicit: false,
             body_explicit: false,
+            after_body: false,
         }
     }
 
@@ -414,6 +433,8 @@ impl TreeBuilder {
         tokenizer: &mut Tokenizer,
     ) {
         let name = raw_name.to_ascii_lowercase();
+        // A start tag resumes content after </body>/</html> ("in body" again).
+        self.after_body = false;
         if self_closing && !is_void(&name) {
             self.error(format!(
                 "self-closing syntax on non-void element <{name}/> treated as a plain start tag"
@@ -518,16 +539,19 @@ impl TreeBuilder {
             self.close_nearest(&["option"]);
             self.close_nearest(&["optgroup"]);
         } else if name == "caption" || name == "colgroup" {
-            self.close_nearest(&["caption"]);
-            self.close_nearest(&["colgroup"]);
+            self.close_nearest_in_table(&["caption"]);
+            self.close_nearest_in_table(&["colgroup"]);
         } else if name == "tr" || name == "td" || name == "th" || is_table_section(name) {
-            self.close_nearest(&["caption", "colgroup"]);
+            // Table-context implied end tags are scoped to the current table,
+            // so a `<tr>`/`<td>` inside a nested table never closes the outer
+            // table's rows/cells (real browsers scope these to the table).
+            self.close_nearest_in_table(&["caption", "colgroup"]);
             if name == "tr" {
-                self.close_nearest(&["tr"]);
+                self.close_nearest_in_table(&["tr"]);
             } else if name == "td" || name == "th" {
-                self.close_nearest(&["td", "th"]);
+                self.close_nearest_in_table(&["td", "th"]);
             } else {
-                self.close_nearest(TABLE_SECTION_ELEMENTS);
+                self.close_nearest_in_table(TABLE_SECTION_ELEMENTS);
             }
         }
     }
@@ -541,6 +565,7 @@ impl TreeBuilder {
                 if let Some(body) = self.body {
                     if self.open.contains(&body) {
                         self.pop_above(body);
+                        self.after_body = true;
                         return;
                     }
                 }
@@ -551,11 +576,13 @@ impl TreeBuilder {
                     if let Some(body) = self.body {
                         if self.open.contains(&body) {
                             self.pop_above(body);
+                            self.after_body = true;
                             return;
                         }
                     }
                     if self.open.contains(&html) {
                         self.pop_above(html);
+                        self.after_body = true;
                         return;
                     }
                 }
@@ -573,11 +600,15 @@ impl TreeBuilder {
             // The standard treats </br> as a <br> start tag.
             "br" => {
                 self.error("end tag </br> treated as a <br> start tag");
+                self.after_body = false;
                 self.ensure_body();
                 let parent = self.current_node();
                 self.insert_element(parent, "br", &[], tokenizer);
             }
             _ => {
+                // Any other end tag resumes content ("in body") after
+                // </body>/</html>, as in the standard.
+                self.after_body = false;
                 if let Some(pos) = self
                     .open
                     .iter()
@@ -596,6 +627,12 @@ impl TreeBuilder {
     fn insert_text(&mut self, text: &str) {
         if text.is_empty() {
             return;
+        }
+        // Non-whitespace text resumes content after </body>/</html> (the
+        // standard switches back to "in body"); whitespace-only text does not
+        // (it is processed in place, so a later comment still goes to `html`).
+        if self.after_body && !text.chars().all(is_html_whitespace) {
+            self.after_body = false;
         }
         if self.body.is_none() {
             let structural = match self.open.last() {
@@ -621,7 +658,13 @@ impl TreeBuilder {
     }
 
     fn insert_comment(&mut self, data: &str) {
-        let parent = self.current_node();
+        // After </body>/</html> a comment attaches to the `html` element as
+        // its last child (the standard's "after body" rule), not to the body.
+        let parent = if self.after_body {
+            self.html.unwrap_or_else(|| self.current_node())
+        } else {
+            self.current_node()
+        };
         let comment = self.document.create_comment(data);
         self.append(parent, comment);
     }
@@ -669,6 +712,11 @@ impl TreeBuilder {
             }
             return id;
         }
+        // Creating the body implies an empty `head` first when no `head`
+        // exists (real browsers always emit `<head></head>` before the body).
+        if self.head.is_none() {
+            self.ensure_head();
+        }
         // Creating the body implicitly closes an open head.
         if let Some(head) = self.head {
             if self.open.contains(&head) {
@@ -708,6 +756,26 @@ impl TreeBuilder {
         if let Some(pos) = self.open.iter().rposition(|&id| {
             self.document
                 .tag_name(id)
+                .map_or(false, |t| names.contains(&t))
+        }) {
+            self.open.truncate(pos);
+        }
+    }
+
+    /// Like [`Self::close_nearest`], but scoped to the current table context:
+    /// the search stops at the nearest `table` on the open-element stack, so a
+    /// start tag inside a nested table never closes elements belonging to an
+    /// outer table (the standard scopes these implied end tags to the table).
+    fn close_nearest_in_table(&mut self, names: &[&str]) {
+        let lower_bound = match self.open.iter().rposition(|&id| {
+            self.document.tag_name(id).map_or(false, |t| t == "table")
+        }) {
+            Some(pos) => pos + 1,
+            None => 0,
+        };
+        if let Some(pos) = (lower_bound..self.open.len()).rev().find(|&i| {
+            self.document
+                .tag_name(self.open[i])
                 .map_or(false, |t| names.contains(&t))
         }) {
             self.open.truncate(pos);

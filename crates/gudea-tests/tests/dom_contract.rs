@@ -160,7 +160,12 @@ fn walk_of_parsed_tree_is_preorder_and_starts_at_root() {
             None => panic!("walk yielded an unknown node"),
         })
         .collect();
-    assert_eq!(order, ["#document", "html", "body", "div", "p", "text(x)"]);
+    // Creating the body implies an empty <head> first (real browsers always
+    // emit <head></head> before the body — verified against Edge).
+    assert_eq!(
+        order,
+        ["#document", "html", "head", "body", "div", "p", "text(x)"]
+    );
 }
 
 // ---- cycle rejection -------------------------------------------------------

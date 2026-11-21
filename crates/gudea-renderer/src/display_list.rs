@@ -12,7 +12,7 @@
 //! **Planned**: non-rectangular paths, images, gradients, shadows,
 //! transforms — the enum is designed to grow additively.
 
-use gudea_engine::style::{Color, EdgeF32};
+use gudea_engine::style::{BorderColors, Color, EdgeF32};
 use gudea_layout::Rect;
 
 /// One drawing/state command of a display list.
@@ -24,11 +24,12 @@ pub enum DisplayCommand {
     /// Fills `rect` with `color` using src-over alpha blending.
     FillRect { rect: Rect, color: Color },
     /// Draws a box border inside `rect` with per-edge widths `widths`
-    /// (top/right/bottom/left, pixels), painted inward from the rect edges.
+    /// (top/right/bottom/left, pixels), painted inward from the rect edges,
+    /// each edge in its own color from `colors` (top/right/bottom/left).
     DrawBorder {
         rect: Rect,
         widths: EdgeF32,
-        color: Color,
+        colors: BorderColors,
     },
     /// Draws the string `text` with its top-left at `(x, y)`, using the
     /// embedded placeholder micro-font at `font_size` CSS pixels (see
