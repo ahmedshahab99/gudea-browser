@@ -7,4 +7,4 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-gudea-network = { path = "../gudea-network" }
+# std-only per workspace dependency policy: no dependencies, no unsafe.

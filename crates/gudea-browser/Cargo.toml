@@ -11,5 +11,9 @@ name = "gudea"
 path = "src/main.rs"
 
 [dependencies]
+gudea-css = { path = "../gudea-css" }
 gudea-dom = { path = "../gudea-dom" }
+gudea-engine = { path = "../gudea-engine" }
 gudea-html = { path = "../gudea-html" }
+gudea-layout = { path = "../gudea-layout" }
+gudea-renderer = { path = "../gudea-renderer" }

@@ -76,6 +76,7 @@ The CLI binary is `gudea`, provided by the `gudea-browser` crate:
 ```console
 cargo run -p gudea-browser -- parse <file.html>            # print the parsed DOM tree
 cargo run -p gudea-browser -- tokens <file.html>           # print the HTML token stream
+cargo run -p gudea-browser -- render <file.html> out.png   # render HTML to PNG (or .ppm)
 cargo run -p gudea-browser -- bench <file.html> --iterations 20   # real measured parse timings
 cargo run -p gudea-browser -- --version                    # print the version
 ```
@@ -93,11 +94,18 @@ repository cites no benchmark numbers; run `bench` yourself to obtain them.
 ├── README.md                # this file
 ├── documentation/           # engineering documentation (see links below)
 └── crates/
-    ├── gudea-dom/           # arena-based DOM: Document/Node/NodeId, mutation, walk, HTML serialization
-    ├── gudea-html/          # WHATWG HTML tokenizer + tree-building parser -> gudea_dom::Document
-    ├── gudea-css/           # CSS tokenizer/parser/selectors/specificity foundation
-    ├── gudea-browser/       # CLI front end (`gudea` binary: parse / tokens / bench)
-    └── gudea-tests/         # cross-crate integration tests over tests/fixtures/
+    ├── gudea-dom/           # arena DOM: tree, mutation, events, HTML serialization
+    ├── gudea-html/          # WHATWG HTML tokenizer + tree builder (full entity table)
+    ├── gudea-css/           # CSS tokenizer/parser/selectors/specificity
+    ├── gudea-engine/        # style: selector matching, cascade, computed styles
+    ├── gudea-layout/        # box tree, block/inline layout, positioning
+    ├── gudea-renderer/      # display list + software rasterizer (PNG/PPM output)
+    ├── gudea-javascript/    # independent ECMAScript engine (tokenizer/parser/AST)
+    ├── gudea-network/       # HTTP/1.1 messaging, RFC 6265 cookies, connections
+    ├── gudea-privacy/       # Privacy Shield: rule engine, request classifier
+    ├── gudea-storage/       # crash-safe KV, history, bookmarks, downloads
+    ├── gudea-browser/       # CLI front end (`gudea`: parse/tokens/render/bench)
+    └── gudea-tests/         # cross-crate integration tests + conformance harness
 ```
 
 Planned crates (not yet created): `gudea-layout`, `gudea-renderer`,
