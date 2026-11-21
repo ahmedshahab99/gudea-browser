@@ -1,0 +1,655 @@
+//! Stylesheet / rule / declaration parser with per-spec error recovery.
+//!
+//! The parser consumes the token stream produced by [`crate::tokenizer`] and
+//! builds the [`crate::stylesheet`] AST. Error handling follows the CSS
+//! error-recovery model: an invalid declaration is dropped and recorded as a
+//! [`ParseError`]; a rule whose selector prelude does not parse is dropped
+//! and recorded as an error; parsing then continues after the next `;` or
+//! block boundary. Nothing invalid is ever silently accepted.
+//!
+//! # Coverage and status
+//!
+//! - Stylesheet rule lists; CDO/CDC skipped at top level —
+//!   **Implemented and tested**.
+//! - Qualified rules (selector prelude + declaration block) —
+//!   **Implemented and tested**.
+//! - At-rules with prelude and optional block; `@media` / `@supports` /
+//!   `@container` blocks stored as nested rule lists; `@import` /
+//!   `@charset` / `@namespace` stored with raw preludes —
+//!   **Implemented and tested**.
+//! - Declaration parsing with `!important` detection; invalid declarations
+//!   dropped and recorded as errors — **Implemented and tested**.
+//! - Custom properties (`--x: ...`) preserved verbatim with their raw
+//!   value — **Implemented and tested**.
+//! - Declarations whose value contains a bad-string or bad-url token are
+//!   invalid and dropped (per CSS Syntax §5.4.3) — **Implemented and tested**.
+//! - Unterminated block at EOF: complete declarations are kept and an error
+//!   is recorded — **Implemented and tested**.
+//! - Verbatim raw-text preservation of declaration values, at-rule
+//!   preludes and non-rule-list at-rule blocks (e.g. `@font-face`) —
+//!   **Implemented and tested**.
+//! - At-rules nested inside declaration blocks (CSS Nesting) are consumed
+//!   and **dropped with a recorded error** — **Partially implemented**
+//!   (they are not supported in this milestone and are never faked).
+//!
+//! NOT in this milestone (documented, not faked):
+//! - Selector matching, cascade, computed values, inheritance — **Planned**.
+//! - Media/supports/container condition evaluation — **Planned**.
+//! - `@keyframes` / animation semantics (`@keyframes` bodies are stored as
+//!   raw at-rule blocks only) — **Planned**.
+//! - Property value semantics of any kind (flex/grid/…) — values are
+//!   **Parsed as declarations only**.
+
+use crate::error::ParseError;
+use crate::selector::parse_selector_list_from_tokens;
+use crate::stylesheet::{AtRule, AtRuleBlock, Declaration, QualifiedRule, Rule, Stylesheet};
+use crate::token::{SpannedToken, Token};
+use crate::tokenizer::Tokenizer;
+
+/// The result of parsing a stylesheet.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParsedStylesheet {
+    /// The parsed stylesheet (valid rules only).
+    pub stylesheet: Stylesheet,
+    /// Every error encountered (tokenizer + parser), with byte positions.
+    pub errors: Vec<ParseError>,
+}
+
+/// Parse a complete stylesheet from CSS source text.
+pub fn parse_stylesheet(input: &str) -> ParsedStylesheet {
+    let mut p = Parser::new(input);
+    let stylesheet = Stylesheet {
+        rules: p.parse_rule_list(true),
+    };
+    ParsedStylesheet {
+        stylesheet,
+        errors: p.errors,
+    }
+}
+
+struct Parser<'a> {
+    input: &'a str,
+    tokens: Vec<SpannedToken>,
+    pos: usize,
+    errors: Vec<ParseError>,
+}
+
+impl<'a> Parser<'a> {
+    fn new(input: &'a str) -> Self {
+        let r = Tokenizer::tokenize(input);
+        Parser {
+            input,
+            tokens: r.tokens,
+            pos: 0,
+            errors: r.errors,
+        }
+    }
+
+    fn peek(&self) -> Option<&Token> {
+        self.tokens.get(self.pos).map(|t| &t.token)
+    }
+
+    fn skip_ws(&mut self) {
+        while matches!(self.peek(), Some(Token::Whitespace)) {
+            self.pos += 1;
+        }
+    }
+
+    fn err(&mut self, position: usize, message: impl Into<String>) {
+        self.errors.push(ParseError::new(position, message));
+    }
+
+    fn err_here(&mut self, message: impl Into<String>) {
+        let pos = self
+            .tokens
+            .get(self.pos)
+            .map(|t| t.start)
+            .or_else(|| self.tokens.last().map(|t| t.end))
+            .unwrap_or(0);
+        self.err(pos, message);
+    }
+
+    // ---- rule lists --------------------------------------------------
+
+    fn parse_rule_list(&mut self, top_level: bool) -> Vec<Rule> {
+        let mut rules = Vec::new();
+        loop {
+            self.skip_ws();
+            match self.peek() {
+                None => break,
+                Some(Token::Semicolon) => {
+                    self.pos += 1;
+                }
+                Some(Token::Cdo) | Some(Token::Cdc) if top_level => {
+                    self.pos += 1;
+                }
+                Some(Token::RBrace) if !top_level => {
+                    self.pos += 1;
+                    break;
+                }
+                Some(Token::AtKeyword(_)) => {
+                    if let Some(at) = self.parse_at_rule() {
+                        rules.push(Rule::At(at));
+                    }
+                }
+                _ => {
+                    if let Some(q) = self.parse_qualified_rule(!top_level) {
+                        rules.push(Rule::Qualified(q));
+                    }
+                }
+            }
+        }
+        rules
+    }
+
+    fn parse_qualified_rule(&mut self, nested: bool) -> Option<QualifiedRule> {
+        // Prelude: component values until `{` (or `}` / EOF in nested context).
+        let prelude_start = self.pos;
+        loop {
+            match self.peek() {
+                None => {
+                    self.err_here("unexpected EOF while parsing a qualified rule");
+                    return None;
+                }
+                Some(Token::LBrace) => break,
+                Some(Token::RBrace) if nested => {
+                    self.err_here("unexpected '}' in qualified rule prelude");
+                    return None;
+                }
+                Some(_) => self.skip_one_component_value(),
+            }
+        }
+        let prelude_tokens: Vec<SpannedToken> = self.tokens[prelude_start..self.pos].to_vec();
+        // Consume the declaration block (balanced).
+        let (open, close) = self.consume_block_range();
+        let selector_list = match parse_selector_list_from_tokens(&prelude_tokens) {
+            Ok(sl) => sl,
+            Err(e) => {
+                self.errors.push(e);
+                return None;
+            }
+        };
+        let interior_end = close.unwrap_or(self.tokens.len());
+        let declarations = self.parse_declaration_list(open + 1, interior_end);
+        Some(QualifiedRule {
+            selector_list,
+            declarations,
+        })
+    }
+
+    fn parse_at_rule(&mut self) -> Option<AtRule> {
+        // `@name`
+        let name = match self.peek() {
+            Some(Token::AtKeyword(n)) => n.clone(),
+            _ => return None,
+        };
+        self.pos += 1;
+        let prelude_start = self.pos;
+        let prelude_end;
+        let mut block = AtRuleBlock::None;
+        loop {
+            match self.peek() {
+                None => {
+                    self.err_here("unexpected EOF while parsing an at-rule");
+                    prelude_end = self.pos;
+                    break;
+                }
+                Some(Token::Semicolon) => {
+                    prelude_end = self.pos;
+                    self.pos += 1;
+                    break;
+                }
+                Some(Token::LBrace) => {
+                    prelude_end = self.pos;
+                    let lower = name.to_ascii_lowercase();
+                    if matches!(lower.as_str(), "media" | "supports" | "container") {
+                        self.pos += 1; // consume `{`
+                        let rules = self.parse_rule_list(false);
+                        block = AtRuleBlock::Rules(rules);
+                    } else {
+                        let (open, close) = self.consume_block_range();
+                        let end = close.map(|c| c + 1).unwrap_or(self.tokens.len());
+                        block = AtRuleBlock::Raw(self.raw_slice(open, end));
+                    }
+                    break;
+                }
+                Some(_) => self.skip_one_component_value(),
+            }
+        }
+        let prelude = self.raw_text(prelude_start, prelude_end);
+        Some(AtRule {
+            name,
+            prelude,
+            block,
+        })
+    }
+
+    // ---- declarations ------------------------------------------------
+
+    /// Parse the declarations of a block from the interior token range
+    /// `[start, end)`.
+    fn parse_declaration_list(&mut self, start: usize, end: usize) -> Vec<Declaration> {
+        // Parse in a sub-parser over just the interior tokens so that the
+        // block terminator cannot be confused with value content.
+        let interior: Vec<SpannedToken> = self.tokens[start..end].to_vec();
+        let mut sub = Parser {
+            input: self.input,
+            tokens: interior,
+            pos: 0,
+            errors: Vec::new(),
+        };
+        let mut out = Vec::new();
+        loop {
+            sub.skip_ws();
+            match sub.peek() {
+                None => break,
+                Some(Token::Semicolon) => {
+                    sub.pos += 1;
+                }
+                Some(Token::AtKeyword(_)) => {
+                    sub.err_here(
+                        "at-rules inside declaration blocks are not supported in this \
+                         milestone; the at-rule is dropped",
+                    );
+                    let _ = sub.parse_at_rule();
+                }
+                _ => {
+                    if let Some(d) = sub.parse_declaration() {
+                        out.push(d);
+                    }
+                    if matches!(sub.peek(), Some(Token::Semicolon)) {
+                        sub.pos += 1;
+                    }
+                }
+            }
+        }
+        self.errors.append(&mut sub.errors);
+        out
+    }
+
+    fn parse_declaration(&mut self) -> Option<Declaration> {
+        self.skip_ws();
+        let name = match self.peek() {
+            Some(Token::Ident(n)) => n.clone(),
+            _ => {
+                self.err_here("expected a property name");
+                self.skip_to_declaration_end();
+                return None;
+            }
+        };
+        self.pos += 1;
+        self.skip_ws();
+        match self.peek() {
+            Some(Token::Colon) => {
+                self.pos += 1;
+            }
+            _ => {
+                self.err_here("expected ':' after property name");
+                self.skip_to_declaration_end();
+                return None;
+            }
+        }
+        // Value: component values until `;` / end of the block.
+        let val_start = self.pos;
+        loop {
+            match self.peek() {
+                None | Some(Token::Semicolon) => break,
+                Some(_) => self.skip_one_component_value(),
+            }
+        }
+        let val_end = self.pos;
+        let range = &self.tokens[val_start..val_end];
+
+        // Strip trailing `!important`.
+        let (end, important) = strip_important(range);
+        // Drop trailing whitespace tokens again and find the first real token.
+        let mut end = end;
+        while end > 0 && matches!(range[end - 1].token, Token::Whitespace) {
+            end -= 1;
+        }
+        let mut begin = 0;
+        while begin < end && matches!(range[begin].token, Token::Whitespace) {
+            begin += 1;
+        }
+
+        // A bad-string or bad-url token makes the declaration invalid.
+        if range[begin..end]
+            .iter()
+            .any(|t| matches!(t.token, Token::BadString | Token::BadUrl))
+        {
+            self.err_here("bad string or url in declaration value");
+            return None;
+        }
+
+        let value: Vec<Token> = range[begin..end].iter().map(|t| t.token.clone()).collect();
+        let value_raw = self.raw_text(val_start + begin, val_start + end);
+        Some(Declaration {
+            name: name.clone(),
+            value_raw,
+            value,
+            important,
+            is_custom_property: name.starts_with("--"),
+        })
+    }
+
+    /// Consume component values up to (but excluding) `;` / block end.
+    fn skip_to_declaration_end(&mut self) {
+        loop {
+            match self.peek() {
+                None | Some(Token::Semicolon) => break,
+                Some(_) => self.skip_one_component_value(),
+            }
+        }
+    }
+
+    // ---- component values and raw text -------------------------------
+
+    /// Consume exactly one component value (token or balanced block).
+    fn skip_one_component_value(&mut self) {
+        match self.peek() {
+            Some(Token::LBrace | Token::LBracket | Token::LParen | Token::Function(_)) => {
+                let _ = self.consume_block_range();
+            }
+            Some(_) => {
+                self.pos += 1;
+            }
+            None => {}
+        }
+    }
+
+    /// Consume a balanced block starting at the current open token
+    /// (`{`, `[`, `(` or function). Returns `(open_index, close_index)`
+    /// where `close_index` is the index of the closing token, or `None`
+    /// when the block was terminated by EOF. The interior of the block is
+    /// `open_index + 1 .. close_index.unwrap_or(tokens.len())`.
+    fn consume_block_range(&mut self) -> (usize, Option<usize>) {
+        let open = self.pos;
+        let close_kind = match self.tokens.get(self.pos).map(|t| &t.token) {
+            Some(Token::LBrace) => Token::RBrace,
+            Some(Token::LBracket) => Token::RBracket,
+            Some(Token::LParen | Token::Function(_)) => Token::RParen,
+            _ => return (open, None),
+        };
+        self.pos += 1;
+        loop {
+            match self.peek() {
+                None => {
+                    self.err_here("unexpected EOF inside a block");
+                    return (open, None);
+                }
+                Some(t) if std::mem::discriminant(t) == std::mem::discriminant(&close_kind) => {
+                    let close = self.pos;
+                    self.pos += 1;
+                    return (open, Some(close));
+                }
+                Some(Token::LBrace | Token::LBracket | Token::LParen | Token::Function(_)) => {
+                    let _ = self.consume_block_range();
+                }
+                Some(_) => {
+                    self.pos += 1;
+                }
+            }
+        }
+    }
+
+    /// Verbatim source text of the token range `[from, to)`, trimmed of
+    /// leading and trailing whitespace tokens; empty if none.
+    fn raw_text(&self, from: usize, to: usize) -> String {
+        let mut a = from;
+        let mut b = to;
+        while a < b && matches!(self.tokens[a].token, Token::Whitespace) {
+            a += 1;
+        }
+        while b > a && matches!(self.tokens[b - 1].token, Token::Whitespace) {
+            b -= 1;
+        }
+        if a >= b {
+            return String::new();
+        }
+        self.input[self.tokens[a].start..self.tokens[b - 1].end].to_string()
+    }
+
+    /// Verbatim source text of the token range `[from, to)` with no
+    /// trimming (used for raw at-rule blocks, braces included).
+    fn raw_slice(&self, from: usize, to: usize) -> String {
+        if from >= to {
+            return String::new();
+        }
+        self.input[self.tokens[from].start..self.tokens[to - 1].end].to_string()
+    }
+}
+
+/// Strip a trailing `!important` from the value tokens.
+///
+/// Returns the exclusive end index of the value tokens and the flag.
+/// Optional whitespace is allowed around `!` and before `important`.
+fn strip_important(range: &[SpannedToken]) -> (usize, bool) {
+    let mut end = range.len();
+    while end > 0 && matches!(range[end - 1].token, Token::Whitespace) {
+        end -= 1;
+    }
+    if end > 0 {
+        if let Token::Ident(name) = &range[end - 1].token {
+            if name.eq_ignore_ascii_case("important") {
+                let mut j = end - 1;
+                while j > 0 && matches!(range[j - 1].token, Token::Whitespace) {
+                    j -= 1;
+                }
+                if j > 0 && matches!(range[j - 1].token, Token::Delim('!')) {
+                    return (j - 1, true);
+                }
+            }
+        }
+    }
+    (end, false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stylesheet::AtRuleBlock;
+
+    fn parse(css: &str) -> ParsedStylesheet {
+        parse_stylesheet(css)
+    }
+
+    #[test]
+    fn empty_stylesheet() {
+        let r = parse("");
+        assert!(r.stylesheet.rules.is_empty());
+        assert!(r.errors.is_empty());
+    }
+
+    #[test]
+    fn simple_rule_with_declarations() {
+        let r = parse("a { color: red; margin: 0 }");
+        assert_eq!(r.errors.len(), 0);
+        assert_eq!(r.stylesheet.rules.len(), 1);
+        match &r.stylesheet.rules[0] {
+            Rule::Qualified(q) => {
+                assert_eq!(q.selector_list.to_css(), "a");
+                assert_eq!(q.declarations.len(), 2);
+                assert_eq!(q.declarations[0].name, "color");
+                assert_eq!(q.declarations[0].value_raw, "red");
+                assert_eq!(q.declarations[1].name, "margin");
+            }
+            _ => panic!("expected qualified rule"),
+        }
+    }
+
+    #[test]
+    fn nested_media_block() {
+        let r = parse("@media screen { a { color: red } b { margin: 0 } }");
+        assert_eq!(r.errors.len(), 0);
+        match &r.stylesheet.rules[0] {
+            Rule::At(at) => {
+                assert_eq!(at.name, "media");
+                assert_eq!(at.prelude, "screen");
+                match &at.block {
+                    AtRuleBlock::Rules(rules) => assert_eq!(rules.len(), 2),
+                    other => panic!("expected nested rules, got {:?}", other),
+                }
+            }
+            _ => panic!("expected at-rule"),
+        }
+    }
+
+    #[test]
+    fn at_import_and_charset() {
+        let r = parse("@charset \"utf-8\";\n@import url(\"x.css\");");
+        assert_eq!(r.stylesheet.rules.len(), 2);
+        match &r.stylesheet.rules[0] {
+            Rule::At(at) => {
+                assert_eq!(at.name, "charset");
+                assert_eq!(at.prelude, "\"utf-8\"");
+                assert_eq!(at.block, AtRuleBlock::None);
+            }
+            _ => panic!(),
+        }
+        match &r.stylesheet.rules[1] {
+            Rule::At(at) => {
+                assert_eq!(at.name, "import");
+                assert_eq!(at.prelude, "url(\"x.css\")");
+            }
+            _ => panic!(),
+        }
+    }
+
+    #[test]
+    fn raw_at_rule_block() {
+        let r = parse("@font-face { src: url(x) }");
+        match &r.stylesheet.rules[0] {
+            Rule::At(at) => {
+                assert_eq!(at.name, "font-face");
+                assert_eq!(at.block, AtRuleBlock::Raw("{ src: url(x) }".into()));
+            }
+            _ => panic!(),
+        }
+    }
+
+    #[test]
+    fn garbage_declaration_dropped_valid_kept() {
+        let r = parse("a { color red; margin: 0; : red; --ok: 1px }");
+        match &r.stylesheet.rules[0] {
+            Rule::Qualified(q) => {
+                let names: Vec<&str> = q.declarations.iter().map(|d| d.name.as_str()).collect();
+                assert_eq!(names, vec!["margin", "--ok"]);
+            }
+            _ => panic!(),
+        }
+        assert!(
+            r.errors.len() >= 2,
+            "expected errors for dropped declarations"
+        );
+    }
+
+    #[test]
+    fn custom_property_raw_preserved() {
+        let r = parse("a { --x: 1px /*c*/ solid; color: red }");
+        match &r.stylesheet.rules[0] {
+            Rule::Qualified(q) => {
+                assert!(q.declarations[0].is_custom_property);
+                assert_eq!(q.declarations[0].value_raw, "1px /*c*/ solid");
+                assert_eq!(q.declarations[1].value_raw, "red");
+            }
+            _ => panic!(),
+        }
+    }
+
+    #[test]
+    fn important_detection() {
+        let r = parse("a { color: red !important; margin: 0; font: x ! important }");
+        match &r.stylesheet.rules[0] {
+            Rule::Qualified(q) => {
+                assert!(q.declarations[0].important);
+                assert_eq!(q.declarations[0].value_raw, "red");
+                assert!(!q.declarations[1].important);
+                assert!(q.declarations[2].important);
+                assert_eq!(q.declarations[2].value_raw, "x");
+            }
+            _ => panic!(),
+        }
+    }
+
+    #[test]
+    fn bad_string_declaration_dropped() {
+        let r = parse("a { color: red; content: \"x\ny\" }");
+        match &r.stylesheet.rules[0] {
+            Rule::Qualified(q) => {
+                let names: Vec<&str> = q.declarations.iter().map(|d| d.name.as_str()).collect();
+                assert_eq!(names, vec!["color"]);
+            }
+            _ => panic!(),
+        }
+        assert!(!r.errors.is_empty());
+    }
+
+    #[test]
+    fn invalid_selector_drops_rule() {
+        let r = parse("a { color: red }\nfoo. { color: blue }");
+        assert_eq!(r.stylesheet.rules.len(), 1);
+        assert!(!r.errors.is_empty());
+    }
+
+    #[test]
+    fn unterminated_block_at_eof_keeps_declarations() {
+        let r = parse("a { color: red");
+        assert_eq!(r.errors.len(), 1);
+        match &r.stylesheet.rules[0] {
+            Rule::Qualified(q) => {
+                assert_eq!(q.declarations.len(), 1);
+                assert_eq!(q.declarations[0].name, "color");
+            }
+            _ => panic!(),
+        }
+    }
+
+    #[test]
+    fn at_rule_in_declaration_block_dropped_with_error() {
+        let r = parse("a { color: red; @media x { } margin: 0 }");
+        assert!(!r.errors.is_empty());
+        match &r.stylesheet.rules[0] {
+            Rule::Qualified(q) => {
+                let names: Vec<&str> = q.declarations.iter().map(|d| d.name.as_str()).collect();
+                assert_eq!(names, vec!["color", "margin"]);
+            }
+            _ => panic!(),
+        }
+    }
+
+    fn assert_fixed_point(css: &str) {
+        let r1 = parse(css);
+        let s1 = r1.stylesheet.to_css();
+        let r2 = parse(&s1);
+        let s2 = r2.stylesheet.to_css();
+        assert_eq!(s1, s2, "fixed point failed for {:?}", css);
+        assert!(
+            r2.errors.is_empty(),
+            "re-serialization produced errors for {:?}: {:?}",
+            css,
+            r2.errors
+        );
+    }
+
+    #[test]
+    fn serialization_fixed_point() {
+        assert_fixed_point("a { color: red }");
+        assert_fixed_point("a:hover .b > c, d { --x: 1px /*c*/ 2px !important; margin: 0 }");
+        assert_fixed_point(
+            "@media screen and (min-width: 100px) { a { color: red } b { margin: 0 } }",
+        );
+        assert_fixed_point("@import url(\"x.css\");");
+        assert_fixed_point("@font-face { src: url(x) }");
+        assert_fixed_point(".\\31 23 { color: red }");
+        assert_fixed_point("li:nth-child(2n-3 of .x) { color: red }");
+        assert_fixed_point("");
+    }
+
+    #[test]
+    fn serialization_output_shape() {
+        let r = parse("a{color:red}");
+        assert_eq!(r.stylesheet.to_css(), "a { color: red }");
+        let r = parse("@media x{a{color:red}}");
+        assert_eq!(r.stylesheet.to_css(), "@media x { a { color: red } }");
+    }
+}

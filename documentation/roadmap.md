@@ -1,0 +1,190 @@
+# Roadmap — Phases 1–11
+
+Status labels: *Implemented and tested*, *Implemented but not fully tested*,
+*Partially implemented*, *Planned*, *Blocked* (legend in
+[status.md](status.md)). Phases are audited milestones: a phase is done only
+when its "definition of done" items in
+[feasibility-report.md §4](feasibility-report.md) hold. No dates are promised;
+completion is gated on audits, not calendars. No performance numbers appear
+here — see [dependencies.md](dependencies.md) and the `gudea bench` harness for
+how measurement works.
+
+Related documents: [architecture.md](architecture.md),
+[status.md](status.md), [feasibility-report.md](feasibility-report.md),
+[security.md](security.md).
+
+---
+
+## Phase overview
+
+| Phase | Name | Status today |
+| --- | --- | --- |
+| 1 | Foundation | **Implemented and tested** (this milestone's scope) |
+| 2 | HTML/DOM | **Partially implemented** (in progress) |
+| 3 | CSS/layout | **Partially implemented** (CSS parsing foundation in progress; layout **Planned**) |
+| 4 | Rendering | **Planned** |
+| 5 | JavaScript | **Planned** |
+| 6 | Networking | **Planned** |
+| 7 | Browser application | **Planned** (CLI front end exists as an early deliverable) |
+| 8 | Security/privacy | **Planned** |
+| 9 | Advanced features | **Planned** |
+| 10 | Compatibility/optimization | **Planned** |
+| 11 | Release | **Planned** |
+
+---
+
+## Phase 1 — Foundation
+**Status: Implemented and tested** (for this milestone's scope).
+
+Deliverables:
+- Cargo workspace with strict crate boundaries and dependency-direction rules
+  ([ADR 0001](adr/0001-workspace-layout.md)) — done.
+- `gudea-dom`: arena-based DOM (`Document`/`Node`/`NodeId`/`NodeData`/
+  `Attribute`/`DomError`/`DomWalk`), tree mutation with cycle rejection,
+  attributes (ASCII case-insensitive), `text_content`, pre-order walk, HTML
+  serialization (void + raw-text elements, escaping per the HTML fragment
+  serialization algorithm) — done, **22 unit tests passing** (verified).
+- Engineering documentation suite (this directory) and MIT licensing — done.
+- Toolchain policy: edition 2021, `rust-version = "1.74"`, std-only first-party
+  code ([ADR 0004](adr/0004-std-only-first-party.md)) — done.
+
+## Phase 2 — HTML/DOM
+**Status: Partially implemented** (milestone in progress).
+
+Deliverables:
+- `gudea-html` tokenizer: WHATWG tokenization subset — data, tags, attributes
+  (all quoting styles), comments, doctypes, character references (common named
+  + numeric), RAWTEXT/RCDATA special-text modes, error recovery —
+  **Partially implemented** (documented subset; milestone in progress).
+- `gudea-html` tree builder: implied `html`/`head`/`body`, void elements,
+  raw-text elements (`script`/`style`/`textarea`/`title`), implied end tags
+  (`p`/`li`/`dt`/`dd`/`option`/`optgroup`/`tr`/`td`/`th`/`thead`/`tbody`/
+  `tfoot`, …), comments, doctype, attribute fixups, end-tag recovery —
+  **Partially implemented** (documented subset; milestone in progress).
+- Explicitly deferred: adoption agency algorithm, SVG/MathML foreign content,
+  foster parenting, `frameset`, `template`, fragment parsing, incremental
+  parsing — **Planned** (later iterations of this phase).
+- DOM growth (live collections, events, mutation observers) — **Planned**.
+
+## Phase 3 — CSS/layout
+**Status: Partially implemented** (CSS parsing foundation in progress; rest
+Planned).
+
+Deliverables:
+- `gudea-css` parsing foundation: CSS Syntax L3 tokenizer subset, stylesheet/
+  rule/declaration parser with error recovery, selector AST (type/class/id/
+  universal/attribute/combinators/basic pseudo-classes), specificity,
+  serialization round-trip — **Partially implemented** (parsing foundation;
+  milestone in progress).
+- Selector matching against the DOM, cascade, computed styles, inheritance —
+  **Planned** (`gudea-engine` integration layer).
+- Media-query evaluation, animations/transitions — **Planned**.
+- `gudea-layout`: block and inline formatting, text line breaking, positioned
+  boxes, flexbox, grid — **Planned** (in that order; each with layout tests
+  before the next).
+
+## Phase 4 — Rendering
+**Status: Planned**.
+
+Deliverables:
+- `gudea-renderer`: display lists from layout, text rasterization, image
+  drawing, compositing.
+- GPU back ends via approved infrastructure (`wgpu`, `winit` —
+  [dependencies.md](dependencies.md) §3); display-list architecture keeps
+  layout independent of back end.
+- Frame scheduling and damage tracking; correctness tests before performance
+  work. Any speed claims remain "not yet measured" until harnesses exist.
+
+## Phase 5 — JavaScript
+**Status: Planned**.
+
+Deliverables:
+- `gudea-javascript`: tokenizer, parser (ESTree-style AST), interpreter,
+  garbage collector, closures/prototypes/full ES object model, modules.
+- Correctness first (test262-driven growth), interpreter before any JIT.
+- `gudea-webapi` begins here: JS ↔ DOM bindings, timers, basic events.
+
+## Phase 6 — Networking
+**Status: Planned**.
+
+Deliverables:
+- `gudea-network`: HTTP/1.1, then HTTP/2, then HTTP/3; TLS via audited
+  infrastructure (`rustls`); DNS; cookies (RFC 6265); cache semantics.
+- Fetch/XHR/WebSocket in `gudea-webapi`; Workers.
+- HTTPS-first upgrade policy hooks for Phase 8.
+
+## Phase 7 — Browser application
+**Status: Planned** (early deliverable exists: the `gudea` CLI with
+`parse`/`tokens`/`bench`, **Implemented but not fully tested**).
+
+Deliverables:
+- `gudea-ui`: native desktop UI (window, tabs, address bar, navigation,
+  settings) on `gudea-platform`.
+- `gudea-tabs`: session/tab model; workspaces; command palette.
+- Downloads manager (`gudea-downloads`); PDF viewer; reader mode.
+- The CLI remains as a debugging front end; the engine crates do not change.
+
+## Phase 8 — Security/privacy
+**Status: Planned**.
+
+Deliverables:
+- Multi-process model: browser process, site-isolated renderer processes, GPU
+  process, network service, with typed secure IPC
+  ([architecture.md §4](architecture.md)).
+- Per-OS sandboxing (Windows 10/11, Linux, macOS) via OS primitives in Rust
+  (`gudea-platform`, `gudea-security`).
+- `gudea-privacy`: Privacy Shield (ad/tracker blocking, fingerprinting
+  defense, HTTPS-first), Privacy Capsules.
+- Secure storage (password manager, cookies, OS keychain integration),
+  certificate validation policy, signed update verification
+  ([security.md](security.md)).
+
+## Phase 9 — Advanced features
+**Status: Planned**.
+
+Deliverables:
+- Extensions platform (`gudea-extensions`) with a permissioned API surface.
+- Sync (`gudea-sync`, end-to-end encrypted), devtools (`gudea-devtools`).
+- Performance core: tab suspension, resource dashboards (Smart Memory,
+  Resource Intelligence — [status.md](status.md)).
+- GUDEA Intelligence (on-device assistance features), Command Center,
+  Site Inspector.
+
+## Phase 10 — Compatibility/optimization
+**Status: Planned**.
+
+Deliverables:
+- Conformance runs: W3C Web Platform Tests, WHATWG HTML tests, CSS test
+  suites, test262; results recorded in [status.md](status.md) per feature.
+- Fuzzing of parsers (HTML/CSS/JS), robustness hardening.
+- Performance work strictly measurement-driven (`gudea bench` and successor
+  harnesses); claims published only with reproducible methodology.
+
+## Phase 11 — Release
+**Status: Planned**.
+
+Deliverables:
+- Security review and external audit of the sandbox and network stack before
+  any "secure" claim ([security.md](security.md)).
+- Signed updates with verified provenance; reproducible release builds where
+  achievable.
+- Installers for Windows 10/11, Linux, macOS; licensing and notices (MIT —
+  [ADR 0005](adr/0005-mit-license.md)).
+- Honest release notes: measured facts only.
+
+---
+
+## Dependency between phases
+
+```text
+1 Foundation ──► 2 HTML/DOM ──► 3 CSS/layout ──► 4 Rendering ──► 7 Browser application
+                     │                │                │                    │
+                     ▼                ▼                ▼                    ▼
+                 5 JavaScript ◄── 6 Networking   8 Security/privacy ──► 9 Advanced features
+                                                             │
+                                                             ▼
+                                             10 Compatibility/optimization ──► 11 Release
+```
+
+Phases 5 and 6 can proceed in parallel after Phase 2; Phase 8 requires the
+process model from Phase 7 and feeds the audit gate of Phase 11.

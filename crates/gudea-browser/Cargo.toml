@@ -1,0 +1,15 @@
+[package]
+name = "gudea-browser"
+description = "GUDEA Browser — the application shell. Today a CLI front end for the engine; the desktop UI lands in Phase 7."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "gudea"
+path = "src/main.rs"
+
+[dependencies]
+gudea-dom = { path = "../gudea-dom" }
+gudea-html = { path = "../gudea-html" }

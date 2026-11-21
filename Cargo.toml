@@ -1,0 +1,32 @@
+# GUDEA Browser — Rust workspace
+#
+# GUDEA is an independently engineered web browser. Every first-party
+# component is implemented in Rust in this workspace. No embedded browser
+# engine (Chromium, Gecko, Servo, WebKit, WebView, CEF, Electron) is used.
+
+[workspace]
+resolver = "2"
+members = [
+    "crates/gudea-dom",
+    "crates/gudea-html",
+    "crates/gudea-css",
+    "crates/gudea-engine",
+    "crates/gudea-layout",
+    "crates/gudea-renderer",
+    "crates/gudea-javascript",
+    "crates/gudea-network",
+    "crates/gudea-privacy",
+    "crates/gudea-storage",
+    "crates/gudea-browser",
+    "crates/gudea-tests",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+rust-version = "1.74"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

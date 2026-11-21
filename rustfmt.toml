@@ -1,0 +1,5 @@
+# rustfmt.toml — conservative, stable rustfmt options for GUDEA.
+# Only stable options belong here (CI runs `cargo fmt --check`).
+
+max_width = 100
+edition = "2021"

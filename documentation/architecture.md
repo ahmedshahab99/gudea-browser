@@ -1,0 +1,326 @@
+# System Architecture
+
+Status of this document: describes the real code of the current milestone and
+the planned architecture of later phases. Every item carries a status label:
+*Implemented and tested*, *Implemented but not fully tested*, *Partially
+implemented*, *Planned*, or *Blocked* (legend in
+[status.md](status.md)). Nothing planned is described as existing.
+
+Related documents: [feasibility-report.md](feasibility-report.md),
+[roadmap.md](roadmap.md), [dependencies.md](dependencies.md),
+[security.md](security.md), [ADR 0001](adr/0001-workspace-layout.md),
+[ADR 0002](adr/0002-arena-dom.md).
+
+---
+
+## 1. Crate map
+
+### 1.1 Crates in this workspace today
+
+| Crate | Responsibility | Status |
+| --- | --- | --- |
+| `gudea-dom` | Arena-based DOM: `Document`, `Node`, `NodeId`, `NodeData`, `Attribute`, `DomError`, `DomWalk`; tree mutation with cycle rejection; attribute handling (ASCII case-insensitive); `text_content`; pre-order walk; HTML serialization (void + raw-text elements, escaping per the HTML fragment serialization algorithm) | **Implemented and tested** (22 unit tests) |
+| `gudea-html` | WHATWG HTML tokenizer and tree-building parser producing `gudea_dom::Document`; frozen token contract (`token.rs`); `tokenize()` convenience; `parse()` entry point | **Partially implemented** (documented subset; milestone in progress) |
+| `gudea-css` | CSS tokenizer/parser (CSS Syntax L3 subset), stylesheet/rule/declaration parsing with error recovery, selector AST, specificity, serialization round-trip | **Partially implemented** (parsing foundation; milestone in progress) |
+| `gudea-browser` | CLI binary `gudea` (`parse`, `tokens`, `bench`, `--version`) — the first executable front end | **Implemented but not fully tested** |
+
+### 1.2 Planned crates (not yet created)
+
+| Crate | Responsibility | Status |
+| --- | --- | --- |
+| `gudea-layout` | Formatting contexts (block, inline, flex, grid, positioning), box tree, text line breaking | **Planned** |
+| `gudea-renderer` | Display lists, text and image rasterization, compositing, GPU back ends | **Planned** |
+| `gudea-javascript` | JS tokenizer/parser/interpreter, garbage collector, modules | **Planned** |
+| `gudea-webapi` | DOM/Web API bindings: Fetch, XHR, WebSocket, Workers, timers, storage, IndexedDB, Canvas, … | **Planned** |
+| `gudea-network` | HTTP/1.1, HTTP/2, HTTP/3, TLS, DNS, cookies, cache | **Planned** |
+| `gudea-security` | Site isolation, sandboxing, secure IPC, certificate policy | **Planned** |
+| `gudea-privacy` | Privacy Shield, Privacy Capsules, fingerprinting defense | **Planned** |
+| `gudea-storage` | Profile storage, password manager, secure storage | **Planned** |
+| `gudea-tabs` / `gudea-downloads` / `gudea-extensions` / `gudea-sync` / `gudea-devtools` | Browser features | **Planned** |
+| `gudea-platform` | OS integration: windows, fonts, input, accessibility, sandbox primitives | **Planned** |
+| `gudea-ui` | Native desktop UI (tabs, workspaces, command palette, …) | **Planned** |
+| `gudea-engine` | Style/integration layer: cascade, computed styles, style resolution glue | **Planned** |
+
+### 1.3 Dependency-direction rules
+
+These rules are enforced by review (see [ADR 0001](adr/0001-workspace-layout.md)):
+
+1. **Dependencies point "downward" only:** `gudea-browser` (and later
+   `gudea-ui`) → integration/feature crates → engine crates → `gudea-dom`.
+   No engine crate depends on an application crate.
+2. **`gudea-dom` depends on nothing** (std only). It is the leaf of the graph.
+3. **`gudea-html` may depend on `gudea-dom` only.** The tokenizer does not know
+   the DOM; the tree builder writes into it. `gudea-dom` never depends on
+   `gudea-html`.
+4. **`gudea-css` depends on nothing** in this milestone. When selector matching
+   lands, the *matching* code may take DOM types as input, but `gudea-dom` must
+   not depend on `gudea-css`; the style/integration layer (`gudea-engine`)
+   mediates between DOM and CSS.
+5. **The JavaScript engine (`gudea-javascript`) must not depend on the DOM.**
+   DOM/Web API bindings live in `gudea-webapi`, which may depend on both. This
+   keeps the JS engine independently testable (e.g. against test262).
+6. **Cross-subsystem coupling goes through the integration layer**
+   (`gudea-engine`) or explicit data contracts (tokens, display lists), never
+   through ad-hoc reverse dependencies.
+7. **First-party code is std-only** for this milestone; approved infrastructure
+   crates follow [dependencies.md](dependencies.md).
+
+## 2. Data flow
+
+### 2.1 Implemented data flow today
+
+```text
+HTML source text (&str)
+    │
+    ▼
+gudea_html::Tokenizer ──── recoverable TokenizeError list ──► stderr / caller
+    │  Token stream (Token::Doctype | StartTag | EndTag | Comment |
+    │               Character | EndOfFile — frozen contract in token.rs)
+    ▼
+gudea_html::tree_builder::parse ── recoverable ParseError list ─► stderr / caller
+    │
+    ▼
+gudea_dom::Document  (arena of Node, addressed by NodeId)
+    │
+    ├─► walk()            pre-order traversal (DomWalk iterator)
+    ├─► text_content()    concatenated descendant text
+    └─► serialize() / serialize_pretty()   HTML serialization
+```
+
+The `gudea` CLI drives exactly this pipeline: `tokens` prints the token
+stream, `parse` prints the serialized tree, and `bench` times `parse()` with
+real measurements on the running machine.
+
+### 2.2 Planned full data flow (later phases)
+
+```text
+network bytes ─► gudea-network (HTTP, TLS, cache) ─► HTML bytes ─► tokenizer ─► tree builder ─► DOM ─┐
+CSS bytes ─────────────────────────────► gudea-css parse ─► stylesheet ─► cascade / computed style ─┤
+                                                                                                     ▼
+JS source ─► gudea-javascript ◄──gudea-webapi──► DOM/Web APIs ─────────────► gudea-layout (box tree)
+                                                                                     │
+                                                                             display list
+                                                                                     ▼
+                                                                     gudea-renderer (raster / GPU composite)
+                                                                                     ▼
+                                                                          screen (via gudea-platform)
+```
+
+- **Network → HTML:** `gudea-network` fetches bytes (HTTP/1.1 → HTTP/2 →
+  HTTP/3; TLS via audited infrastructure). Decoded text feeds the tokenizer.
+  **Planned.**
+- **CSS → layout:** parsed stylesheets feed the cascade and computed-style
+  machinery in `gudea-engine`; computed styles attach to the box tree that
+  `gudea-layout` builds from the DOM. **Planned.**
+- **JS ↔ DOM/Web APIs:** `gudea-javascript` executes scripts;
+  `gudea-webapi` binds DOM nodes, Fetch/XHR, timers, storage, and Canvas to
+  the JS realm. **Planned.**
+- **Layout → screen:** layout emits display lists; `gudea-renderer` turns them
+  into draw commands and composites via GPU back ends through
+  `gudea-platform`. **Planned.**
+- **Privacy Shield:** `gudea-privacy` intercepts request policy (blocklists,
+  HTTPS-first, fingerprinting defense) at the `gudea-network` boundary.
+  **Planned.**
+- **Storage:** `gudea-storage` owns cookies cache, profile data, and secure
+  storage; consulted by `gudea-network` and `gudea-webapi`. **Planned.**
+- **Tabs/UI:** `gudea-tabs`/`gudea-ui` orchestrate sessions and present the
+  browser process surface. **Planned.**
+
+## 3. Diagrams
+
+### 3.1 Mermaid — engine crate dependency direction (current + planned)
+
+```mermaid
+graph TD
+    subgraph app [Application layer]
+        UI[gudea-ui — native UI, Planned]
+        BR[gudea-browser — CLI, Implemented but not fully tested]
+        TABS[gudea-tabs / downloads / extensions / sync / devtools, Planned]
+    end
+
+    subgraph integration [Integration layer]
+        ENG[gudea-engine — style/integration, Planned]
+        WAPI[gudea-webapi — Web API bindings, Planned]
+    end
+
+    subgraph engine [Engine layer]
+        LAY[gudea-layout, Planned]
+        REN[gudea-renderer, Planned]
+        JS[gudea-javascript, Planned]
+        NET[gudea-network, Planned]
+        PRIV[gudea-privacy, Planned]
+        SEC[gudea-security, Planned]
+        STOR[gudea-storage, Planned]
+        PLAT[gudea-platform, Planned]
+    end
+
+    subgraph core [Core parsing, today]
+        CSS[gudea-css — Partially implemented]
+        HTML[gudea-html — Partially implemented]
+        DOM[gudea-dom — Implemented and tested]
+    end
+
+    BR --> HTML
+    BR --> DOM
+    UI --> ENG
+    UI --> TABS
+    TABS --> WAPI
+    ENG --> CSS
+    ENG --> DOM
+    WAPI --> JS
+    WAPI --> DOM
+    WAPI --> NET
+    LAY --> ENG
+    REN --> LAY
+    REN --> PLAT
+    HTML --> DOM
+    NET --> PRIV
+    SEC --> PLAT
+    STOR --> SEC
+```
+
+Arrows mean "depends on / uses". `gudea-dom` sits at the bottom and depends on
+nothing.
+
+### 3.2 ASCII fallback — dependency direction
+
+```text
+        ┌──────────────────────────── application ────────────────────────────┐
+        │   gudea-ui (Planned)      gudea-browser (Impl. not fully tested)    │
+        │   gudea-tabs / downloads / extensions / sync / devtools (Planned)   │
+        └───────────────┬──────────────────────────────┬──────────────────────┘
+                        │                              │
+                        ▼                              ▼
+        ┌───────────────────────────┐        ┌──────────────────────────────┐
+        │ gudea-engine  (Planned)   │        │                              │
+        │  style / integration      │        │                              │
+        └───────┬───────────┬───────┘        │                              │
+                │           │                │                              │
+                ▼           ▼                ▼                              │
+        ┌────────────┐ ┌──────────┐   ┌──────────────┐                      │
+        │ gudea-css  │ │ gudea-   │   │ gudea-html   │                      │
+        │ (Partial)  │ │ webapi   │   │ (Partial)    │                      │
+        └────────────┘ │ (Planned)│   └──────┬───────┘                      │
+                       └────┬─────┘          │                              │
+                            │                │                              │
+                            ▼                ▼                              │
+                       ┌─────────┐      ┌──────────┐   gudea-layout (P)     │
+                       │ gudea-  │      │ gudea-   │   gudea-renderer (P)   │
+                       │ javascr │      │ dom      │   gudea-network (P)    │
+                       │ (P)     │      │ (Impl.   │   gudea-security (P)   │
+                       └─────────┘      │ & tested)│   gudea-privacy (P)    │
+                                        └──────────┘   gudea-storage (P)    │
+                                                       gudea-platform (P)   │
+                                                                            ▼
+```
+
+### 3.3 Mermaid — planned pipeline data flow
+
+```mermaid
+flowchart LR
+    NET[gudea-network<br/>HTTP/TLS/DNS/cookies/cache<br/>Planned] --> BYTES[HTML bytes]
+    BYTES --> TOK[gudea-html tokenizer<br/>Partially implemented]
+    TOK --> TB[tree builder<br/>Partially implemented]
+    TB --> DOM[(gudea-dom<br/>Implemented and tested)]
+    CSSB[CSS bytes] --> CSSP[gudea-css parser<br/>Partially implemented]
+    CSSP --> SS[stylesheet]
+    SS --> CASC[cascade / computed style<br/>gudea-engine — Planned]
+    DOM --> CASC
+    CASC --> LAY[gudea-layout<br/>Planned]
+    LAY --> DL[display list]
+    DL --> REN[gudea-renderer<br/>Planned]
+    REN --> SCREEN[screen via gudea-platform<br/>Planned]
+    JS[gudea-javascript<br/>Planned] <--> WAPI[gudea-webapi<br/>Planned]
+    WAPI <--> DOM
+    PRIV[gudea-privacy / Privacy Shield<br/>Planned] -.-> NET
+```
+
+### 3.4 ASCII fallback — planned pipeline data flow
+
+```text
+ network bytes ─► [gudea-network: HTTP/TLS/DNS/cookies/cache]   (Planned)
+        │
+        ▼
+ HTML bytes ─► [tokenizer] ─► [tree builder] ─► [(gudea-dom arena)]  (Partially impl. / Impl. and tested)
+                                                       │
+ CSS bytes ─► [gudea-css parse] ─► [stylesheet]        │           (Partially impl.)
+                                     │                │
+                                     ▼                ▼
+                          [cascade / computed style ─ gudea-engine]  (Planned)
+                                     │
+                                     ▼
+                          [gudea-layout : box tree + formatting]     (Planned)
+                                     │
+                                     ▼  display list
+                          [gudea-renderer : raster / GPU composite]  (Planned)
+                                     │
+                                     ▼
+                          [gudea-platform : window / surface]        (Planned)
+
+ [gudea-javascript] ◄──► [gudea-webapi] ◄──► DOM / Fetch / timers / storage   (Planned)
+ [gudea-privacy : Privacy Shield] ──► request policy at the network boundary  (Planned)
+```
+
+## 4. Planned multi-process model
+
+**Planned.** No multi-process code exists today; the current milestone is a
+single-process CLI. The target architecture follows the proven principle that
+web content must not run in the same trust domain as the browser itself:
+
+| Process | Contents | Trust level |
+| --- | --- | --- |
+| Browser process | UI, tabs, session management, downloads, extensions management, permissions prompts | Trusted |
+| Renderer / content processes | One per site (site isolation): HTML/DOM/CSS/layout/JS per page | Untrusted, sandboxed |
+| GPU process | Compositing and rasterization through driver code | Semi-trusted, sandboxed (drivers are a real attack surface) |
+| Network service | Sockets, TLS, DNS, cache, cookies policy | Semi-trusted, sandboxed |
+
+Design points:
+
+- **Site isolation:** each content process hosts exactly one site
+  (scheme + eTLD+1); cross-site navigation gets a different process. This
+  bounds the damage of a renderer compromise (see [security.md](security.md)).
+- **Secure IPC:** all inter-process messages cross a typed, validated,
+  capability-checked channel. Renderers receive *capabilities* (e.g. "this
+  session may talk to this network endpoint") rather than ambient authority.
+  Message schemas are deny-by-default: unknown message types are rejected.
+- **No direct filesystem or GPU driver access from content processes.** Files
+  go through the browser process (downloads, storage); GPU work goes through
+  the GPU process.
+- **Planned status:** the multi-process split is a Phase 8 deliverable
+  ([roadmap.md](roadmap.md)); until it lands, the engine runs in-process and
+  the sandbox claims in [security.md](security.md) remain *Planned*.
+
+## 5. Threading model
+
+**Planned** (current milestone: single-threaded CLI; `gudea-dom` is plain
+`&mut`/`&` data with no internal locking — see [ADR 0002](adr/0002-arena-dom.md)).
+
+Planned rules per process:
+
+| Thread | Role |
+| --- | --- |
+| Main / UI thread | Native event loop (`gudea-ui`), input, browser-process logic |
+| Script threads (one per content process or agent cluster) | JS execution + DOM mutation; DOM is *not* shared across threads — no data races by construction |
+| Layout thread | Style resolution and layout, consuming immutable DOM snapshots or single-owner mutation queues |
+| Renderer / compositor thread | Display-list rasterization and frame scheduling; talks to the GPU process |
+| Network threads | Async I/O for sockets/DNS in the network service |
+| Worker threads | Web Workers and parallelizable engine work (image decode, font loading) |
+
+Cross-thread communication is message passing (channels), never shared mutable
+DOM state. The choice between "std threads + own executor" and a third-party
+async runtime for the network service is recorded in
+[dependencies.md](dependencies.md).
+
+## 6. Security boundaries
+
+Summarized here; full treatment in [security.md](security.md).
+
+1. **Process boundary** (planned): content processes are sandboxed per OS and
+   communicate only via the typed IPC described above.
+2. **Origin boundary** (planned): site isolation ensures same-process content
+   shares one origin.
+3. **Privilege boundary:** permission prompts and capability grants happen in
+   the browser process, visible to the user.
+4. **Memory boundary (today):** the arena DOM and zero `unsafe` first-party
+   code mean the current milestone has no memory-unsafety surface in first-party
+   code — measured count of `unsafe` occurrences in `crates/`: **0**.

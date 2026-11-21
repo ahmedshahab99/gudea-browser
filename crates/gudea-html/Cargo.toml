@@ -1,0 +1,10 @@
+[package]
+name = "gudea-html"
+description = "GUDEA HTML — independent HTML tokenizer and tree-building parser for the GUDEA browser engine."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+gudea-dom = { path = "../gudea-dom" }

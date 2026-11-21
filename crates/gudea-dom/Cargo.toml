@@ -1,0 +1,9 @@
+[package]
+name = "gudea-dom"
+description = "GUDEA DOM — independent DOM tree implementation for the GUDEA browser engine."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]

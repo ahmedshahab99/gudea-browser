@@ -1,0 +1,11 @@
+[package]
+name = "gudea-layout"
+description = "GUDEA Layout — box tree construction and layout algorithms (block, inline/text flow, positioning)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+gudea-dom = { path = "../gudea-dom" }
+gudea-engine = { path = "../gudea-engine" }

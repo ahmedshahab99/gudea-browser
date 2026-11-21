@@ -1,0 +1,43 @@
+# CI configuration for GUDEA.
+#
+# NOTE (honest status): this workflow is provided for use when the repository
+# is hosted on GitHub. It has NOT been run anywhere yet — no GitHub remote is
+# configured and no CI run has ever happened. Nothing in this file should be
+# read as a claim that CI passes. The same commands are run locally via the
+# scripts in scripts/ (see scripts/README.md).
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-test-lint:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust (with rustfmt and clippy)
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - name: Build workspace
+        run: cargo build --workspace
+
+      - name: Test workspace
+        run: cargo test --workspace
+
+      # Clippy is run as a warning-only step: the workspace is under active
+      # development and lints must not block landing engine code. Tighten to
+      # `-D warnings` once the codebase is lint-clean.
+      - name: Clippy (advisory, warnings allowed)
+        run: cargo clippy --workspace --all-targets || true
+
+      - name: Check formatting
+        run: cargo fmt --check

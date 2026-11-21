@@ -1,0 +1,30 @@
+# GUDEA conformance allowlist — consciously accepted mismatches.
+#
+# POLICY
+# ------
+# The conformance harness (tests/conformance_runner.rs) extracts scenarios
+# from the corpus in conformance/scenarios/*.md and asserts that
+# gudea_html::parse -> Document::serialize equals the corpus' expected
+# serialization (the fixed point), and that the serialization is stable
+# under re-parsing.
+#
+# A real mismatch FAILS the suite with a precise message (file, scenario,
+# input, expected, actual). The ONLY way to keep a known mismatch from
+# failing the suite is to list it here, with a reason. An allowlisted
+# mismatch never fails the suite but is always printed in the test output
+# together with its reason — never silently ignored.
+#
+# ENTRY FORMAT (one entry per scenario; fields in any order; entries
+# separated by blank lines; '#' starts a comment line):
+#
+#   path: conformance/scenarios/<file>.md
+#   scenario: <exact "### " scenario heading text>
+#   reason: <why this mismatch is consciously accepted — required>
+#
+# Matching is tolerant of '/' vs '\' and ASCII case; `path` may be the
+# full workspace-relative path or a trailing path suffix. An entry missing
+# any of the three fields (or with an empty reason) is reported in the test
+# output and ignored, which means any corresponding mismatch fails loudly.
+#
+# STATUS: EMPTY — no mismatches were accepted when this file was created.
+# Every scenario in the corpus is expected to pass verbatim.

@@ -1,0 +1,11 @@
+[package]
+name = "gudea-tests"
+description = "GUDEA cross-crate integration tests: HTML fixtures, parse/serialize contracts, engine conformance-style checks."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+gudea-dom = { path = "../gudea-dom" }
+gudea-html = { path = "../gudea-html" }

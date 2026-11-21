@@ -1,0 +1,9 @@
+[package]
+name = "gudea-javascript"
+description = "GUDEA JavaScript — an independent ECMAScript engine: tokenizer, parser, AST, bytecode, interpreter, GC. No existing JS engine is used."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]

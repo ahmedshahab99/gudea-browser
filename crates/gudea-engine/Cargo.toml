@@ -1,0 +1,11 @@
+[package]
+name = "gudea-engine"
+description = "GUDEA Engine — style/cascade/computed-style layer integrating gudea-css with gudea-dom (the engine integration layer)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+gudea-dom = { path = "../gudea-dom" }
+gudea-css = { path = "../gudea-css" }

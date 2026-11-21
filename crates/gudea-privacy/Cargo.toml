@@ -1,0 +1,10 @@
+[package]
+name = "gudea-privacy"
+description = "GUDEA Privacy Shield — native ad/tracker blocking engine, request classification, fingerprinting defenses; enabled by default."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+gudea-network = { path = "../gudea-network" }

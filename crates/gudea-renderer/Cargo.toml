@@ -1,0 +1,12 @@
+[package]
+name = "gudea-renderer"
+description = "GUDEA Renderer — display lists, software rasterization, compositing groundwork (GPU back end per dependencies policy later)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+gudea-dom = { path = "../gudea-dom" }
+gudea-engine = { path = "../gudea-engine" }
+gudea-layout = { path = "../gudea-layout" }

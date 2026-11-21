@@ -1,0 +1,9 @@
+[package]
+name = "gudea-css"
+description = "GUDEA CSS — independent CSS tokenizer, parser, selectors, and cascade for the GUDEA browser engine."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]

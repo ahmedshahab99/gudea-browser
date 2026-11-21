@@ -1,0 +1,111 @@
+//! Display-list construction from a laid-out [`LayoutBox`] tree.
+//!
+//! The builder walks the tree in CSS painting order and emits
+//! [`DisplayCommand`]s:
+//!
+//! 1. **Background** — `background-color` filled over the box's border box
+//!    (`background-clip: border-box` is the only mode in the frozen style
+//!    contract); skipped when fully transparent.
+//! 2. **Border** — [`DisplayCommand::DrawBorder`] on the border box with the
+//!    box's resolved border widths. The frozen [`ComputedStyle`] carries no
+//!    `border-color`, so borders paint in `style.color` (CSS initial
+//!    `border-color` is `currentColor`); skipped when the widths are all
+//!    zero or the color is fully transparent.
+//! 3. **Clip** — boxes with `overflow != visible` recorded a clip rect
+//!    ([`LayoutBox::clip_rect`], their padding box). A
+//!    [`DisplayCommand::PushClip`] wraps the box's *content* (text runs and
+//!    descendants) with the matching [`DisplayCommand::PopClip`]; the box's
+//!    own background and border are painted unclipped, matching CSS (an
+//!    overflow clip clips content and descendants, not the clipping box's
+//!    own background/border).
+//! 4. **Text** — [`DisplayCommand::DrawText`] per placed text fragment of
+//!    `Text` and `Marker` boxes. gudea-layout duplicates fragments into
+//!    `lines[].fragments` (the inline formatting context container) and into
+//!    the `fragments` of ancestor inline boxes; painting from the leaf
+//!    `Text`/`Marker` boxes only guarantees exactly-once emission with the
+//!    right clip nesting.
+//! 5. **Children** — recursively, in document order. Sequential emission
+//!    gives z order: later siblings paint above earlier ones.
+//!
+//! **Implemented and tested** (see `src/tests/`): everything above.
+//! **Planned**: `z-index`/stacking contexts and positioned-element paint
+//! order (painting is tree order), per-line inline border boxes,
+//! backgrounds other than solid `background-color` (images, gradients),
+//! `visibility: hidden`, list-style decorations.
+//!
+//! [`ComputedStyle`]: gudea_engine::style::ComputedStyle
+
+use gudea_layout::{BoxKind, LayoutBox};
+
+use crate::display_list::{DisplayCommand, DisplayList};
+
+/// Builds [`DisplayList`]s from laid-out box trees.
+pub struct DisplayListBuilder;
+
+impl DisplayListBuilder {
+    /// Builds the display list for the subtree rooted at `root`, in paint
+    /// order.
+    pub fn build(root: &LayoutBox) -> DisplayList {
+        let mut list = DisplayList::new();
+        paint_box(root, &mut list);
+        list
+    }
+}
+
+/// Convenience wrapper around [`DisplayListBuilder::build`].
+pub fn build_display_list(root: &LayoutBox) -> DisplayList {
+    DisplayListBuilder::build(root)
+}
+
+/// Paints one box and its subtree: background, border, clipped content
+/// (text + children).
+fn paint_box(b: &LayoutBox, out: &mut DisplayList) {
+    // 1. Background over the border box (skipped when transparent).
+    let bg = b.style.background_color;
+    if bg.a > 0 {
+        out.push(DisplayCommand::FillRect {
+            rect: b.border_box,
+            color: bg,
+        });
+    }
+
+    // 2. Border on the border box, painted in currentColor (see module docs).
+    let widths = b.style.border_width;
+    let has_border =
+        widths.top > 0.0 || widths.right > 0.0 || widths.bottom > 0.0 || widths.left > 0.0;
+    if has_border && b.style.color.a > 0 {
+        out.push(DisplayCommand::DrawBorder {
+            rect: b.border_box,
+            widths,
+            color: b.style.color,
+        });
+    }
+
+    // 3. Overflow clip around content and descendants.
+    let clip = b.clip_rect;
+    if let Some(rect) = clip {
+        out.push(DisplayCommand::PushClip { rect });
+    }
+
+    // 4. Text runs of leaf text boxes (see module docs: exactly-once rule).
+    if matches!(b.kind, BoxKind::Text | BoxKind::Marker) {
+        for fragment in &b.fragments {
+            out.push(DisplayCommand::DrawText {
+                x: fragment.x,
+                y: fragment.y,
+                text: fragment.text.clone(),
+                font_size: fragment.font_size,
+                color: b.style.color,
+            });
+        }
+    }
+
+    // 5. Children in document order (later siblings paint above).
+    for child in &b.children {
+        paint_box(child, out);
+    }
+
+    if clip.is_some() {
+        out.push(DisplayCommand::PopClip);
+    }
+}

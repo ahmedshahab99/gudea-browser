@@ -1,0 +1,9 @@
+[package]
+name = "gudea-storage"
+description = "GUDEA Storage — durable profile storage: history, bookmarks, downloads, and a crash-safe key-value engine, std-only."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]

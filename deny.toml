@@ -1,0 +1,97 @@
+# deny.toml — cargo-deny dependency policy for GUDEA.
+#
+# Project rules enforced here:
+#   * No known-vulnerable or yanked crate may enter the dependency graph.
+#   * Only permissive / weakly-copyleft licenses (see [licenses]).
+#   * GUDEA must not embed, wrap, or ship an existing browser engine
+#     (Chromium, Gecko, Servo, WebKit, WebView/CEF/Electron-style wrappers).
+#     The [bans].deny list below makes that rule machine-enforced.
+#   * Dependencies may only come from crates.io; no git sources, no unknown
+#     registries.
+#
+# Run with: cargo deny check   (or: powershell -File scripts/audit.ps1)
+
+[graph]
+all-features = true
+no-default-features = false
+
+# ---------------------------------------------------------------------------
+# Advisories: RustSec vulnerability DB + yanked crates.
+# In config "version = 2" vulnerabilities are always denied; `yanked` is
+# explicitly denied here as required by project policy.
+# ---------------------------------------------------------------------------
+[advisories]
+version = 2
+yanked = "deny"
+ignore = []
+
+# ---------------------------------------------------------------------------
+# Licenses. MIT-licensed project (see ADR 0005); allow only permissive
+# licenses plus MPL-2.0, which is weak copyleft: acceptable when it only
+# appears in tooling/test dependencies, but flag it in review before any
+# first-party crate may depend on it at runtime.
+# ---------------------------------------------------------------------------
+[licenses]
+version = 2
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+    "BSL-1.0",
+    "0BSD",
+    "CC0-1.0",
+    "MPL-2.0", # weak copyleft — tooling OK, review before runtime use
+]
+
+# ---------------------------------------------------------------------------
+# Bans.
+# * duplicate crate versions are a warning, not a hard failure (warn first).
+# * Embedded-engine ban: GUDEA is an independently written engine. Crates
+#   that embed or wrap an existing browser engine are banned outright —
+#   including as transitive dependencies — regardless of their license.
+#   If one of these ever appears in the graph (even indirectly), remove the
+#   dependency; do not add an exception.
+# ---------------------------------------------------------------------------
+[bans]
+multiple-versions = "warn"
+wildcards = "allow"
+highlight = "all"
+
+deny = [
+    # Chromium embedders / bindings
+    { name = "chromium" },
+    { name = "cef" },
+    { name = "cef-sys" },
+    # Gecko (Firefox) embedders / bindings
+    { name = "gecko" },
+    { name = "gecko-sys" },
+    # Servo
+    { name = "servo" },
+    # WebKit / WebKitGTK embedders / bindings
+    { name = "webkit2gtk" },
+    { name = "webkit2gtk-sys" },
+    { name = "webkit2gtk-rs" },
+    # System WebView wrappers (WebView2 / webview)
+    { name = "webview" },
+    { name = "webview2" },
+    { name = "webview2-com" },
+    { name = "webview2-com-sys" },
+    # Tauri / Wry and friends: app frameworks built on the system WebView
+    { name = "tauri" },
+    { name = "tauri-runtime-wry" },
+    { name = "wry" },
+]
+
+# ---------------------------------------------------------------------------
+# Sources: crates.io only. Unknown registries and all git dependencies are
+# denied; vendored/path sources inside the workspace are fine.
+# ---------------------------------------------------------------------------
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

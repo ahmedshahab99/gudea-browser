@@ -1,0 +1,1289 @@
+//! Value model, property mapping and value parsing for the frozen property
+//! set of [`crate::style::ComputedStyle`].
+//!
+//! Declaration values are parsed from the verbatim raw value text stored by
+//! `gudea-css` (re-tokenized with the real `gudea-css` tokenizer, so CSS
+//! escapes and numeric syntax are handled by the same code the parser uses).
+//!
+//! # Coverage and status
+//!
+//! - Property name mapping (ASCII case-insensitive) for the frozen property
+//!   set — **Implemented and tested**.
+//! - Shorthands `margin`, `padding`, `border-width`, `border` (width
+//!   component only), `overflow` — **Implemented and tested**.
+//! - Lengths `px` / `em` / `rem`, unitless `0`, percentages —
+//!   **Implemented and tested**.
+//! - Colors: all 147 CSS Color 3 named colors plus `rebeccapurple`
+//!   (CSS Color 4), `transparent`, `currentcolor`, `#RGB`, `#RGBA`,
+//!   `#RRGGBB`, `#RRGGBBAA`, `rgb()`/`rgba()` with integer and percentage
+//!   components (comma syntax and Color 4 space syntax with `/` alpha) —
+//!   **Implemented and tested** (see [`parse_color`]).
+//! - CSS-wide keywords `inherit` / `initial` / `unset` on every property —
+//!   **Implemented and tested**.
+//! - `font-size` keywords `xx-small … xx-large`, `larger`, `smaller` —
+//!   **Implemented and tested**.
+//! - `font-weight` numbers 1–1000 plus `normal` / `bold` / `bolder` /
+//!   `lighter` (bolder/lighter resolved with the CSS Fonts 4 threshold
+//!   table) — **Implemented and tested**.
+//! - `line-height`: `normal` (= 1.2 × font-size per the frozen contract),
+//!   `<number>`, `<length>`, `<percentage>` — **Implemented and tested**.
+//! - `text-align` `left center right start end` — **Implemented and tested**
+//!   (`start`/`end` map to `Left`/`Right` per the frozen contract).
+//! - `white-space` `normal pre nowrap` — **Implemented and tested**.
+//! - `overflow` `visible hidden auto scroll` — **Implemented and tested**.
+//! - `display` `block inline inline-block flex grid list-item none` —
+//!   **Implemented and tested**.
+//!
+//! NOT supported in this milestone (documented, never faked; such
+//! declarations are *invalid* and fall through the cascade):
+//! - Length units other than `px`/`em`/`rem` (`pt`, `in`, `vw`, `ch`, …) —
+//!   **Planned**.
+//! - `hsl()`/`hwb()`/`lab()`/color functions beyond `rgb()`/`rgba()` —
+//!   **Planned**.
+//! - `text-align: justify` (the frozen [`TextAlign`] enum cannot represent
+//!   it) — **Planned**.
+//! - `white-space: pre-wrap` / `pre-line` (the frozen [`WhiteSpaceMode`]
+//!   enum cannot represent them) — **Planned**.
+//! - `display` values `table`, `table-row`, `table-cell`, `inline-table`,
+//!   `table-caption`, `contents`, `flow-root` (the frozen [`DisplayMode`]
+//!   enum cannot represent them; note the UA table still gives table
+//!   elements `Block` display) — **Planned**.
+//! - `position: sticky` (the frozen [`PositionMode`] enum cannot represent
+//!   it) — **Planned**.
+//! - `overflow: clip` — **Planned**.
+//! - `font`, `background`, `border-style`, `border-color` shorthands:
+//!   `border-style`/`border-color` longhands are parsed but ignored inside
+//!   the `border` shorthand (only its width component is used); the `font`
+//!   and `background` shorthands are unsupported declarations —
+//!   **Partially implemented**.
+//! - Custom properties (`--x`) are not resolved (`var()` is not supported) —
+//!   **Planned**.
+
+use gudea_css::{Token, Tokenizer};
+
+use crate::style::{
+    BoxSizing, Color, DisplayMode, OverflowMode, PositionMode, TextAlign, WhiteSpaceMode,
+};
+
+/// Initial (and root fallback) font size: CSS `medium` = 16px in GUDEA.
+pub(crate) const INITIAL_FONT_SIZE: f32 = 16.0;
+
+/// A longhand property of the frozen computed-style contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Property {
+    Display,
+    Width,
+    Height,
+    MarginTop,
+    MarginRight,
+    MarginBottom,
+    MarginLeft,
+    PaddingTop,
+    PaddingRight,
+    PaddingBottom,
+    PaddingLeft,
+    BorderTopWidth,
+    BorderRightWidth,
+    BorderBottomWidth,
+    BorderLeftWidth,
+    BoxSizing,
+    Position,
+    Top,
+    Right,
+    Bottom,
+    Left,
+    FontSize,
+    FontWeight,
+    LineHeight,
+    TextAlign,
+    WhiteSpace,
+    OverflowX,
+    OverflowY,
+    Color,
+    BackgroundColor,
+}
+
+impl Property {
+    /// Number of longhand properties (for array indexing).
+    pub(crate) const COUNT: usize = 30;
+
+    /// Index of this property in cascade candidate arrays.
+    pub(crate) fn index(self) -> usize {
+        self as usize
+    }
+
+    /// `true` for the inherited properties of the frozen contract:
+    /// `color`, `font-size`, `font-weight`, `line-height`, `text-align`,
+    /// `white-space`. Everything else resets to its initial value.
+    pub(crate) fn is_inherited(self) -> bool {
+        matches!(
+            self,
+            Property::Color
+                | Property::FontSize
+                | Property::FontWeight
+                | Property::LineHeight
+                | Property::TextAlign
+                | Property::WhiteSpace
+        )
+    }
+}
+
+/// Where a (possibly shorthand) declaration name maps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Target {
+    /// A single longhand property.
+    Long(Property),
+    /// `margin` → the four margin longhands.
+    ShMargin,
+    /// `padding` → the four padding longhands.
+    ShPadding,
+    /// `border-width` → the four border-width longhands.
+    ShBorderWidth,
+    /// `border` → the four border-width longhands (width component only).
+    ShBorder,
+    /// `overflow` → `overflow-x` + `overflow-y`.
+    ShOverflow,
+}
+
+/// Maps a lower-cased property name to its longhand target, if supported.
+pub(crate) fn target_for(name: &str) -> Option<Target> {
+    use Property::*;
+    use Target::*;
+    Some(match name {
+        "display" => Long(Display),
+        "width" => Long(Width),
+        "height" => Long(Height),
+        "margin-top" => Long(MarginTop),
+        "margin-right" => Long(MarginRight),
+        "margin-bottom" => Long(MarginBottom),
+        "margin-left" => Long(MarginLeft),
+        "margin" => ShMargin,
+        "padding-top" => Long(PaddingTop),
+        "padding-right" => Long(PaddingRight),
+        "padding-bottom" => Long(PaddingBottom),
+        "padding-left" => Long(PaddingLeft),
+        "padding" => ShPadding,
+        "border-top-width" => Long(BorderTopWidth),
+        "border-right-width" => Long(BorderRightWidth),
+        "border-bottom-width" => Long(BorderBottomWidth),
+        "border-left-width" => Long(BorderLeftWidth),
+        "border-width" => ShBorderWidth,
+        "border" => ShBorder,
+        "box-sizing" => Long(BoxSizing),
+        "position" => Long(Position),
+        "top" => Long(Top),
+        "right" => Long(Right),
+        "bottom" => Long(Bottom),
+        "left" => Long(Left),
+        "font-size" => Long(FontSize),
+        "font-weight" => Long(FontWeight),
+        "line-height" => Long(LineHeight),
+        "text-align" => Long(TextAlign),
+        "white-space" => Long(WhiteSpace),
+        "overflow-x" => Long(OverflowX),
+        "overflow-y" => Long(OverflowY),
+        "overflow" => ShOverflow,
+        "color" => Long(Color),
+        "background-color" => Long(BackgroundColor),
+        _ => return None,
+    })
+}
+
+/// A CSS-wide keyword.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GlobalKeyword {
+    Inherit,
+    Initial,
+    Unset,
+}
+
+/// A parsed `<length>`-ish specified value for box sizes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum SizeSpec {
+    Auto,
+    Px(f32),
+    Em(f32),
+    Rem(f32),
+    Percent(f32),
+}
+
+/// Absolute `font-size` keywords.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AbsFontSize {
+    XxSmall,
+    XSmall,
+    Small,
+    Medium,
+    Large,
+    XLarge,
+    XxLarge,
+}
+
+/// A parsed `font-size` specified value.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum FontSizeSpec {
+    Abs(AbsFontSize),
+    Larger,
+    Smaller,
+    Px(f32),
+    Em(f32),
+    Rem(f32),
+    Percent(f32),
+}
+
+/// A parsed `font-weight` specified value.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum FontWeightSpec {
+    Number(u16),
+    Normal,
+    Bold,
+    Bolder,
+    Lighter,
+}
+
+/// A parsed `line-height` specified value.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum LineHeightSpec {
+    /// `normal` — computed as 1.2 × font-size per the frozen contract.
+    Normal,
+    /// `<number>` — multiplied by the element's own font-size; inherited as
+    /// a factor (recomputed against the inheritor's font-size).
+    Number(f32),
+    Px(f32),
+    Em(f32),
+    Rem(f32),
+    Percent(f32),
+}
+
+/// A parsed `color` / `background-color` specified value.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum ColorSpec {
+    Rgba(Color),
+    /// `currentcolor` — resolved to the element's computed `color`.
+    CurrentColor,
+}
+
+/// A parsed specified value of one longhand property.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum SpecValue {
+    Global(GlobalKeyword),
+    Display(DisplayMode),
+    Size(SizeSpec),
+    BoxSizing(BoxSizing),
+    Position(PositionMode),
+    FontSize(FontSizeSpec),
+    FontWeight(FontWeightSpec),
+    LineHeight(LineHeightSpec),
+    TextAlign(TextAlign),
+    WhiteSpace(WhiteSpaceMode),
+    Overflow(OverflowMode),
+    Color(ColorSpec),
+}
+
+// ---------------------------------------------------------------------------
+// Token-level helpers
+// ---------------------------------------------------------------------------
+
+/// Tokenizes `raw` and returns the significant (non-whitespace) tokens.
+/// Returns `None` when tokenization produced errors (invalid value).
+fn significant_tokens(raw: &str) -> Option<Vec<Token>> {
+    let r = Tokenizer::tokenize(raw);
+    if !r.errors.is_empty() {
+        return None;
+    }
+    Some(
+        r.tokens
+            .into_iter()
+            .map(|t| t.token)
+            .filter(|t| !matches!(t, Token::Whitespace))
+            .collect(),
+    )
+}
+
+/// Parses a `<length>` / `<percentage>` / `auto` for box sizes.
+fn parse_size(toks: &[Token], allow_auto: bool) -> Option<SizeSpec> {
+    if toks.len() != 1 {
+        return None;
+    }
+    match &toks[0] {
+        Token::Number { value, .. } => {
+            if *value == 0.0 {
+                Some(SizeSpec::Px(0.0))
+            } else {
+                None // unitless non-zero lengths are invalid
+            }
+        }
+        Token::Dimension {
+            value, unit, ..
+        } => match unit.to_ascii_lowercase().as_str() {
+            "px" => Some(SizeSpec::Px(*value as f32)),
+            "em" => Some(SizeSpec::Em(*value as f32)),
+            "rem" => Some(SizeSpec::Rem(*value as f32)),
+            _ => None,
+        },
+        Token::Percentage { value, .. } => Some(SizeSpec::Percent(*value as f32)),
+        Token::Ident(name) if allow_auto && name.eq_ignore_ascii_case("auto") => {
+            Some(SizeSpec::Auto)
+        }
+        _ => None,
+    }
+}
+
+/// Parses a non-negative `<length>` / `<percentage>` for padding/border
+/// widths (no `auto`).
+fn parse_edge(toks: &[Token]) -> Option<SizeSpec> {
+    non_negative(parse_size(toks, false)?)
+}
+
+/// Rejects negative lengths/percentages (`width`, `height`, `padding` and
+/// `border-width` do not accept them).
+fn non_negative(s: SizeSpec) -> Option<SizeSpec> {
+    let v = match s {
+        SizeSpec::Px(v) | SizeSpec::Em(v) | SizeSpec::Rem(v) | SizeSpec::Percent(v) => v,
+        SizeSpec::Auto => return Some(s),
+    };
+    if v >= 0.0 {
+        Some(s)
+    } else {
+        None
+    }
+}
+
+/// Parses a `border-width` value: `<length>`, `<percentage>`, or
+/// `thin`/`medium`/`thick` (1px/3px/4px, per the CSS 2.1 suggested
+/// reference pixel mapping).
+fn parse_border_width(toks: &[Token]) -> Option<SizeSpec> {
+    if toks.len() == 1 {
+        if let Token::Ident(name) = &toks[0] {
+            return match name.to_ascii_lowercase().as_str() {
+                "thin" => Some(SizeSpec::Px(1.0)),
+                "medium" => Some(SizeSpec::Px(3.0)),
+                "thick" => Some(SizeSpec::Px(4.0)),
+                _ => None,
+            };
+        }
+    }
+    parse_edge(toks)
+}
+
+/// Parses `font-size`: `<length>`, `<percentage>`, or an absolute/relative
+/// keyword.
+fn parse_font_size(toks: &[Token]) -> Option<SpecValue> {
+    if toks.len() == 1 {
+        if let Token::Ident(name) = &toks[0] {
+            let spec = match name.to_ascii_lowercase().as_str() {
+                "xx-small" => FontSizeSpec::Abs(AbsFontSize::XxSmall),
+                "x-small" => FontSizeSpec::Abs(AbsFontSize::XSmall),
+                "small" => FontSizeSpec::Abs(AbsFontSize::Small),
+                "medium" => FontSizeSpec::Abs(AbsFontSize::Medium),
+                "large" => FontSizeSpec::Abs(AbsFontSize::Large),
+                "x-large" => FontSizeSpec::Abs(AbsFontSize::XLarge),
+                "xx-large" => FontSizeSpec::Abs(AbsFontSize::XxLarge),
+                "larger" => FontSizeSpec::Larger,
+                "smaller" => FontSizeSpec::Smaller,
+                _ => return None,
+            };
+            return Some(SpecValue::FontSize(spec));
+        }
+    }
+    let size = parse_size(toks, false)?;
+    Some(SpecValue::FontSize(match size {
+        SizeSpec::Px(v) => FontSizeSpec::Px(v),
+        SizeSpec::Em(v) => FontSizeSpec::Em(v),
+        SizeSpec::Rem(v) => FontSizeSpec::Rem(v),
+        SizeSpec::Percent(v) => FontSizeSpec::Percent(v),
+        SizeSpec::Auto => return None,
+    }))
+}
+
+/// Parses `font-weight`: number 1–1000 or `normal`/`bold`/`bolder`/`lighter`.
+fn parse_font_weight(toks: &[Token]) -> Option<SpecValue> {
+    if toks.len() != 1 {
+        return None;
+    }
+    let spec = match &toks[0] {
+        Token::Number { value, .. } => {
+            if (1.0..=1000.0).contains(value) {
+                FontWeightSpec::Number(value.round() as u16)
+            } else {
+                return None;
+            }
+        }
+        Token::Ident(name) => match name.to_ascii_lowercase().as_str() {
+            "normal" => FontWeightSpec::Normal,
+            "bold" => FontWeightSpec::Bold,
+            "bolder" => FontWeightSpec::Bolder,
+            "lighter" => FontWeightSpec::Lighter,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some(SpecValue::FontWeight(spec))
+}
+
+/// Parses `line-height`: `normal`, `<number>`, `<length>` or `<percentage>`.
+fn parse_line_height(toks: &[Token]) -> Option<SpecValue> {
+    if toks.len() != 1 {
+        return None;
+    }
+    let spec = match &toks[0] {
+        Token::Ident(name) if name.eq_ignore_ascii_case("normal") => LineHeightSpec::Normal,
+        Token::Number { value, .. } => {
+            if *value >= 0.0 {
+                LineHeightSpec::Number(*value as f32)
+            } else {
+                return None;
+            }
+        }
+        Token::Dimension {
+            value, unit, ..
+        } if *value >= 0.0 => match unit.to_ascii_lowercase().as_str()
+        {
+            "px" => LineHeightSpec::Px(*value as f32),
+            "em" => LineHeightSpec::Em(*value as f32),
+            "rem" => LineHeightSpec::Rem(*value as f32),
+            _ => return None,
+        },
+        Token::Percentage { value, .. } if *value >= 0.0 => LineHeightSpec::Percent(*value as f32),
+        _ => return None,
+    };
+    Some(SpecValue::LineHeight(spec))
+}
+
+/// Parses a single-ident keyword value into `f`.
+fn parse_ident<T>(toks: &[Token], f: impl Fn(&str) -> Option<T>) -> Option<T> {
+    if toks.len() != 1 {
+        return None;
+    }
+    match &toks[0] {
+        Token::Ident(name) => f(&name.to_ascii_lowercase()),
+        _ => None,
+    }
+}
+
+fn parse_display(toks: &[Token]) -> Option<SpecValue> {
+    parse_ident(toks, |n| {
+        Some(SpecValue::Display(match n {
+            "block" => DisplayMode::Block,
+            "inline" => DisplayMode::Inline,
+            "inline-block" => DisplayMode::InlineBlock,
+            "flex" => DisplayMode::Flex,
+            "grid" => DisplayMode::Grid,
+            "list-item" => DisplayMode::ListItem,
+            "none" => DisplayMode::None,
+            _ => return None,
+        }))
+    })
+}
+
+fn parse_box_sizing(toks: &[Token]) -> Option<SpecValue> {
+    parse_ident(toks, |n| {
+        Some(SpecValue::BoxSizing(match n {
+            "content-box" => BoxSizing::ContentBox,
+            "border-box" => BoxSizing::BorderBox,
+            _ => return None,
+        }))
+    })
+}
+
+fn parse_position(toks: &[Token]) -> Option<SpecValue> {
+    parse_ident(toks, |n| {
+        Some(SpecValue::Position(match n {
+            "static" => PositionMode::Static,
+            "relative" => PositionMode::Relative,
+            "absolute" => PositionMode::Absolute,
+            "fixed" => PositionMode::Fixed,
+            _ => return None,
+        }))
+    })
+}
+
+fn parse_text_align(toks: &[Token]) -> Option<SpecValue> {
+    parse_ident(toks, |n| {
+        Some(SpecValue::TextAlign(match n {
+            // `start`/`end` map to `Left`/`Right` (frozen contract comment).
+            "left" | "start" => TextAlign::Left,
+            "center" => TextAlign::Center,
+            "right" | "end" => TextAlign::Right,
+            _ => return None,
+        }))
+    })
+}
+
+fn parse_white_space(toks: &[Token]) -> Option<SpecValue> {
+    parse_ident(toks, |n| {
+        Some(SpecValue::WhiteSpace(match n {
+            "normal" => WhiteSpaceMode::Normal,
+            "pre" => WhiteSpaceMode::Pre,
+            "nowrap" => WhiteSpaceMode::Nowrap,
+            _ => return None,
+        }))
+    })
+}
+
+fn parse_overflow(toks: &[Token]) -> Option<SpecValue> {
+    parse_ident(toks, |n| {
+        Some(SpecValue::Overflow(match n {
+            "visible" => OverflowMode::Visible,
+            "hidden" => OverflowMode::Hidden,
+            "auto" => OverflowMode::Auto,
+            "scroll" => OverflowMode::Scroll,
+            _ => return None,
+        }))
+    })
+}
+
+/// Parses one longhand declaration value for `prop` from raw value text.
+///
+/// Returns `None` for values that are invalid for the property; the cascade
+/// then falls through to the next candidate (per CSS declaration semantics).
+pub(crate) fn parse_value(prop: Property, raw: &str) -> Option<SpecValue> {
+    let toks = significant_tokens(raw)?;
+    if toks.is_empty() {
+        return None;
+    }
+    // CSS-wide keywords are valid on every property.
+    if toks.len() == 1 {
+        if let Token::Ident(name) = &toks[0] {
+            match name.to_ascii_lowercase().as_str() {
+                "inherit" => return Some(SpecValue::Global(GlobalKeyword::Inherit)),
+                "initial" => return Some(SpecValue::Global(GlobalKeyword::Initial)),
+                "unset" => return Some(SpecValue::Global(GlobalKeyword::Unset)),
+                _ => {}
+            }
+        }
+    }
+    parse_value_inner(prop, &toks)
+}
+
+fn parse_value_inner(prop: Property, toks: &[Token]) -> Option<SpecValue> {
+    use Property::*;
+    match prop {
+        Display => parse_display(toks),
+        BoxSizing => parse_box_sizing(toks),
+        Position => parse_position(toks),
+        TextAlign => parse_text_align(toks),
+        WhiteSpace => parse_white_space(toks),
+        OverflowX | OverflowY => parse_overflow(toks),
+        FontSize => parse_font_size(toks),
+        FontWeight => parse_font_weight(toks),
+        LineHeight => parse_line_height(toks),
+        Color | BackgroundColor => Some(SpecValue::Color(parse_color_spec(toks)?)),
+        Width | Height | MarginTop | MarginRight | MarginBottom | MarginLeft | Top | Right
+        | Bottom | Left => {
+            let s = parse_size(toks, true)?;
+            if matches!(prop, Width | Height) {
+                non_negative(s)?;
+            }
+            Some(SpecValue::Size(s))
+        }
+        PaddingTop | PaddingRight | PaddingBottom | PaddingLeft => {
+            Some(SpecValue::Size(parse_edge(toks)?))
+        }
+        BorderTopWidth | BorderRightWidth | BorderBottomWidth | BorderLeftWidth => {
+            Some(SpecValue::Size(parse_border_width(toks)?))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Colors
+// ---------------------------------------------------------------------------
+
+/// Parses a color declaration value into a `ColorSpec` (which may be
+/// `currentcolor`).
+fn parse_color_spec(toks: &[Token]) -> Option<ColorSpec> {
+    if toks.len() == 1 {
+        if let Token::Ident(name) = &toks[0] {
+            if name.eq_ignore_ascii_case("currentcolor") {
+                return Some(ColorSpec::CurrentColor);
+            }
+        }
+    }
+    parse_color_tokens(toks).map(ColorSpec::Rgba)
+}
+
+/// Parses a color value from raw text: named colors, hex notations and
+/// `rgb()`/`rgba()`.
+///
+/// `currentcolor` is **not** resolved here (it needs a computed style); this
+/// function returns `None` for it.
+///
+/// # Coverage and status
+///
+/// **Implemented and tested**: all 147 CSS Color 3 named colors,
+/// `rebeccapurple`, `transparent`, `#RGB`, `#RGBA`, `#RRGGBB`, `#RRGGBBAA`,
+/// `rgb()`/`rgba()` in comma syntax and CSS Color 4 space syntax
+/// (`rgb(r g b / a)`) with integer or percentage components.
+///
+/// **Planned**: `hsl()`, `hwb()`, `lab()`, `color()`, `system-color`
+/// keywords.
+pub fn parse_color(input: &str) -> Option<Color> {
+    let toks = significant_tokens(input)?;
+    parse_color_tokens(&toks)
+}
+
+/// Parses concrete color tokens (no `currentcolor`).
+fn parse_color_tokens(toks: &[Token]) -> Option<Color> {
+    if toks.len() == 1 {
+        return match &toks[0] {
+            Token::Ident(name) => named_color(&name.to_ascii_lowercase()),
+            Token::Hash { value, .. } => parse_hex(value),
+            _ => None,
+        };
+    }
+    // Function form: `rgb(` args `)`.
+    match toks.first() {
+        Some(Token::Function(name)) if name.eq_ignore_ascii_case("rgb") => {
+            parse_rgb_args(&toks[1..])
+        }
+        Some(Token::Function(name)) if name.eq_ignore_ascii_case("rgba") => {
+            parse_rgb_args(&toks[1..])
+        }
+        _ => None,
+    }
+}
+
+/// Parses `#RGB`, `#RGBA`, `#RRGGBB`, `#RRGGBBAA` (ASCII case-insensitive).
+fn parse_hex(value: &str) -> Option<Color> {
+    fn hex8(b: u8) -> Option<u8> {
+        let d = (b as char).to_digit(16)? as u8;
+        Some(d)
+    }
+    let bytes = value.as_bytes();
+    let expand = |b: u8| -> Option<u8> {
+        let d = hex8(b)?;
+        Some(d * 16 + d)
+    };
+    let pair = |i: usize| -> Option<u8> {
+        let hi = hex8(bytes[i])?;
+        let lo = hex8(bytes[i + 1])?;
+        Some(hi * 16 + lo)
+    };
+    match bytes.len() {
+        3 => Some(Color {
+            r: expand(bytes[0])?,
+            g: expand(bytes[1])?,
+            b: expand(bytes[2])?,
+            a: 255,
+        }),
+        4 => Some(Color {
+            r: expand(bytes[0])?,
+            g: expand(bytes[1])?,
+            b: expand(bytes[2])?,
+            a: expand(bytes[3])?,
+        }),
+        6 => Some(Color {
+            r: pair(0)?,
+            g: pair(2)?,
+            b: pair(4)?,
+            a: 255,
+        }),
+        8 => Some(Color {
+            r: pair(0)?,
+            g: pair(2)?,
+            b: pair(4)?,
+            a: pair(6)?,
+        }),
+        _ => None,
+    }
+}
+
+/// Parses the arguments of `rgb()`/`rgba()`: comma syntax
+/// (`r, g, b[, a]`) or CSS Color 4 space syntax (`r g b[/ a]`), with
+/// integer or percentage components. Alpha is a number in 0..=1 or a
+/// percentage. `rgb()` and `rgba()` accept the same forms (CSS Color 4).
+fn parse_rgb_args(toks: &[Token]) -> Option<Color> {
+    if toks.last().map(|t| matches!(t, Token::RParen)) != Some(true) {
+        return None;
+    }
+    let inner = &toks[..toks.len() - 1];
+    let mut vals: Vec<&Token> = Vec::new();
+    let mut seps: Vec<char> = Vec::new();
+    for t in inner {
+        match t {
+            Token::Comma => seps.push(','),
+            Token::Delim('/') => seps.push('/'),
+            Token::Number { .. } | Token::Percentage { .. } => vals.push(t),
+            _ => return None,
+        }
+    }
+    let (alpha, components): (Option<&Token>, &[&Token]) = if seps.contains(&',') {
+        // Comma syntax: `r, g, b` or `r, g, b, a`.
+        if seps.contains(&'/') {
+            return None;
+        }
+        match (seps.len(), vals.len()) {
+            (2, 3) => (None, &vals[..3]),
+            (3, 4) => (Some(vals[3]), &vals[..3]),
+            _ => return None,
+        }
+    } else {
+        // Space syntax: `r g b` or `r g b / a`.
+        match (seps.len(), vals.len()) {
+            (0, 3) => (None, &vals[..3]),
+            (1, 4) if seps[0] == '/' => (Some(vals[3]), &vals[..3]),
+            _ => return None,
+        }
+    };
+    let mut rgb = [0u8; 3];
+    for (i, t) in components.iter().enumerate() {
+        rgb[i] = match t {
+            Token::Number { value, .. } => value.round().clamp(0.0, 255.0) as u8,
+            Token::Percentage { value, .. } => {
+                (value / 100.0 * 255.0).round().clamp(0.0, 255.0) as u8
+            }
+            _ => return None,
+        };
+    }
+    let a = match alpha {
+        None => 255u8,
+        Some(Token::Number { value, .. }) => (value * 255.0).round().clamp(0.0, 255.0) as u8,
+        Some(Token::Percentage { value, .. }) => {
+            (value / 100.0 * 255.0).round().clamp(0.0, 255.0) as u8
+        }
+        Some(_) => return None,
+    };
+    Some(Color {
+        r: rgb[0],
+        g: rgb[1],
+        b: rgb[2],
+        a,
+    })
+}
+
+/// Looks up a lower-cased CSS color keyword.
+///
+/// The table is the complete CSS Color 3 named-color list (147 names),
+/// plus `rebeccapurple` (CSS Color 4) and `transparent`. Grey/gray spellings
+/// are both present exactly as in CSS Color 3.
+pub(crate) fn named_color(name: &str) -> Option<Color> {
+    let (r, g, b) = match name {
+        "aliceblue" => (240, 248, 255),
+        "antiquewhite" => (250, 235, 215),
+        "aqua" => (0, 255, 255),
+        "aquamarine" => (127, 255, 212),
+        "azure" => (240, 255, 255),
+        "beige" => (245, 245, 220),
+        "bisque" => (255, 228, 196),
+        "black" => (0, 0, 0),
+        "blanchedalmond" => (255, 235, 205),
+        "blue" => (0, 0, 255),
+        "blueviolet" => (138, 43, 226),
+        "brown" => (165, 42, 42),
+        "burlywood" => (222, 184, 135),
+        "cadetblue" => (95, 158, 160),
+        "chartreuse" => (127, 255, 0),
+        "chocolate" => (210, 105, 30),
+        "coral" => (255, 127, 80),
+        "cornflowerblue" => (100, 149, 237),
+        "cornsilk" => (255, 248, 220),
+        "crimson" => (220, 20, 60),
+        "cyan" => (0, 255, 255),
+        "darkblue" => (0, 0, 139),
+        "darkcyan" => (0, 139, 139),
+        "darkgoldenrod" => (184, 134, 11),
+        "darkgray" => (169, 169, 169),
+        "darkgreen" => (0, 100, 0),
+        "darkgrey" => (169, 169, 169),
+        "darkkhaki" => (189, 183, 107),
+        "darkmagenta" => (139, 0, 139),
+        "darkolivegreen" => (85, 107, 47),
+        "darkorange" => (255, 140, 0),
+        "darkorchid" => (153, 50, 204),
+        "darkred" => (139, 0, 0),
+        "darksalmon" => (233, 150, 122),
+        "darkseagreen" => (143, 188, 143),
+        "darkslateblue" => (72, 61, 139),
+        "darkslategray" => (47, 79, 79),
+        "darkslategrey" => (47, 79, 79),
+        "darkturquoise" => (0, 206, 209),
+        "darkviolet" => (148, 0, 211),
+        "deeppink" => (255, 20, 147),
+        "deepskyblue" => (0, 191, 255),
+        "dimgray" => (105, 105, 105),
+        "dimgrey" => (105, 105, 105),
+        "dodgerblue" => (30, 144, 255),
+        "firebrick" => (178, 34, 34),
+        "floralwhite" => (255, 250, 240),
+        "forestgreen" => (34, 139, 34),
+        "fuchsia" => (255, 0, 255),
+        "gainsboro" => (220, 220, 220),
+        "ghostwhite" => (248, 248, 255),
+        "gold" => (255, 215, 0),
+        "goldenrod" => (218, 165, 32),
+        "gray" => (128, 128, 128),
+        "green" => (0, 128, 0),
+        "greenyellow" => (173, 255, 47),
+        "grey" => (128, 128, 128),
+        "honeydew" => (240, 255, 240),
+        "hotpink" => (255, 105, 180),
+        "indianred" => (205, 92, 92),
+        "indigo" => (75, 0, 130),
+        "ivory" => (255, 255, 240),
+        "khaki" => (240, 230, 140),
+        "lavender" => (230, 230, 250),
+        "lavenderblush" => (255, 240, 245),
+        "lawngreen" => (124, 252, 0),
+        "lemonchiffon" => (255, 250, 205),
+        "lightblue" => (173, 216, 230),
+        "lightcoral" => (240, 128, 128),
+        "lightcyan" => (224, 255, 255),
+        "lightgoldenrodyellow" => (250, 250, 210),
+        "lightgray" => (211, 211, 211),
+        "lightgreen" => (144, 238, 144),
+        "lightgrey" => (211, 211, 211),
+        "lightpink" => (255, 182, 193),
+        "lightsalmon" => (255, 160, 122),
+        "lightseagreen" => (32, 178, 170),
+        "lightskyblue" => (135, 206, 250),
+        "lightslategray" => (119, 136, 153),
+        "lightslategrey" => (119, 136, 153),
+        "lightsteelblue" => (176, 196, 222),
+        "lightyellow" => (255, 255, 224),
+        "lime" => (0, 255, 0),
+        "limegreen" => (50, 205, 50),
+        "linen" => (250, 240, 230),
+        "magenta" => (255, 0, 255),
+        "maroon" => (128, 0, 0),
+        "mediumaquamarine" => (102, 205, 170),
+        "mediumblue" => (0, 0, 205),
+        "mediumorchid" => (186, 85, 211),
+        "mediumpurple" => (147, 112, 219),
+        "mediumseagreen" => (60, 179, 113),
+        "mediumslateblue" => (123, 104, 238),
+        "mediumspringgreen" => (0, 250, 154),
+        "mediumturquoise" => (72, 209, 204),
+        "mediumvioletred" => (199, 21, 133),
+        "midnightblue" => (25, 25, 112),
+        "mintcream" => (245, 255, 250),
+        "mistyrose" => (255, 228, 225),
+        "moccasin" => (255, 228, 181),
+        "navajowhite" => (255, 222, 173),
+        "navy" => (0, 0, 128),
+        "oldlace" => (253, 245, 230),
+        "olive" => (128, 128, 0),
+        "olivedrab" => (107, 142, 35),
+        "orange" => (255, 165, 0),
+        "orangered" => (255, 69, 0),
+        "orchid" => (218, 112, 214),
+        "palegoldenrod" => (238, 232, 170),
+        "palegreen" => (152, 251, 152),
+        "paleturquoise" => (175, 238, 238),
+        "palevioletred" => (219, 112, 147),
+        "papayawhip" => (255, 239, 213),
+        "peachpuff" => (255, 218, 185),
+        "peru" => (205, 133, 63),
+        "pink" => (255, 192, 203),
+        "plum" => (221, 160, 221),
+        "powderblue" => (176, 224, 230),
+        "purple" => (128, 0, 128),
+        "rebeccapurple" => (102, 51, 153),
+        "red" => (255, 0, 0),
+        "rosybrown" => (188, 143, 143),
+        "royalblue" => (65, 105, 225),
+        "saddlebrown" => (139, 69, 19),
+        "salmon" => (250, 128, 114),
+        "sandybrown" => (244, 164, 96),
+        "seagreen" => (46, 139, 87),
+        "seashell" => (255, 245, 238),
+        "sienna" => (160, 82, 45),
+        "silver" => (192, 192, 192),
+        "skyblue" => (135, 206, 235),
+        "slateblue" => (106, 90, 205),
+        "slategray" => (112, 128, 144),
+        "slategrey" => (112, 128, 144),
+        "snow" => (255, 250, 250),
+        "springgreen" => (0, 255, 127),
+        "steelblue" => (70, 130, 180),
+        "tan" => (210, 180, 140),
+        "teal" => (0, 128, 128),
+        "thistle" => (216, 191, 216),
+        "tomato" => (255, 99, 71),
+        "transparent" => return Some(Color::TRANSPARENT),
+        "turquoise" => (64, 224, 208),
+        "violet" => (238, 130, 238),
+        "wheat" => (245, 222, 179),
+        "white" => (255, 255, 255),
+        "whitesmoke" => (245, 245, 245),
+        "yellow" => (255, 255, 0),
+        "yellowgreen" => (154, 205, 50),
+        _ => return None,
+    };
+    Some(Color { r, g, b, a: 255 })
+}
+
+// ---------------------------------------------------------------------------
+// Shorthand expansion
+// ---------------------------------------------------------------------------
+
+/// True for the CSS-wide keywords `inherit` / `initial` / `unset`.
+fn is_css_wide(s: &str) -> bool {
+    let l = s.to_ascii_lowercase();
+    l == "inherit" || l == "initial" || l == "unset"
+}
+
+/// Splits a raw shorthand value into its whitespace-separated components at
+/// paren/bracket depth 0 (quotes respected). Returns `None` when unbalanced.
+pub(crate) fn split_components(raw: &str) -> Option<Vec<&str>> {
+    let mut comps = Vec::new();
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    let mut start: Option<usize> = None;
+    for (i, c) in raw.char_indices() {
+        let at_boundary = if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            }
+            false
+        } else {
+            match c {
+                '"' | '\'' => {
+                    quote = Some(c);
+                    false
+                }
+                '(' | '[' => {
+                    depth += 1;
+                    false
+                }
+                ')' | ']' => {
+                    depth -= 1;
+                    if depth < 0 {
+                        return None;
+                    }
+                    false
+                }
+                c if c.is_whitespace() => depth == 0,
+                _ => false,
+            }
+        };
+        if at_boundary {
+            if let Some(s) = start.take() {
+                comps.push(&raw[s..i]);
+            }
+        } else if !c.is_whitespace() && start.is_none() {
+            start = Some(i);
+        }
+    }
+    if quote.is_some() || depth != 0 {
+        return None;
+    }
+    if let Some(s) = start {
+        comps.push(&raw[s..]);
+    }
+    if comps.is_empty() {
+        None
+    } else {
+        Some(comps)
+    }
+}
+
+/// CSS 1–4 value edge shorthand mapping: returns `[top, right, bottom, left]`.
+fn edge_values<'a>(comps: &[&'a str]) -> Option<[&'a str; 4]> {
+    match comps.len() {
+        1 => Some([comps[0]; 4]),
+        2 => Some([comps[0], comps[1], comps[0], comps[1]]),
+        3 => Some([comps[0], comps[1], comps[2], comps[1]]),
+        4 => Some([comps[0], comps[1], comps[2], comps[3]]),
+        _ => None,
+    }
+}
+
+/// True for the `border-style` keywords (parsed and ignored: the frozen
+/// contract has no border-style field).
+fn is_border_style(s: &str) -> bool {
+    matches!(
+        s.to_ascii_lowercase().as_str(),
+        "none" | "hidden" | "dotted" | "dashed" | "solid" | "double" | "groove" | "ridge"
+            | "inset" | "outset"
+    )
+}
+
+/// Finds the width component of a `border` shorthand: its single
+/// `<length>`/`<percentage>`/`thin`/`medium`/`thick` component. Returns
+/// `None` when a component is neither width, style, nor color (invalid
+/// declaration) or when more than one width component is present. Falls
+/// back to `medium` when no width component exists (CSS semantics).
+fn border_width_component<'a>(comps: &[&'a str]) -> Option<&'a str> {
+    let mut width: Option<&'a str> = None;
+    for c in comps {
+        let toks = significant_tokens(c)?;
+        if parse_border_width(&toks).is_some() {
+            if width.is_some() {
+                return None;
+            }
+            width = Some(*c);
+        } else if is_border_style(c) || parse_color(c).is_some() || c.eq_ignore_ascii_case("currentcolor")
+        {
+            continue;
+        } else {
+            return None;
+        }
+    }
+    Some(width.unwrap_or("medium"))
+}
+
+/// Expands a declaration into the longhand (property, raw value) pairs it
+/// contributes to the cascade. Returns `None` when the shorthand value is
+/// invalid (the declaration then does not participate at all).
+pub(crate) fn expand_shorthand<'a>(target: Target, raw: &'a str) -> Option<Vec<(Property, &'a str)>> {
+    use Property::*;
+    let comps = split_components(raw)?;
+    // A CSS-wide keyword is only valid as the entire shorthand value.
+    if comps.len() == 1 && is_css_wide(comps[0]) {
+        let v = comps[0];
+        return Some(match target {
+            Target::Long(p) => vec![(p, v)],
+            Target::ShMargin => edge_props(MarginTop).map(|p| (p, v)).to_vec(),
+            Target::ShPadding => edge_props(PaddingTop).map(|p| (p, v)).to_vec(),
+            Target::ShBorderWidth | Target::ShBorder => {
+                edge_props(BorderTopWidth).map(|p| (p, v)).to_vec()
+            }
+            Target::ShOverflow => vec![(OverflowX, v), (OverflowY, v)],
+        });
+    }
+    if comps.iter().any(|c| is_css_wide(c)) {
+        return None;
+    }
+    match target {
+        Target::Long(p) => Some(vec![(p, raw.trim())]),
+        Target::ShMargin => {
+            let e = edge_values(&comps)?;
+            Some(
+                edge_props(MarginTop)
+                    .iter()
+                    .zip(e.iter())
+                    .map(|(p, v)| (*p, *v))
+                    .collect(),
+            )
+        }
+        Target::ShPadding => {
+            let e = edge_values(&comps)?;
+            Some(
+                edge_props(PaddingTop)
+                    .iter()
+                    .zip(e.iter())
+                    .map(|(p, v)| (*p, *v))
+                    .collect(),
+            )
+        }
+        Target::ShBorderWidth => {
+            let e = edge_values(&comps)?;
+            Some(
+                edge_props(BorderTopWidth)
+                    .iter()
+                    .zip(e.iter())
+                    .map(|(p, v)| (*p, *v))
+                    .collect(),
+            )
+        }
+        Target::ShBorder => {
+            let w = border_width_component(&comps)?;
+            Some(edge_props(BorderTopWidth).map(|p| (p, w)).to_vec())
+        }
+        Target::ShOverflow => match comps.len() {
+            1 => Some(vec![(OverflowX, comps[0]), (OverflowY, comps[0])]),
+            2 => Some(vec![(OverflowX, comps[0]), (OverflowY, comps[1])]),
+            _ => None,
+        },
+    }
+}
+
+/// The four edge properties starting at `first` (top, right, bottom, left).
+fn edge_props(first: Property) -> [Property; 4] {
+    let b = first.index();
+    [
+        Property::from_index(b),
+        Property::from_index(b + 1),
+        Property::from_index(b + 2),
+        Property::from_index(b + 3),
+    ]
+}
+
+impl Property {
+    /// Inverse of [`Property::index`] (index must be `< COUNT`).
+    pub(crate) fn from_index(i: usize) -> Property {
+        use Property::*;
+        match i {
+            0 => Display,
+            1 => Width,
+            2 => Height,
+            3 => MarginTop,
+            4 => MarginRight,
+            5 => MarginBottom,
+            6 => MarginLeft,
+            7 => PaddingTop,
+            8 => PaddingRight,
+            9 => PaddingBottom,
+            10 => PaddingLeft,
+            11 => BorderTopWidth,
+            12 => BorderRightWidth,
+            13 => BorderBottomWidth,
+            14 => BorderLeftWidth,
+            15 => BoxSizing,
+            16 => Position,
+            17 => Top,
+            18 => Right,
+            19 => Bottom,
+            20 => Left,
+            21 => FontSize,
+            22 => FontWeight,
+            23 => LineHeight,
+            24 => TextAlign,
+            25 => WhiteSpace,
+            26 => OverflowX,
+            27 => OverflowY,
+            28 => Color,
+            29 => BackgroundColor,
+            _ => panic!("property index out of range"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn named_colors() {
+        assert_eq!(parse_color("red"), Some(Color { r: 255, g: 0, b: 0, a: 255 }));
+        assert_eq!(parse_color("Rebeccapurple"), Some(Color { r: 102, g: 51, b: 153, a: 255 }));
+        assert_eq!(parse_color("transparent"), Some(Color::TRANSPARENT));
+        assert_eq!(parse_color("gray"), parse_color("grey"));
+        assert_eq!(parse_color("darkslategray"), Some(Color { r: 47, g: 79, b: 79, a: 255 }));
+        assert_eq!(parse_color("YELLOW"), Some(Color { r: 255, g: 255, b: 0, a: 255 }));
+        assert_eq!(parse_color("notacolor"), None);
+    }
+
+    #[test]
+    fn hex_colors() {
+        assert_eq!(parse_color("#fff"), Some(Color { r: 255, g: 255, b: 255, a: 255 }));
+        assert_eq!(parse_color("#F00"), Some(Color { r: 255, g: 0, b: 0, a: 255 }));
+        assert_eq!(parse_color("#00ff00"), Some(Color { r: 0, g: 255, b: 0, a: 255 }));
+        assert_eq!(parse_color("#1234"), Some(Color { r: 0x11, g: 0x22, b: 0x33, a: 0x44 }));
+        assert_eq!(parse_color("#11223344"), Some(Color { r: 0x11, g: 0x22, b: 0x33, a: 0x44 }));
+        assert_eq!(parse_color("#12"), None);
+    }
+
+    #[test]
+    fn rgb_and_rgba() {
+        assert_eq!(parse_color("rgb(255, 0, 0)"), Some(Color { r: 255, g: 0, b: 0, a: 255 }));
+        assert_eq!(parse_color("rgba(255, 0, 0, 0.5)"), Some(Color { r: 255, g: 0, b: 0, a: 128 }));
+        assert_eq!(
+            parse_color("rgb(100% 0% 50% / 25%)"),
+            Some(Color { r: 255, g: 0, b: 128, a: 64 })
+        );
+        assert_eq!(parse_color("rgb(1, 2)"), None);
+        assert_eq!(parse_color("rgb(1, 2, 3, 4, 5)"), None);
+    }
+
+    #[test]
+    fn size_values() {
+        assert_eq!(parse_value(Property::Width, "auto"), Some(SpecValue::Size(SizeSpec::Auto)));
+        assert_eq!(parse_value(Property::Width, "10px"), Some(SpecValue::Size(SizeSpec::Px(10.0))));
+        assert_eq!(parse_value(Property::Width, "2em"), Some(SpecValue::Size(SizeSpec::Em(2.0))));
+        assert_eq!(parse_value(Property::Width, "3rem"), Some(SpecValue::Size(SizeSpec::Rem(3.0))));
+        assert_eq!(parse_value(Property::Width, "50%"), Some(SpecValue::Size(SizeSpec::Percent(50.0))));
+        assert_eq!(parse_value(Property::Width, "0"), Some(SpecValue::Size(SizeSpec::Px(0.0))));
+        // Unitless non-zero and negative widths are invalid.
+        assert_eq!(parse_value(Property::Width, "10"), None);
+        assert_eq!(parse_value(Property::Width, "-5px"), None);
+        // Margins accept negatives; padding does not accept `auto`.
+        assert_eq!(parse_value(Property::MarginTop, "-5px"), Some(SpecValue::Size(SizeSpec::Px(-5.0))));
+        assert_eq!(parse_value(Property::PaddingTop, "auto"), None);
+    }
+
+    #[test]
+    fn global_keywords_and_font_values() {
+        assert_eq!(parse_value(Property::Color, "inherit"), Some(SpecValue::Global(GlobalKeyword::Inherit)));
+        assert_eq!(parse_value(Property::Width, "initial"), Some(SpecValue::Global(GlobalKeyword::Initial)));
+        assert_eq!(parse_value(Property::Display, "unset"), Some(SpecValue::Global(GlobalKeyword::Unset)));
+        assert_eq!(
+            parse_value(Property::FontSize, "xx-large"),
+            Some(SpecValue::FontSize(FontSizeSpec::Abs(AbsFontSize::XxLarge)))
+        );
+        assert_eq!(
+            parse_value(Property::FontWeight, "bold"),
+            Some(SpecValue::FontWeight(FontWeightSpec::Bold))
+        );
+        assert_eq!(
+            parse_value(Property::FontWeight, "350"),
+            Some(SpecValue::FontWeight(FontWeightSpec::Number(350)))
+        );
+        assert_eq!(
+            parse_value(Property::LineHeight, "1.5"),
+            Some(SpecValue::LineHeight(LineHeightSpec::Number(1.5)))
+        );
+        assert_eq!(
+            parse_value(Property::LineHeight, "normal"),
+            Some(SpecValue::LineHeight(LineHeightSpec::Normal))
+        );
+    }
+
+    #[test]
+    fn unsupported_values_are_invalid() {
+        // Documented unsupported values must NOT parse (never faked).
+        assert_eq!(parse_value(Property::Display, "table"), None);
+        assert_eq!(parse_value(Property::TextAlign, "justify"), None);
+        assert_eq!(parse_value(Property::WhiteSpace, "pre-wrap"), None);
+        assert_eq!(parse_value(Property::Position, "sticky"), None);
+        assert_eq!(parse_value(Property::OverflowY, "clip"), None);
+        assert_eq!(parse_value(Property::Width, "10pt"), None);
+        assert_eq!(parse_value(Property::Color, "hsl(0, 100%, 50%)"), None);
+    }
+
+    #[test]
+    fn shorthand_expansion() {
+        let margin = expand_shorthand(Target::ShMargin, "1px 2px 3px 4px").unwrap();
+        assert_eq!(margin, vec![
+            (Property::MarginTop, "1px"),
+            (Property::MarginRight, "2px"),
+            (Property::MarginBottom, "3px"),
+            (Property::MarginLeft, "4px"),
+        ]);
+        let two = expand_shorthand(Target::ShPadding, "1px 2px").unwrap();
+        assert_eq!(two[0], (Property::PaddingTop, "1px"));
+        assert_eq!(two[1], (Property::PaddingRight, "2px"));
+        assert_eq!(two[2], (Property::PaddingBottom, "1px"));
+        assert_eq!(two[3], (Property::PaddingLeft, "2px"));
+        // CSS-wide keyword applies to all edges.
+        let inh = expand_shorthand(Target::ShMargin, "inherit").unwrap();
+        assert_eq!(inh.len(), 4);
+        assert_eq!(inh[0].1, "inherit");
+        // Invalid: keyword in a multi-value shorthand.
+        assert!(expand_shorthand(Target::ShMargin, "inherit 2px").is_none());
+        // overflow: 1 or 2 components.
+        let ov = expand_shorthand(Target::ShOverflow, "hidden").unwrap();
+        assert_eq!(ov, vec![(Property::OverflowX, "hidden"), (Property::OverflowY, "hidden")]);
+        assert!(expand_shorthand(Target::ShOverflow, "a b c").is_none());
+    }
+
+    #[test]
+    fn border_shorthand_width_extraction() {
+        let b = expand_shorthand(Target::ShBorder, "1px solid red").unwrap();
+        assert_eq!(b.len(), 4);
+        assert!(b.iter().all(|(_, v)| *v == "1px"));
+        let medium = expand_shorthand(Target::ShBorder, "solid").unwrap();
+        assert!(medium.iter().all(|(_, v)| *v == "medium"));
+        assert!(expand_shorthand(Target::ShBorder, "bogus-component").is_none());
+        assert!(expand_shorthand(Target::ShBorder, "1px 2px").is_none());
+    }
+
+    #[test]
+    fn split_components_handles_functions() {
+        let comps = split_components("1px rgb(1, 2, 3) 2px").unwrap();
+        assert_eq!(comps, vec!["1px", "rgb(1, 2, 3)", "2px"]);
+        assert!(split_components("rgb(1, 2").is_none());
+    }
+
+    #[test]
+    fn property_name_mapping() {
+        assert_eq!(target_for("color"), Some(Target::Long(Property::Color)));
+        assert_eq!(target_for("background-color"), Some(Target::Long(Property::BackgroundColor)));
+        assert_eq!(target_for("margin"), Some(Target::ShMargin));
+        assert_eq!(target_for("font"), None);
+        assert_eq!(target_for("--custom"), None);
+        assert!(Property::FontSize.is_inherited());
+        assert!(!Property::Width.is_inherited());
+    }
+}

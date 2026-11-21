@@ -1,0 +1,170 @@
+//! # gudea-layout
+//!
+//! GUDEA's layout engine: box-tree construction from a styled DOM and the
+//! layout algorithms (block formatting, inline formatting and line breaking,
+//! positioning, overflow clipping).
+//!
+//! The engine consumes fully computed styles
+//! ([`gudea_engine::style::ComputedStyle`], a frozen contract) through a
+//! [`style_source::StyleSource`], so tests build styles directly and never
+//! run the cascade. Text measurement goes through the [`text::TextMeasurer`]
+//! trait; the built-in [`text::FixedWidthMeasurer`] is a clearly-labelled
+//! placeholder until the font stack lands.
+//!
+//! ## Pipeline
+//!
+//! 1. [`build_box_tree`] — DOM subtree + computed styles to a box tree
+//!    (anonymous blocks, `display: none` pruning, list-item markers).
+//! 2. Block/inline layout — width/height resolution (auto margins,
+//!    percentages, `box-sizing`), margin collapsing, line building and word
+//!    wrapping. In-tree coordinates: absolute `x`, `y` relative to the box's
+//!    own border top; the parent then places the box.
+//! 3. [`positioning_pass`]-style positioning — relative offsets shift
+//!    subtrees after layout; absolute/fixed boxes are laid out against the
+//!    nearest positioned ancestor's padding box (or the viewport for
+//!    `fixed`). Out-of-flow boxes are skipped by normal flow.
+//! 4. Overflow — boxes with `overflow != visible` record a clip rect
+//!    (their padding box).
+//!
+//! ## Coordinate system
+//!
+//! All output rects ([`model::LayoutBox`]) are absolute CSS pixels from the
+//! viewport top-left. Each box exposes `border_box`, `padding_box`,
+//! `content_box`; containers of inline content expose `lines` (line boxes
+//! with per-line text fragments); inline-level boxes expose their
+//! `fragments`.
+//!
+//! ## Documented simplifications
+//!
+//! * List markers are a fixed `"• "` string (counters/`marker-position`
+//!   **Planned**).
+//! * `display: flex`/`grid` boxes fall back to block layout (real flex/grid
+//!   **Planned**); absolutely positioned boxes are blockified.
+//! * The static position of an absolute box is the containing block's
+//!   padding-box top-left; `position: fixed` is absolute against the viewport.
+//! * Line breaking happens at collapsed whitespace and around atomic inline
+//!   boxes only (UAX #14 **Planned**); `vertical-align` is **Planned** —
+//!   items are top-aligned in their line box; inline boxes report a union
+//!   rect across their line fragments (per-line inline border boxes
+//!   **Planned**); `min-width`/`max-width`/`min-height`/`max-height` are
+//!   **Planned**; percentage heights against an auto-height containing block
+//!   compute to `auto` (CSS-conformant).
+//!
+//! ## Coverage
+//!
+//! **Implemented and tested** (see `src/tests/`, real `cargo test` output):
+//! * Box tree: block boxes, inline boxes, anonymous block boxes around stray
+//!   inline content, `display: none` subtree pruning, list items with the
+//!   simplified marker, inline-block atomic boxes.
+//! * Block formatting: containing-block width resolution (`width: auto`
+//!   fill, explicit `px`/percentage widths against the containing block),
+//!   auto margins (absorb and center), horizontal margin over-constraint
+//!   resolution (LTR right margin), padding/border arithmetic for both
+//!   `box-sizing: content-box` and `border-box`, height resolution
+//!   (auto = content height, `px`, percentage against a definite height).
+//! * Margin collapsing: adjacent siblings, parent/first-child,
+//!   parent/last-child (auto height, no padding/border separator), no
+//!   collapse when padding/border separates, zero-height collapsible boxes.
+//! * Inline formatting: word wrapping at collapsed whitespace at a given
+//!   viewport width, `white-space: normal`/`pre`/`nowrap`, `text-align:
+//!   left`/`center`/`right`, line-height-driven multi-line heights (n lines
+//!   → n × line-height), line fragments with x/width per line.
+//! * Positioning: absolute boxes resolved from `top`/`right`/`bottom`/`left`
+//!   with explicit sizes, absolute boxes filling both insets, absolute boxes
+//!   against the nearest positioned ancestor's padding box, `position:
+//!   fixed` against the viewport, relative offsets (percentages against the
+//!   containing block) without affecting siblings.
+//! * Overflow: clip rects recorded on boxes with `overflow != visible`.
+//!
+//! **Implemented but not fully tested**:
+//! * Shrink-to-fit widths (inline-block `width: auto`, absolute boxes with a
+//!   single inset) — measured via the placeholder
+//!   [`text::FixedWidthMeasurer`]; approximate min/max-content widths.
+//! * [`style_source::StyleEngine`] as a [`style_source::StyleSource`]
+//!   (integration wiring awaiting the style crate's `compute`).
+//! * `display: flex`/`grid` fallback to block layout.
+//!
+//! **Partially implemented**:
+//! * Inline boxes: horizontal margin/padding/border affect inline spacing;
+//!   the box rect is the union of its fragments across lines (per-line inline
+//!   border boxes are not produced).
+//! * Preformatted text: `\n` breaks and preserved whitespace; trailing
+//!   newline emits an empty final line.
+//!
+//! **Planned** (unsupported — not faked):
+//! * Floats, flexbox layout, grid layout, tables.
+//! * `vertical-align`, baseline alignment, font shaping/fallback, real font
+//!   metrics (the fixed-width measurer is a placeholder).
+//! * Line breaking at arbitrary script boundaries (UAX #14), `text-align:
+//!   justify`, bidirectional text.
+//! * Fragmentation (pagination/columns), scrollbars, `overflow: auto/scroll`
+//!   behavior (clip rects are recorded; scrolling is not implemented).
+//! * `min-width`/`max-width`/`min-height`/`max-height`, `clear`, `z-index`
+//!   and painting order.
+//!
+//! **Blocked**: none.
+
+#![forbid(unsafe_code)]
+
+pub mod geometry;
+pub mod model;
+pub mod style_source;
+pub mod text;
+
+mod block;
+mod inline;
+mod position;
+mod tree;
+
+pub use geometry::Rect;
+pub use model::{BoxKind, LayoutBox, LayoutResult, LineFragment, TextFragment};
+pub use style_source::{StyleMap, StyleSource};
+pub use text::{FixedWidthMeasurer, TextMeasurer};
+pub use tree::{build_box_tree, MARKER_TEXT};
+
+use gudea_dom::{Document, NodeId};
+
+/// Lays out the subtree rooted at `root` for a viewport of
+/// `viewport_width` × `viewport_height` CSS pixels.
+///
+/// `styles` supplies computed styles (see [`style_source::StyleSource`]);
+/// `measurer` supplies text metrics (see [`text::TextMeasurer`]). Returns
+/// `None` when the root is `display: none`.
+///
+/// The returned [`LayoutResult`] holds the box tree with absolute geometry,
+/// the viewport rect and the total content height (root margin box height).
+pub fn layout_document(
+    doc: &Document,
+    root: NodeId,
+    styles: &dyn StyleSource,
+    measurer: &dyn TextMeasurer,
+    viewport_width: f32,
+    viewport_height: f32,
+) -> Option<LayoutResult> {
+    let mut root_box = tree::build_box_tree(doc, root, styles)?;
+    let viewport = Rect::new(0.0, 0.0, viewport_width, viewport_height);
+    let cb = block::ContainingBlock {
+        x: 0.0,
+        width: viewport_width,
+        height: Some(viewport_height),
+    };
+    let m = block::layout_block(&mut root_box, &cb, block::WidthMode::Fill, None, true, measurer);
+    // Normal flow leaves the root at the viewport origin already; the
+    // positioning pass makes everything final absolute.
+    let ctx = position::PosCtx {
+        relative_w: viewport_width,
+        relative_h: viewport_height,
+        abs_cb: viewport,
+    };
+    position::positioning_pass(&mut root_box, &ctx, measurer, &viewport);
+    position::apply_clip_rects(&mut root_box);
+    let content_height = m.margin_top + m.border_box_height + m.margin_bottom;
+    Some(LayoutResult {
+        root: root_box,
+        viewport,
+        content_height,
+    })
+}
+
+#[cfg(test)]
+mod tests;
