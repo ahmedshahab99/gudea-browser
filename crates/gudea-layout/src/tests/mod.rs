@@ -65,5 +65,6 @@ pub(crate) fn find<'a>(r: &'a LayoutResult, id: NodeId) -> &'a LayoutBox {
 mod block_tests;
 mod flex_tests;
 mod float_tests;
+mod grid_tests;
 mod inline_tests;
 mod position_tests;

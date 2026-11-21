@@ -1,9 +1,10 @@
 //! Pure navigation helpers: address-entry buffer, URL detection, and loading
 //! page bytes through `gudea-network`'s audited fetch layer.
 //!
-//! There is no widget-toolkit address bar in this milestone: typed text is
-//! echoed in the native window title. Keeping the buffer logic here (free of
-//! winit types) makes it fully deterministic and unit-testable.
+//! Typed text is shown live in the engine-rendered on-screen address bar
+//! (`crate::chrome`); the native window title is kept in sync as a fallback.
+//! Keeping the buffer logic here (free of winit types) makes it fully
+//! deterministic and unit-testable.
 
 use std::path::PathBuf;
 
@@ -17,6 +18,10 @@ pub enum InputKey {
     Enter,
     Escape,
     Reload,
+    /// Ctrl+Tab: advance to the next tab.
+    NextTab,
+    /// Ctrl+1/Ctrl+2: select a tab by its 1-based number.
+    TabNumber(usize),
     Other,
 }
 
@@ -27,6 +32,10 @@ pub enum InputAction {
     Navigate(String),
     Reload,
     Exit,
+    /// Switch to the next tab (Ctrl+Tab).
+    NextTab,
+    /// Switch to the 1-based tab number (Ctrl+1/Ctrl+2).
+    SelectTab(usize),
 }
 
 /// The typed address buffer. Printable characters append, Backspace pops one
@@ -88,6 +97,8 @@ impl AddressInput {
             }
             InputKey::Escape => InputAction::Exit,
             InputKey::Reload => InputAction::Reload,
+            InputKey::NextTab => InputAction::NextTab,
+            InputKey::TabNumber(number) => InputAction::SelectTab(number),
             InputKey::Other => InputAction::None,
         }
     }
@@ -99,8 +110,8 @@ pub fn is_url(location: &str) -> bool {
     lower.starts_with("http://") || lower.starts_with("https://")
 }
 
-/// Human-readable label for the currently displayed source (used in the
-/// window title because there is no address-bar widget).
+/// Human-readable label for the currently displayed source (used as the
+/// initial omnibox text and as a fallback window-title label).
 pub fn source_label(source: &PageSource) -> String {
     match source {
         PageSource::Welcome => "about:welcome (built-in)".to_string(),
@@ -110,7 +121,7 @@ pub fn source_label(source: &PageSource) -> String {
 }
 
 /// Title text: show the live typed buffer while editing, otherwise the
-/// current location.
+/// current location. The on-screen omnibox uses [`crate::chrome::omnibox_text`].
 pub fn title_for(location: &str, input: &AddressInput) -> String {
     if input.is_empty() {
         format!("GUDEA Browser — {location}")
@@ -248,6 +259,26 @@ mod tests {
         let mut input = AddressInput::new();
         input.push_char('a');
         assert_eq!(input.process(InputKey::Other), InputAction::None);
+        assert_eq!(input.buffer(), "a");
+    }
+
+    #[test]
+    fn next_tab_and_tab_number_keys_map_to_actions() {
+        let mut input = AddressInput::new();
+        assert_eq!(input.process(InputKey::NextTab), InputAction::NextTab);
+        assert_eq!(
+            input.process(InputKey::TabNumber(2)),
+            InputAction::SelectTab(2)
+        );
+        assert!(input.is_empty(), "tab keys never touch the URL buffer");
+    }
+
+    #[test]
+    fn tab_keys_do_not_disturb_typed_buffer() {
+        let mut input = AddressInput::new();
+        input.push_char('a');
+        input.process(InputKey::NextTab);
+        input.process(InputKey::TabNumber(1));
         assert_eq!(input.buffer(), "a");
     }
 

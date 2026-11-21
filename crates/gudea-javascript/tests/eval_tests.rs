@@ -578,6 +578,53 @@ fn engine_errors_are_catchable_but_limitations_are_not() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// test262-style conformance fixes (c70/c71/c75)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn sloppy_plain_call_binds_global_this() {
+    // A plain call passes the global object as `this`, so `this` is not
+    // `undefined` in sloppy code. Identity is stable across separate calls.
+    assert!(!b("function f() { return this; } f() === undefined"));
+    assert!(b("function f() { return this; } f() === f()"));
+    // Method calls still receive the receiver, not the global object.
+    assert!(b(
+        "function f() { return this; } var o = { f: f }; o.f() === o"
+    ));
+    assert!(b(
+        "function f() { return this; } var o = { f: f }; o.f() !== f()"
+    ));
+    // Arrow functions keep their lexically captured `this`.
+    assert_eq!(
+        n("var o = { v: 3, f: function() { return (() => this.v)(); } }; o.f()"),
+        3.0
+    );
+}
+
+#[test]
+fn char_at_clamps_out_of_range_indices() {
+    assert_eq!(s("'abc'.charAt(-1)"), "\"\"");
+    assert_eq!(s("'abc'.charAt(-99)"), "\"\"");
+    assert_eq!(s("'abc'.charAt(0)"), "\"a\"");
+    assert_eq!(s("'abc'.charAt(2)"), "\"c\"");
+    assert_eq!(s("'abc'.charAt(3)"), "\"\"");
+    assert_eq!(s("'abc'.charAt(1/0)"), "\"\"");
+    assert_eq!(s("'abc'.charAt(NaN)"), "\"a\"");
+    // `slice` still wraps negative indices (it is a different algorithm).
+    assert_eq!(s("'abc'.slice(-1)"), "\"c\"");
+}
+
+#[test]
+fn syntax_error_constructor_is_installed() {
+    assert_eq!(s("new SyntaxError('s').name"), "\"SyntaxError\"");
+    assert_eq!(s("SyntaxError('s').message"), "\"s\"");
+    assert_eq!(
+        s("var r = ''; try { throw new SyntaxError('x'); } catch (e) { r = e.name + ':' + e.message; } r"),
+        "\"SyntaxError:x\""
+    );
+}
+
 #[test]
 fn error_constructor_objects() {
     assert_eq!(s("var e = new Error('oops'); e.message"), "\"oops\"");

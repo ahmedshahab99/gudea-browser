@@ -1732,6 +1732,7 @@ fn check_fetch_policy(row: &Row, out: &mut ScenarioOutcome) {
                 gudea_network::fetch::FetchError::Io(_) => "io",
                 gudea_network::fetch::FetchError::Http(_) => "http",
                 gudea_network::fetch::FetchError::RedirectLimit(_) => "redirect-limit",
+                gudea_network::fetch::FetchError::Blocked { .. } => "blocked",
             }
         ),
     };

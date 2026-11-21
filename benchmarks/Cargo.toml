@@ -22,3 +22,6 @@ gudea-engine = { path = "../crates/gudea-engine" }
 gudea-layout = { path = "../crates/gudea-layout" }
 gudea-renderer = { path = "../crates/gudea-renderer" }
 gudea-javascript = { path = "../crates/gudea-javascript" }
+gudea-webapi = { path = "../crates/gudea-webapi" }
+gudea-network = { path = "../crates/gudea-network" }
+gudea-privacy = { path = "../crates/gudea-privacy" }

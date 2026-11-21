@@ -62,6 +62,27 @@ fn smoke_postfix_restricted() {
 }
 
 #[test]
+fn regexp_goal_after_asi_newline() {
+    // `return` is a restricted production: the newline inserts a semicolon,
+    // so the next statement starts in RegExp goal and `/2/` is a literal.
+    let d = dump_script("function f(){\nreturn\n/2/.test('2')\n}\n3");
+    assert!(
+        d.contains("Return(), ExprStmt(Call(Member(Regex(/2/), Key(test)), [Str(\"2\")]))"),
+        "expected regex literal after ASI newline, got {d}"
+    );
+}
+
+#[test]
+fn division_goal_is_kept_when_expression_continues_across_newline() {
+    // ECMA-262 §12: a `/` after a LineTerminator stays a division operator
+    // when the grammar context permits it — ASI does not fire at that newline.
+    assert_eq!(
+        dump_script("var a = 1\n/2"),
+        "Program[Script][VarDecl(var, [Declar(PatIdent(a), Binary(/, Num(1), Num(2)))])]"
+    );
+}
+
+#[test]
 fn smoke_nullish_precedence() {
     assert_eq!(
         dump_script("a ?? b"),

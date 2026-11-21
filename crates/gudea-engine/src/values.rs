@@ -35,8 +35,8 @@
 //!   (`start`/`end` map to `Left`/`Right` per the frozen contract).
 //! - `white-space` `normal pre nowrap` — **Implemented and tested**.
 //! - `overflow` `visible hidden auto scroll` — **Implemented and tested**.
-//! - `display` `block inline inline-block flex inline-flex grid list-item
-//!   none` — **Implemented and tested**.
+//! - `display` `block inline inline-block flex inline-flex grid inline-grid
+//!   list-item none` — **Implemented and tested**.
 //! - `float` `left right none` and `clear` `none left right both` —
 //!   **Implemented and tested**. Both are non-inherited; unsupported keywords
 //!   (`inline-start`, `inline-end`, etc.) are invalid declarations that fall
@@ -49,6 +49,13 @@
 //!   (non-negative numbers), `flex-basis` (`auto`, `content`, lengths and
 //!   percentages), `row-gap`/`column-gap` and the `gap` shorthand (1–2
 //!   values) — **Implemented and tested**.
+//! - Grid: `grid-template-columns`/`grid-template-rows` track breadths
+//!   (`px`, `%`, `fr`, `repeat(n, …)`), `grid-column-gap`/`grid-row-gap`
+//!   (aliases of `column-gap`/`row-gap`), and
+//!   `grid-{column,row}-{start,end}` (`auto`, integer line, `span N`) —
+//!   **Implemented and tested** using [`gudea_css::grid`]. Track lists are
+//!   capped at `gudea_css::grid::MAX_TRACKS` because the frozen computed
+//!   style is `Copy`; longer lists are invalid declarations (documented).
 //!
 //! NOT supported in this milestone (documented, never faked; such
 //! declarations are *invalid* and fall through the cascade):
@@ -86,7 +93,7 @@
 //!   that still cannot be parsed (e.g. an unresolvable `var()`) is invalid
 //!   and falls through the cascade, as documented there.
 
-use gudea_css::{Token, Tokenizer};
+use gudea_css::{GridLine, Token, Tokenizer, TrackList};
 
 use crate::style::{
     AlignItems, AlignSelf, BoxSizing, Clear, Color, DisplayMode, FlexDirection, FlexWrap, Float,
@@ -143,13 +150,19 @@ pub(crate) enum Property {
     FlexBasis,
     RowGap,
     ColumnGap,
+    GridTemplateColumns,
+    GridTemplateRows,
+    GridColumnStart,
+    GridColumnEnd,
+    GridRowStart,
+    GridRowEnd,
     Float,
     Clear,
 }
 
 impl Property {
     /// Number of longhand properties (for array indexing).
-    pub(crate) const COUNT: usize = 46;
+    pub(crate) const COUNT: usize = 52;
 
     /// Index of this property in cascade candidate arrays.
     pub(crate) fn index(self) -> usize {
@@ -254,9 +267,15 @@ pub(crate) fn target_for(name: &str) -> Option<Target> {
         "flex-grow" => Long(FlexGrow),
         "flex-shrink" => Long(FlexShrink),
         "flex-basis" => Long(FlexBasis),
-        "row-gap" => Long(RowGap),
-        "column-gap" => Long(ColumnGap),
-        "gap" => ShGap,
+        "row-gap" | "grid-row-gap" => Long(RowGap),
+        "column-gap" | "grid-column-gap" => Long(ColumnGap),
+        "gap" | "grid-gap" => ShGap,
+        "grid-template-columns" => Long(GridTemplateColumns),
+        "grid-template-rows" => Long(GridTemplateRows),
+        "grid-column-start" => Long(GridColumnStart),
+        "grid-column-end" => Long(GridColumnEnd),
+        "grid-row-start" => Long(GridRowStart),
+        "grid-row-end" => Long(GridRowEnd),
         _ => return None,
     })
 }
@@ -359,6 +378,10 @@ pub(crate) enum SpecValue {
     AlignSelf(AlignSelf),
     /// `flex-grow` / `flex-shrink`: a non-negative number.
     Number(f32),
+    /// `grid-template-columns` / `grid-template-rows`: expanded track list.
+    Tracks(TrackList),
+    /// `grid-{column,row}-{start,end}`.
+    GridLine(GridLine),
 }
 
 // ---------------------------------------------------------------------------
@@ -548,6 +571,7 @@ fn parse_display(toks: &[Token]) -> Option<SpecValue> {
             "flex" => DisplayMode::Flex,
             "inline-flex" => DisplayMode::InlineFlex,
             "grid" => DisplayMode::Grid,
+            "inline-grid" => DisplayMode::InlineGrid,
             "list-item" => DisplayMode::ListItem,
             "none" => DisplayMode::None,
             _ => return None,
@@ -731,6 +755,17 @@ fn parse_gap(toks: &[Token]) -> Option<SpecValue> {
     Some(SpecValue::Size(parse_edge(toks)?))
 }
 
+/// `grid-template-columns` / `grid-template-rows`: the documented subset of
+/// track breadths, including `repeat(n, …)`, parsed by `gudea_css::grid`.
+fn parse_tracks(toks: &[Token]) -> Option<SpecValue> {
+    gudea_css::parse_track_list_tokens(toks).map(SpecValue::Tracks)
+}
+
+/// `grid-{column,row}-{start,end}`: `auto`, an integer line, or `span N`.
+fn parse_grid_line_value(toks: &[Token]) -> Option<SpecValue> {
+    gudea_css::parse_grid_line_tokens(toks).map(SpecValue::GridLine)
+}
+
 /// Parses one longhand declaration value for `prop` from raw value text.
 ///
 /// Returns `None` for values that are invalid for the property; the cascade
@@ -792,6 +827,8 @@ fn parse_value_inner(prop: Property, toks: &[Token]) -> Option<SpecValue> {
         FlexGrow | FlexShrink => parse_flex_factor(toks),
         FlexBasis => parse_flex_basis(toks),
         RowGap | ColumnGap => parse_gap(toks),
+        GridTemplateColumns | GridTemplateRows => parse_tracks(toks),
+        GridColumnStart | GridColumnEnd | GridRowStart | GridRowEnd => parse_grid_line_value(toks),
     }
 }
 
@@ -1410,8 +1447,14 @@ impl Property {
             41 => FlexBasis,
             42 => RowGap,
             43 => ColumnGap,
-            44 => Float,
-            45 => Clear,
+            44 => GridTemplateColumns,
+            45 => GridTemplateRows,
+            46 => GridColumnStart,
+            47 => GridColumnEnd,
+            48 => GridRowStart,
+            49 => GridRowEnd,
+            50 => Float,
+            51 => Clear,
             _ => panic!("property index out of range"),
         }
     }

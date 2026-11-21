@@ -222,4 +222,12 @@ mod tests {
             assert!(help.contains(id), "usage omits stage {id:?}");
         }
     }
+
+    #[test]
+    fn parses_every_registered_stage_id() {
+        for id in crate::workloads::STAGE_IDS {
+            let args = parse_args(&argv(&["--stage", id])).unwrap();
+            assert_eq!(args.stage.as_deref(), Some(*id));
+        }
+    }
 }

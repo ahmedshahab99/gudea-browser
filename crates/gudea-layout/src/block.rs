@@ -175,9 +175,10 @@ pub(crate) fn layout_block(
     let collapse_bottom_through =
         allow_margin_collapse && pad.bottom == 0.0 && bw.bottom == 0.0 && content_h_spec.is_none();
 
-    // Flex containers establish an independent formatting context: flex item
-    // margins never collapse with the container's own margins.
+    // Flex and grid containers establish an independent formatting context:
+    // item margins never collapse with the container's own margins.
     let is_flex_container = matches!(b.kind, BoxKind::Flex | BoxKind::InlineFlex);
+    let is_grid_container = matches!(b.kind, BoxKind::Grid | BoxKind::InlineGrid);
     let (
         content_bottom,
         margin_top,
@@ -195,6 +196,17 @@ pub(crate) fn layout_block(
             measurer,
         );
         // Floats do not apply to flex items (documented non-goal).
+        (bottom, spec_margin_top, spec_margin_bottom, false, 0.0, 0.0)
+    } else if is_grid_container {
+        let bottom = crate::grid::layout_grid_children(
+            b,
+            &in_flow,
+            content_width,
+            content_top,
+            content_h_spec,
+            measurer,
+        );
+        // Floats do not apply to grid items (documented non-goal).
         (bottom, spec_margin_top, spec_margin_bottom, false, 0.0, 0.0)
     } else if has_block {
         let (cursor, mt_used, pending, started, fbl, fbr) = layout_block_children(

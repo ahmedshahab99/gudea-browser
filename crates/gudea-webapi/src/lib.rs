@@ -33,12 +33,19 @@
 //!   [`Runtime::pump_timers`] is called with an explicit time value.
 //! - `window` exposing the installed host globals; `dispatchEvent` bridging
 //!   to [`gudea_dom::EventRegistry`] (capture/bubble ordering, `once`).
+//! - Deterministic synchronous network bindings: `fetchText(url)`,
+//!   `fetchStatus(url)` over [`gudea_network::fetch::FetchSession`], plus
+//!   first-party `encodeURIComponent`/`decodeURIComponent`.
+//! - `localStorage` / `sessionStorage` bound to
+//!   [`gudea_storage::webstorage::WebStorage`], scoped to the Runtime's
+//!   document URL origin; quota failures surface as JS `TypeError`s.
 //!
 //! ## Non-goals (honest limitations)
 //!
-//! - No live network fetch, no CSS cascade or layout, no `fetch`/
-//!   `XMLHttpRequest`, no `localStorage`. The only HTML parser invocation is
-//!   the `innerHTML` setter's wrapper-document subset (below).
+//! - No Promise/async `fetch`, no response-header API, no `XMLHttpRequest`, no
+//!   `fetchJson` (no first-party JSON parser), no cookies visible to scripts,
+//!   no `IndexedDB`, no CSS cascade or layout. The only HTML parser invocation
+//!   is the `innerHTML` setter's wrapper-document subset (below).
 //! - `innerHTML` uses a **documented subset**: the source is wrapped in
 //!   `<div data-gudea-fragment="1">…</div>` and parsed with
 //!   `gudea_html::parse`; the wrapper's children are then deep-adopted into
@@ -67,4 +74,6 @@
 
 mod runtime;
 
-pub use runtime::{Runtime, WebApiError};
+pub use runtime::{
+    Runtime, StorageHandle, WebApiError, DEFAULT_DOCUMENT_URL, DEFAULT_STORAGE_QUOTA,
+};

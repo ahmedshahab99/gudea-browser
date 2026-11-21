@@ -400,3 +400,70 @@ fn selector_combinator_tokens_are_exposed() {
     assert_eq!(element.selectors[1].combinator, Combinator::Child);
     assert_eq!(element.groups, vec![(0, 2)]);
 }
+
+// ----- Decision API used by the network/browser integration layer -----
+
+#[test]
+fn decision_predicates_match_the_action() {
+    let (set, errors) = RuleSet::from_text("||block.test^\n@@||allow.test^\n");
+    assert!(errors.is_empty());
+    let blocked = set.check(&req(
+        "https://block.test/x.js",
+        ResourceType::Script,
+        "site.test",
+    ));
+    assert!(blocked.is_blocked());
+    assert!(!blocked.is_allowed());
+    assert_eq!(blocked.matched_rule_text.as_deref(), Some("||block.test^"));
+
+    let allowed = set.check(&req(
+        "https://allow.test/x.js",
+        ResourceType::Script,
+        "site.test",
+    ));
+    assert!(allowed.is_allowed());
+    assert!(!allowed.is_blocked());
+    assert_eq!(allowed.reason, DecisionReason::AllowedByException);
+
+    let no_match = set.check(&req(
+        "https://other.test/x.js",
+        ResourceType::Script,
+        "site.test",
+    ));
+    assert!(no_match.is_allowed());
+    assert_eq!(no_match.matched_rule, None);
+}
+
+#[test]
+fn element_decision_reports_the_hiding_rule_text() {
+    let (set, errors) = RuleSet::from_text("example.test##.ad\n");
+    assert!(errors.is_empty());
+    let d = set.check_element(
+        "https://www.example.test/page",
+        &Element::new("div", None, &["ad"]),
+    );
+    assert!(d.is_blocked());
+    assert_eq!(d.matched_rule, Some(0));
+    assert_eq!(d.matched_rule_text.as_deref(), Some("example.test##.ad"));
+}
+
+#[test]
+fn malformed_rules_do_not_take_down_valid_ones() {
+    let (set, errors) = RuleSet::from_text("||good.test^\n||^\n@@\n");
+    assert!(!errors.is_empty(), "malformed lines must be reported");
+    assert_eq!(set.len(), 1);
+    assert!(set
+        .check(&req(
+            "https://good.test/x.js",
+            ResourceType::Script,
+            "site.test"
+        ))
+        .is_blocked());
+    assert!(set
+        .check(&req(
+            "https://evil.test/x.js",
+            ResourceType::Script,
+            "site.test"
+        ))
+        .is_allowed());
+}

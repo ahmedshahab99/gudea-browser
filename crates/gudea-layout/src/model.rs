@@ -14,13 +14,17 @@ use crate::geometry::Rect;
 /// The role a box plays in the box tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BoxKind {
-    /// A principal block-level box (`display: block`, also the documented
-    /// fallback for `display: grid` and for out-of-flow boxes).
+    /// A principal block-level box (`display: block`, also used for
+    /// out-of-flow boxes).
     Block,
     /// A block-level flex container (`display: flex`).
     Flex,
     /// An atomic inline-level flex container (`display: inline-flex`).
     InlineFlex,
+    /// A block-level grid container (`display: grid`).
+    Grid,
+    /// An atomic inline-level grid container (`display: inline-grid`).
+    InlineGrid,
     /// An anonymous block box wrapping stray inline content in a block
     /// container.
     AnonymousBlock,
@@ -46,7 +50,11 @@ impl BoxKind {
     pub fn is_block_level(self) -> bool {
         matches!(
             self,
-            BoxKind::Block | BoxKind::Flex | BoxKind::AnonymousBlock | BoxKind::ListItem
+            BoxKind::Block
+                | BoxKind::Flex
+                | BoxKind::Grid
+                | BoxKind::AnonymousBlock
+                | BoxKind::ListItem
         )
     }
 

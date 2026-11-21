@@ -461,7 +461,15 @@ pub(crate) fn lookup_string_method(key: &str, _source: &str) -> Option<Value> {
 fn string_char_at(this: Option<Value>, args: &[Value]) -> NativeResult {
     let s = this_string(this, "charAt")?;
     let chars: Vec<char> = s.chars().collect();
-    let pos = relative_index(arg_number(args, 0, 0.0)?, chars.len());
+    // ECMA-262 `String.prototype.charAt`: ToIntegerOrInfinity(index) is
+    // clamped to [0, length], but `charAt` returns "" for *any* out-of-range
+    // index — negative indices (e.g. -1) do NOT wrap from the end the way
+    // `slice` does. +Infinity clamps to length, which is already out of range.
+    let n = arg_number(args, 0, 0.0)?;
+    if n < 0.0 {
+        return Ok(Value::str(String::new()));
+    }
+    let pos = clamp_index(n, chars.len());
     Ok(Value::str(
         chars.get(pos).map(|c| c.to_string()).unwrap_or_default(),
     ))

@@ -24,6 +24,16 @@
 //!   parsed page through `gudea-webapi` (DOM bindings, console, timers).
 //! * `gudea --version` / `gudea --help`.
 //!
+//! ## Privacy Shield in the pipeline
+//!
+//! [`render_html_source`] and [`render_html_file`] keep their existing
+//! no-policy behavior. Callers that want Privacy Shield use
+//! [`PrivacyPolicy`] (compiled from a rule string or file) with
+//! [`render_html_source_with_privacy`]: `##` element-hiding decisions remove
+//! matched DOM elements before scripts/style/layout, and blocked subresource
+//! URLs are returned as data. No filter list is downloaded, no JavaScript is
+//! injected, and rule syntax is the documented `gudea-privacy` subset.
+//!
 //! ## The `render` pipeline, stage by stage
 //!
 //! | # | Stage | Driven by | Status |
@@ -87,6 +97,12 @@
 //! *Planned*, *Blocked*.
 
 #![forbid(unsafe_code)]
+
+pub mod privacy;
+
+pub use privacy::{
+    hide_elements_in_source, BlockedRequest, PolicyError, PrivacyPolicy, RequestDecision,
+};
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -824,11 +840,20 @@ pub fn render_html_source_with_scripts(
     for error in &parsed.errors {
         eprintln!("parse error: {}", error.message);
     }
+    render_document(parsed.document, width)
+}
 
+/// Stages 1a–8 of the render pipeline over an already parsed (and, for the
+/// privacy path, already privacy-filtered) document. Factored out so the
+/// default and privacy paths execute byte-for-byte the same stages.
+fn render_document(
+    doc: Document,
+    width: u32,
+) -> Result<(RenderedPage, Vec<PageScriptError>), RenderError> {
     // Stage 1a: run page scripts against this very document BEFORE any CSS
     // collection, cascade, layout or raster. Scripts share one interpreter,
     // so globals declared by an earlier script are visible to later ones.
-    let mut runtime = Runtime::from_document(parsed.document);
+    let mut runtime = Runtime::from_document(doc);
     let script_errors = run_page_scripts_in(&mut runtime);
     let doc = runtime.document();
 
@@ -896,6 +921,63 @@ pub fn render_html_source_with_scripts(
         script_errors,
     ))
 }
+
+/// The result of [`render_html_source_with_privacy`]: the normal rendered
+/// page plus Privacy Shield data for callers that want to report it.
+pub struct PrivacyRenderResult {
+    /// The page as rendered after element hiding.
+    pub page: RenderedPage,
+    /// Page-script errors, returned as data (nothing is written to stderr).
+    pub script_errors: Vec<PageScriptError>,
+    /// Serialized DOM after element hiding, before page scripts run.
+    pub serialized_dom: String,
+    /// Number of DOM elements removed by `##` rules.
+    pub hidden_elements: usize,
+    /// Verdicts for every subresource URL referenced by the DOM.
+    pub request_decisions: Vec<RequestDecision>,
+    /// The blocked subset of [`PrivacyRenderResult::request_decisions`].
+    pub blocked_requests: Vec<BlockedRequest>,
+}
+
+/// Renders HTML with an optional Privacy Shield [`PrivacyPolicy`].
+///
+/// Element-hiding (`##`) decisions are applied to the parsed DOM **before**
+/// page scripts, style collection, layout and raster: matched elements are
+/// removed. Subresource URLs found in the DOM are classified and their
+/// allow/block verdicts returned as data; no request is ever issued here.
+/// Malformed rules are ignored (see [`PrivacyPolicy::parse_errors`]).
+pub fn render_html_source_with_privacy(
+    source: &str,
+    width: u32,
+    policy: &PrivacyPolicy,
+) -> Result<PrivacyRenderResult, PrivacyRenderError> {
+    let parsed = gudea_html::parse(source);
+    for error in &parsed.errors {
+        eprintln!("parse error: {}", error.message);
+    }
+    let mut doc = parsed.document;
+    let hidden_elements = privacy::apply_element_hiding(&mut doc, policy);
+    let serialized_dom = doc.serialize(doc.root());
+    let request_decisions = privacy::collect_request_decisions(&doc, policy);
+    let blocked_requests = request_decisions
+        .iter()
+        .filter(|decision| decision.is_blocked())
+        .cloned()
+        .collect();
+    let (page, script_errors) = render_document(doc, width)?;
+    Ok(PrivacyRenderResult {
+        page,
+        script_errors,
+        serialized_dom,
+        hidden_elements,
+        request_decisions,
+        blocked_requests,
+    })
+}
+
+/// Render failure with a privacy policy attached. The pipeline has the same
+/// failure modes as the default path, so this is a transparent wrapper.
+pub type PrivacyRenderError = RenderError;
 
 /// Renders an HTML source string to an image file — the full pipeline
 /// documented in the module docs. `width` is the viewport width in CSS

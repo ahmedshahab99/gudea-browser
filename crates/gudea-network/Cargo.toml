@@ -7,6 +7,9 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+# First-party Privacy Shield: rule classification happens before any socket
+# is opened (including on redirect hops).
+gudea-privacy = { path = "../gudea-privacy" }
 # TLS is deliberately *not* hand-rolled: rustls is an audited, memory-safe
 # TLS implementation, and webpki-roots supplies the Mozilla CA bundle.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }

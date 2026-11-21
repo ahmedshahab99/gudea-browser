@@ -49,6 +49,14 @@ Options:
 | `js-fib` | `gudea_javascript::eval_program(gen_js_fib)` | result characters |
 | `js-loop` | counted arithmetic loop in JS | result characters |
 | `js-concat` | string concatenation loop in JS | result characters |
+| `style-media-vars` | media-query evaluation + `var()` style computation | computed styles |
+| `layout-flex` | flexbox container layout | layout boxes |
+| `layout-float` | float placement + `clear` | layout boxes |
+| `layout-grid` | grid container layout | layout boxes |
+| `js-builtins` | Array/String builtin evaluation | result characters |
+| `webapi` | JS-driven DOM evaluation and mutation | DOM nodes |
+| `http-cache` | RFC 9111 lookup with injected time | cache lookups |
+| `privacy` | Privacy Shield rule matching | blocked requests |
 
 Pipeline stages prepare their input (HTML parse, CSS parse, style map) in an
 **untimed** setup pass, so each stage measures only what its row claims.

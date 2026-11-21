@@ -37,7 +37,8 @@
 //!   minimal classes (constructor + methods + getters/setters + `extends` +
 //!   `super(...)`/`super.x`), object-literal methods and accessors.
 //! - **Functions**: declarations/expressions/arrows, closures over the
-//!   defining environment, `this` (strict-style; arrows capture lexically),
+//!   defining environment, `this` (sloppy plain calls get the global object;
+//!   arrows capture lexically),
 //!   `new` + constructors + `new.target`, minimal `arguments` array.
 //! - **Errors**: [`JsError`] with message + line/column from AST spans;
 //!   thrown JS values vs. engine errors distinguished (see
@@ -58,15 +59,19 @@
 //! - Deterministic builtin subset ([`crate::builtins`]) — **Implemented and
 //!   tested**: `Array.prototype` (10 methods), `String.prototype` (9 methods),
 //!   `Object` statics, `Math` (no `random`), global conversions and
-//!   `Array.isArray`, plus the `Error` family and `undefined`/`NaN`/`Infinity`.
+//!   `Array.isArray`, plus the `Error` family (incl. `SyntaxError`) and
+//!   `undefined`/`NaN`/`Infinity`.
 //!   `JSON`/`Promise`/`RegExp`/`Map`/`Set`/`globalThis`, boxed wrappers and
 //!   full prototype objects — **Planned**.
 //! - Property attributes (writable/enumerable/configurable), symbols,
 //!   proxies, proper tail calls — **Planned**.
 //!
-//! Documented divergences: all code behaves strict-ish — `this` in plain
-//! calls is `undefined` (no sloppy global `this`), writes to primitive
-//! receivers throw `TypeError`, `delete` of bare identifiers is rejected,
+//! Documented divergences: sloppy plain calls bind `this` to a synthetic
+//! global object (identity is stable per interpreter, but global *bindings*
+//! are not properties of it — `globalThis` is **Planned**); strict functions
+//! are not distinguished at runtime, so they also receive that object;
+//! writes to primitive receivers throw `TypeError`, `delete` of bare
+//! identifiers is rejected,
 //! duplicate `let` names are not diagnosed, `for-in` key order is integer
 //! indices ascending then property insertion order (spec agrees for
 //! ordinary objects), string comparison uses code-point order (spec uses
@@ -125,6 +130,12 @@ impl Default for Ctx {
 pub struct Interp {
     source: Rc<str>,
     global: EnvRef,
+    /// The synthetic global object used as the default `this` for a plain
+    /// function call in sloppy (non-strict) code. Identity is stable for the
+    /// lifetime of the interpreter. Bindings live in `global` (an [`EnvRef`]),
+    /// not on this object, because global object property semantics are
+    /// **Planned**; this value exists so `this !== undefined` in sloppy calls.
+    global_this: Value,
 }
 
 impl Interp {
@@ -136,6 +147,7 @@ impl Interp {
         Interp {
             source: Rc::from(source),
             global,
+            global_this: Value::Object(JsObject::ordinary(None)),
         }
     }
 
@@ -239,7 +251,13 @@ fn install_builtins(global: &EnvRef) {
         Value::Number(f64::INFINITY),
         BindingKind::Builtin,
     );
-    for name in ["Error", "TypeError", "ReferenceError", "RangeError"] {
+    for name in [
+        "Error",
+        "TypeError",
+        "ReferenceError",
+        "RangeError",
+        "SyntaxError",
+    ] {
         let n = name.to_string();
         let f = NativeFn {
             name: n.clone(),
@@ -1782,12 +1800,13 @@ impl Interp {
                         (f, base)
                     }
                 } else if is_chain_link(callee) {
-                    // Chained call used as callee: `f()()`.
+                    // Chained call used as callee: `f()()`. A plain call binds
+                    // `this` to the global object (sloppy default this).
                     let f = match self.eval_chain(callee, env, ctx)? {
                         Some(v) => v,
                         None => return Ok(None),
                     };
-                    (f, Value::Undefined)
+                    (f, self.global_this.clone())
                 } else {
                     match self.eval_callee(callee, env, ctx)? {
                         Some(t) => t,
@@ -1858,7 +1877,11 @@ impl Interp {
             Expr::Paren { inner, .. } => self.eval_callee(inner, env, ctx),
             other => {
                 let v = self.eval_expr(other, env, ctx)?;
-                Ok(Some((v, Value::Undefined)))
+                // ECMA-262: a plain call is `EvaluateCall(func, ref, args,
+                // tail)` with `thisValue = undefined`; a sloppy (non-strict)
+                // user function replaces that with the global object. Methods
+                // (the `Expr::Member` arm above) keep their receiver.
+                Ok(Some((v, self.global_this.clone())))
             }
         }
     }

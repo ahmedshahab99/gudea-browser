@@ -20,7 +20,9 @@
 //!    wrapping. Floats are placed from the available line and shorten the
 //!    line boxes beside them; `clear` pushes the next block below floats.
 //!    Flex containers use [`flex`] instead (main-axis sizing and
-//!    distribution, cross-axis alignment, wrapping). In-tree coordinates:
+//!    distribution, cross-axis alignment, wrapping); grid containers use
+//!    [`grid`] (explicit tracks, gaps, sparse auto-placement, numeric
+//!    line/span placement, block-axis alignment). In-tree coordinates:
 //!    absolute `x`, `y` relative to the box's own border top; the parent then
 //!    places the box.
 //! 3. [`positioning_pass`]-style positioning — relative offsets shift
@@ -42,10 +44,11 @@
 //!
 //! * List markers are a fixed `"• "` string (counters/`marker-position`
 //!   **Planned**).
-//! * `display: grid` boxes fall back to block layout (grid **Planned**);
-//!   absolutely positioned boxes are blockified. Flexbox supports the
+//! * Absolutely positioned boxes are blockified. Flexbox supports the
 //!   documented subset in [`flex`] (no `align-content`, `baseline`,
-//!   `wrap-reverse`, min/max sizing or fragmentation).
+//!   `wrap-reverse`, min/max sizing or fragmentation). Grid supports the
+//!   documented subset in [`grid`] (no named lines/areas, `auto-fit`/
+//!   `auto-fill`, dense packing, subgrid, full alignment or fragmentation).
 //! * The static position of an absolute box is the containing block's
 //!   padding-box top-left; `position: fixed` is absolute against the viewport.
 //! * Line breaking happens at collapsed whitespace and around atomic inline
@@ -78,6 +81,10 @@
 //! * Flexbox: `flex-direction` (incl. reverse), `nowrap`/`wrap`,
 //!   `flex-grow`/`flex-shrink`/`flex-basis`, `justify-content`,
 //!   `align-items`/`align-self`, gaps, nested flex containers.
+//! * Grid: `px`/`%`/`fr` tracks with `repeat()`, row/column gaps, sparse
+//!   row-major auto-placement, explicit line numbers (incl. negative) and
+//!   `span N`, mixed explicit/auto items, `align-items`/`align-self`,
+//!   nested grids and `inline-grid`.
 //! * Floats (documented subset): `float: left|right` boxes stack from the
 //!   available line, their width/margins form the footprint, line boxes wrap
 //!   on the space left between left and right floats, the footprint is
@@ -97,7 +104,6 @@
 //!   [`text::FixedWidthMeasurer`]; approximate min/max-content widths.
 //! * [`style_source::StyleEngine`] as a [`style_source::StyleSource`]
 //!   (integration wiring awaiting the style crate's `compute`).
-//! * `display: grid` fallback to block layout.
 //!
 //! **Partially implemented**:
 //! * Inline boxes: horizontal margin/padding/border affect inline spacing;
@@ -107,9 +113,12 @@
 //!   newline emits an empty final line.
 //!
 //! **Planned** (unsupported — not faked):
-//! * Grid layout, tables, full CSS Box Alignment (`align-content`,
-//!   baseline alignment, `space-evenly`, `wrap-reverse`), intrinsic flex
-//!   sizing and fragmentation (pagination/columns).
+//! * Tables, full CSS Box Alignment (`align-content`, baseline alignment,
+//!   `space-evenly`, `wrap-reverse`), intrinsic flex sizing and
+//!   fragmentation (pagination/columns). Grid non-goals (all unsupported,
+//!   never faked): implicit named lines/areas, `auto-fit`/`auto-fill`,
+//!   dense packing, subgrid, `justify-items`/`justify-self`/`align-content`,
+//!   `minmax()`/`fit-content()`, grid fragmentation.
 //! * Full CSS 2.1 float rules beyond the documented subset: float
 //!   fragmentation/line wrapping onto a new row, `shape-outside`, floats in
 //!   table formatting contexts, BFC-root float containment via `overflow`,
@@ -135,6 +144,7 @@ pub mod text;
 
 mod block;
 mod flex;
+mod grid;
 mod inline;
 mod position;
 mod tree;

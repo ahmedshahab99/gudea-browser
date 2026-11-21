@@ -3,8 +3,9 @@
 //! Navigation, reload and the initial page all funnel through
 //! [`render_page`], which runs the page's inline scripts (via the shared
 //! `gudea_browser` runner) **before** style collection, layout and raster.
-//! This UI is title-only — there is no console widget — so script failures
-//! are surfaced on stderr and rendering continues.
+//! There is no console widget, so script failures are surfaced on stderr and
+//! rendering continues. Chrome is rasterized by the same engine through
+//! `crate::chrome`, which has no scripts.
 
 /// Renders `source` at `viewport_width`, running page scripts first.
 ///

@@ -47,6 +47,11 @@
 //!   `min/max-width`, `min/max-height`, `orientation`, `min/max-resolution`,
 //!   `and`) — **Implemented and tested**. Conditions are *evaluated* by
 //!   `gudea-engine`, not here.
+//! - [`grid`]: structured parsing of the documented CSS Grid value subset
+//!   (track breadths `px`/`%`/`fr`, `repeat(n, …)`, grid line integers and
+//!   `span N`) into fixed-capacity, `Copy` values for the frozen computed
+//!   style — **Implemented and tested**. Declaration values remain verbatim;
+//!   this helper never changes serialization.
 //! - Ident classification per CSS Syntax L3 (ASCII letters, `_`, `-`,
 //!   digits, all non-ASCII `>= U+0080`) — **Implemented and tested**.
 //! - At-rules nested in declaration blocks (CSS Nesting) are dropped with a
@@ -67,8 +72,11 @@
 //!   **Planned**.
 //! - Animations / transitions (`@keyframes` bodies are stored as raw
 //!   at-rule blocks only) — **Planned**.
-//! - Flex/grid/any property *value semantics*: every declaration value is
+//! - Flex/any property *value semantics*: every declaration value is
 //!   preserved as raw text only — values are **Parsed as declarations only**.
+//!   Grid values are the one additive exception: [`grid`] parses a documented
+//!   subset into structured values for the style engine; unsupported grid
+//!   values are rejected rather than guessed (see that module).
 //! - Pseudo-classes/elements outside the supported set (`:has()`,
 //!   `:nth-last-*`, `:target`, `:lang()`, `::part()`, `::slotted()`, …):
 //!   currently rejected, causing the owning rule to be dropped with a
@@ -89,6 +97,7 @@
 #![forbid(unsafe_code)]
 
 pub mod error;
+pub mod grid;
 pub mod media;
 pub mod parser;
 pub mod selector;
@@ -97,6 +106,10 @@ pub mod token;
 pub mod tokenizer;
 
 pub use error::ParseError;
+pub use grid::{
+    parse_grid_line, parse_grid_line_tokens, parse_track_list, parse_track_list_tokens, GridLine,
+    TrackBreadth, TrackList, MAX_TRACKS,
+};
 pub use media::{
     parse_media_query_list, parse_media_query_list_from_str, MediaCondition, MediaFeature,
     MediaModifier, MediaParseError, MediaQuery, MediaQueryList, MediaType, MediaValue,

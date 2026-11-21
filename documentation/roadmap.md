@@ -21,14 +21,14 @@ Related documents: [architecture.md](architecture.md),
 | --- | --- | --- |
 | 1 | Foundation | **Implemented and tested** |
 | 2 | HTML/DOM | **Partially implemented** (93 HTML tests; 289 scenarios, 288 verified, 1 allowlisted) |
-| 3 | CSS/layout | **Partially implemented** (CSS parse + cascade + media/vars, block/inline + flexbox + float subsets; grid Planned) |
+| 3 | CSS/layout | **Partially implemented** (CSS parse + cascade + media/vars, block/inline + flexbox + float + grid subsets; fragmentation/advanced grid Planned) |
 | 4 | Rendering | **Partially implemented** (software reference back end; GPU/font stack Planned) |
 | 5 | JavaScript | **Partially implemented** (parser + interpreter + builtins; GC/modules/JIT Planned) |
 | 6 | Networking | **Partially implemented** (HTTP/1.1, cookies, cache, HTTPS-first policy; TLS/HTTP2/3 Planned) |
 | 7 | Browser application | **Partially implemented** (CLI + first native window; address bar/tabs/devtools Planned) |
 | 8 | Security/privacy | **Partially implemented** (CSP/origin/capability data model, tracker + element rules; sandboxing/TLS/live enforcement Planned) |
 | 9 | Advanced features | **Planned** (tab suspension model exists; no extensions/sync/devtools yet) |
-| 10 | Compatibility/optimization | **Partially implemented** (8-stage live benchmark harness, 356 newer-kind machine checks, parser robustness fuzz; no cross-browser claims) |
+| 10 | Compatibility/optimization | **Partially implemented** (16-stage live benchmark harness, 459 newer-kind machine checks, parser robustness fuzz, test262-style JS slice; no cross-browser claims) |
 | 11 | Release | **Planned** |
 
 ---

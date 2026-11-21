@@ -208,4 +208,39 @@ mod tests {
             assert!(json.contains(needle), "JSON missing {needle:?}");
         }
     }
+
+    fn report_with_all_stage_ids() -> BenchmarkReport {
+        let timing = Timing::from_samples(&[Duration::from_millis(1)]);
+        let stages = crate::workloads::STAGE_IDS
+            .iter()
+            .map(|&id| StageResult {
+                id,
+                label: "stage",
+                input_bytes: 100,
+                units: "units",
+                work_units: 7,
+                timing: timing.clone(),
+            })
+            .collect();
+        BenchmarkReport::new("small", 1, 1280, stages)
+    }
+
+    #[test]
+    fn text_report_lists_every_stage_id() {
+        let text = report_with_all_stage_ids().to_text();
+        for id in crate::workloads::STAGE_IDS {
+            assert!(text.contains(id), "text report missing stage {id}");
+        }
+    }
+
+    #[test]
+    fn json_report_lists_every_stage_id() {
+        let json = report_with_all_stage_ids().to_json();
+        for id in crate::workloads::STAGE_IDS {
+            assert!(
+                json.contains(&format!("\"id\":\"{id}\"")),
+                "JSON report missing stage {id}"
+            );
+        }
+    }
 }

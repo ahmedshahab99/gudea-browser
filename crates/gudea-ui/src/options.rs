@@ -105,11 +105,13 @@ pub fn usage() -> String {
          With no argument, a built-in welcome page is displayed. An http(s)\n\
          URL is fetched with rustls-backed TLS; any other argument is a file.\n\
          Type a URL or path and press Enter to navigate; Backspace edits the\n\
-         text, Escape exits, F5 (or Ctrl+R) reloads. The window title shows\n\
-         the current location or the text being typed (no address bar widget).\n\
+         text, Escape exits, F5 (or Ctrl+R) reloads. Ctrl+Tab, Ctrl+1 and\n\
+         Ctrl+2 switch tabs. The typed text is shown live in the on-screen\n\
+         address bar, which is drawn by GUDEA's own engine.\n\
          \n\
-         The page is parsed, styled, laid out and rasterized by GUDEA's own\n\
-         engine and uploaded to the GPU as a texture. No WebView is used."
+         The page and chrome are parsed, styled, laid out and rasterized by\n\
+         GUDEA's own engine, composited into one RGBA buffer and uploaded to\n\
+         the GPU as a texture. No WebView is used."
     )
 }
 

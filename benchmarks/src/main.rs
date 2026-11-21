@@ -118,4 +118,53 @@ mod tests {
         assert!(error.contains("unknown stage"));
         assert!(error.contains("html-parse"));
     }
+
+    const NEW_IDS: &[&str] = &[
+        "style-media-vars",
+        "layout-flex",
+        "layout-float",
+        "layout-grid",
+        "js-builtins",
+        "webapi",
+        "http-cache",
+        "privacy",
+    ];
+
+    #[test]
+    fn cli_filters_each_new_stage() {
+        for id in NEW_IDS {
+            let args = parse_args(&argv(&["--stage", id, "--iterations", "1"])).unwrap();
+            let report = collect(&args).unwrap();
+            assert_eq!(report.stages.len(), 1, "stage {id}");
+            assert_eq!(report.stages[0].id, *id);
+            assert_eq!(report.stages[0].timing.iterations, 1);
+            assert!(report.stages[0].work_units > 0, "stage {id} had no work");
+        }
+    }
+
+    #[test]
+    fn all_sixteen_stages_run_with_one_iteration() {
+        let args = parse_args(&argv(&["--iterations", "1"])).unwrap();
+        let report = collect(&args).unwrap();
+        assert_eq!(report.stages.len(), 16);
+        for stage in &report.stages {
+            assert!(stage.work_units > 0, "{} had no work", stage.id);
+        }
+    }
+
+    #[test]
+    fn help_lists_every_new_stage() {
+        let help = usage();
+        for id in NEW_IDS {
+            assert!(help.contains(id), "usage omits {id}");
+        }
+    }
+
+    #[test]
+    fn json_cli_output_includes_new_stage_id() {
+        let args =
+            parse_args(&argv(&["--stage", "webapi", "--iterations", "1", "--json"])).unwrap();
+        let report = collect(&args).unwrap();
+        assert!(report.to_json().contains("\"id\":\"webapi\""));
+    }
 }

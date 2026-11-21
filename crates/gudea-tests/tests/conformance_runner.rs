@@ -227,23 +227,32 @@ fn conformance_table_scenarios_are_machine_verified() {
 #[test]
 fn conformance_all_newer_kind_scenarios_are_machine_verified() {
     let r = report();
+    // C67 (float layout) is now machine-verified against gudea-layout. The
+    // single remaining pending scenario is the standalone `/x/.test('x')`
+    // row in c76: RegExp evaluation is an explicitly Planned feature and is
+    // reported as PENDING with its spec-correct expected value intact. Any
+    // other pending scenario must still be justified here explicitly, never
+    // silently accepted.
+    let mut justified_pending = 0usize;
     for (file, name, reason) in &r.pending_scenarios {
         assert!(
             reason.trim().to_ascii_lowercase().starts_with("pending"),
             "pending scenario {name} in {file} has no reason: {reason:?}"
         );
+        assert!(
+            file.contains("c76") && name.to_ascii_lowercase().contains("regex"),
+            "unjustified pending scenario: file={file:?} name={name:?} reason={reason:?}"
+        );
+        justified_pending += 1;
     }
-    // C67 (float layout) is now machine-verified against gudea-layout. Any
-    // new pending scenario must be justified here explicitly, never silently
-    // accepted.
-    assert!(
-        r.pending_scenarios.is_empty(),
-        "no scenario should be pending after C67 was verified: {:?}",
+    assert_eq!(
+        justified_pending, 1,
+        "exactly one justified pending scenario is allowed, got {:?}",
         r.pending_scenarios
     );
     assert_eq!(
         r.table_scenarios_verified,
-        r.table_scenarios_seen - r.pending_scenarios.len(),
+        r.table_scenarios_seen - justified_pending,
         "every non-pending newer-kind scenario must be machine-verified"
     );
 }

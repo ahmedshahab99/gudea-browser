@@ -440,3 +440,35 @@ fn spans_are_exact() {
     assert_eq!(toks[3].span.start, 8);
     assert_eq!(toks[3].span.end, 10);
 }
+
+// ---- goal symbol at an ASI statement boundary ------------------------------
+
+#[test]
+fn slash_after_asi_newline_is_a_regexp_goal_token() {
+    // `return\n/2/.test('2')`: the restricted `return` production inserts a
+    // semicolon at the newline. The lookahead that proved ASI was taken in
+    // Div goal (where the leading `/` is a division punctuator); re-scanning
+    // from the same checkpoint in RegExp goal must yield a regex literal.
+    let mut tz = Tokenizer::new("return\n/2/.test('2')").unwrap();
+    assert_eq!(
+        tz.next_token(LexGoal::RegExp).unwrap().to_string(),
+        "keyword(return)"
+    );
+    let checkpoint = tz.state();
+    let as_div = tz.next_token(LexGoal::Div).unwrap();
+    assert!(as_div.newline_before(), "ASI needs a line terminator");
+    assert_eq!(as_div.to_string(), "punct(/)");
+    tz.restore(checkpoint);
+    let as_regexp = tz.next_token(LexGoal::RegExp).unwrap();
+    assert_eq!(as_regexp.to_string(), "regex(/2/ )");
+}
+
+#[test]
+fn slash_across_newline_stays_division_when_expression_continues() {
+    // ECMA-262 §12 goal-symbol note: if the syntactic context after a
+    // LineTerminator permits division, NO semicolon is inserted there. Thus
+    // `a\n/2` is `a / 2`, not `a; /2/`, and Div goal must be kept.
+    let toks = lex_auto("a\n/2");
+    assert_eq!(kind_names(&toks), vec!["ident(a)", "punct(/)", "number(2)"]);
+    assert!(toks[1].newline_before());
+}

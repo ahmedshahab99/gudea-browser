@@ -17,5 +17,6 @@ gudea-engine = { path = "../gudea-engine" }
 gudea-html = { path = "../gudea-html" }
 gudea-javascript = { path = "../gudea-javascript" }
 gudea-layout = { path = "../gudea-layout" }
+gudea-privacy = { path = "../gudea-privacy" }
 gudea-renderer = { path = "../gudea-renderer" }
 gudea-webapi = { path = "../gudea-webapi" }

@@ -18,7 +18,10 @@
 //! specificity and source order ([`cascade`]), inheritance and computed
 //! values for the frozen property set ([`values`], [`compute`]), including
 //! the documented CSS Flexbox subset (flex container/item properties and
-//! `display: inline-flex`). Media query evaluation ([`media`], used by the
+//! `display: inline-flex`) and the documented CSS Grid subset (`display:
+//! grid`/`inline-grid`, track lists, gaps and numeric line/span placement,
+//! parsed by `gudea_css::grid` and consumed by `gudea-layout`). Media query
+//! evaluation ([`media`], used by the
 //! cascade) and custom properties with `var()` ([`variables`]) are
 //! **Implemented and tested** — see each module's documented subset.
 //! **Planned**: animations/transitions, user/UA stylesheet origins, and the
@@ -36,5 +39,6 @@ pub(crate) mod cascade;
 pub(crate) mod compute;
 pub(crate) mod variables;
 
+pub use gudea_css::{GridLine, TrackBreadth, TrackList};
 pub use media::Viewport;
-pub use style::{ComputedStyle, StyleEngine};
+pub use style::{ComputedStyle, DisplayMode, StyleEngine};

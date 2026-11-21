@@ -35,6 +35,12 @@
 //!   `column-gap` and the `gap` shorthand) — **Implemented and tested**.
 //!   `wrap-reverse`, `space-evenly` and `baseline` alignment are invalid
 //!   declarations (documented, never faked).
+//! - Grid properties (`display: grid`/`inline-grid`, `grid-template-columns`/
+//!   `grid-template-rows`, `grid-column-gap`/`grid-row-gap` aliases, and
+//!   `grid-{column,row}-{start,end}`) — **Implemented and tested**. Values are
+//!   parsed by [`gudea_css::grid`] into fixed-capacity, `Copy` fields of
+//!   [`ComputedStyle`]; unsupported values are invalid declarations. Layout
+//!   consumes them in `gudea-layout` (see its documented grid subset).
 //! - `float: left|right|none` and `clear: none|left|right|both`
 //!   ([`Float`], [`Clear`]) — **Implemented and tested**. Both are
 //!   non-inherited with CSS initial value `none`; `inline-start`/`inline-end`
@@ -55,7 +61,7 @@
 //!   tested**.
 //! - Animations/transitions, style invalidation caching — **Planned**.
 
-use gudea_css::Stylesheet;
+use gudea_css::{GridLine, Stylesheet, TrackList};
 use gudea_dom::{Document, NodeId};
 
 use crate::media::Viewport;
@@ -69,6 +75,7 @@ pub enum DisplayMode {
     Flex,
     InlineFlex,
     Grid,
+    InlineGrid,
     ListItem,
     None,
 }
@@ -313,6 +320,19 @@ pub struct ComputedStyle {
     pub row_gap: SizeValue,
     /// `column-gap`: resolved against the content-box width.
     pub column_gap: SizeValue,
+    // --- CSS Grid (additive extension of the frozen contract) ---
+    /// `grid-template-columns`: explicit column breadths (`none` = empty).
+    pub grid_template_columns: TrackList,
+    /// `grid-template-rows`: explicit row breadths (`none` = empty).
+    pub grid_template_rows: TrackList,
+    /// `grid-column-start` (initial `auto`).
+    pub grid_column_start: GridLine,
+    /// `grid-column-end` (initial `auto`).
+    pub grid_column_end: GridLine,
+    /// `grid-row-start` (initial `auto`).
+    pub grid_row_start: GridLine,
+    /// `grid-row-end` (initial `auto`).
+    pub grid_row_end: GridLine,
 }
 
 impl Default for ComputedStyle {
@@ -368,6 +388,12 @@ impl Default for ComputedStyle {
             flex_basis: SizeValue::Auto,
             row_gap: SizeValue::Px(0.0),
             column_gap: SizeValue::Px(0.0),
+            grid_template_columns: TrackList::empty(),
+            grid_template_rows: TrackList::empty(),
+            grid_column_start: GridLine::Auto,
+            grid_column_end: GridLine::Auto,
+            grid_row_start: GridLine::Auto,
+            grid_row_end: GridLine::Auto,
         }
     }
 }

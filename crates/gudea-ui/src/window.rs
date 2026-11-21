@@ -1,10 +1,11 @@
 //! Native window: winit for the OS window/events, wgpu to display the
 //! engine's raster output as a texture.
 //!
-//! All web content still comes from GUDEA's own engine
-//! (`gudea_browser::render_html_source`). wgpu is used only to put the
-//! resulting RGBA pixels on screen — it is infrastructure, not a browser
-//! engine.
+//! All web content — including the browser chrome — comes from GUDEA's own
+//! engine (`gudea_browser::render_html_source`). The page and the chrome are
+//! rasterized into two RGBA canvases, composited into one buffer (chrome on
+//! top) and uploaded as a single GPU texture. wgpu is only infrastructure:
+//! it puts first-party pixels on screen, it is not a browser engine.
 
 use std::sync::Arc;
 
@@ -14,6 +15,9 @@ use winit::event_loop::{ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{Window, WindowBuilder};
 
+use crate::chrome::{
+    composite_chrome_above_page, omnibox_text, render_chrome, BrowserTabs, RenderedChrome,
+};
 use crate::navigation::{
     source_for_location, source_label, title_for, AddressInput, InputAction, InputKey,
 };
@@ -67,16 +71,33 @@ pub fn load_source(options: &UiOptions) -> Result<String, String> {
 }
 
 /// Map a winit key event to a toolkit-independent intent. Ctrl+R is kept as
-/// an alias for F5 so the previous reload behaviour still works.
+/// an alias for F5; Ctrl+Tab and Ctrl+1/Ctrl+2 switch tabs.
 fn map_key(event: &KeyEvent, ctrl: bool) -> InputKey {
-    match event.physical_key {
-        PhysicalKey::Code(KeyCode::Backspace) => InputKey::Backspace,
-        PhysicalKey::Code(KeyCode::Enter) | PhysicalKey::Code(KeyCode::NumpadEnter) => {
-            InputKey::Enter
+    let code = match event.physical_key {
+        PhysicalKey::Code(code) => code,
+        PhysicalKey::Unidentified(_) => {
+            return event
+                .text
+                .as_deref()
+                .and_then(|text| text.chars().next())
+                .map(InputKey::Char)
+                .unwrap_or(InputKey::Other);
         }
-        PhysicalKey::Code(KeyCode::Escape) => InputKey::Escape,
-        PhysicalKey::Code(KeyCode::F5) => InputKey::Reload,
-        PhysicalKey::Code(KeyCode::KeyR) if ctrl => InputKey::Reload,
+    };
+    if ctrl {
+        match code {
+            KeyCode::KeyR => return InputKey::Reload,
+            KeyCode::Tab => return InputKey::NextTab,
+            KeyCode::Digit1 | KeyCode::Numpad1 => return InputKey::TabNumber(1),
+            KeyCode::Digit2 | KeyCode::Numpad2 => return InputKey::TabNumber(2),
+            _ => {}
+        }
+    }
+    match code {
+        KeyCode::Backspace => InputKey::Backspace,
+        KeyCode::Enter | KeyCode::NumpadEnter => InputKey::Enter,
+        KeyCode::Escape => InputKey::Escape,
+        KeyCode::F5 => InputKey::Reload,
         _ => event
             .text
             .as_deref()
@@ -125,22 +146,32 @@ pub fn run(options: UiOptions) -> Result<(), String> {
                     WindowEvent::KeyboardInput { event, .. }
                         if event.state == ElementState::Pressed =>
                     {
-                        match app
-                            .input
-                            .process(map_key(&event, app.modifiers.control_key()))
-                        {
-                            InputAction::None => app.update_title(),
+                        let key = map_key(&event, app.modifiers.control_key());
+                        match app.input.process(key) {
+                            InputAction::None => app.sync_chrome(),
                             InputAction::Exit => target.exit(),
                             InputAction::Reload => {
-                                if let Err(error) = app.reload(viewport_width) {
+                                if let Err(error) = app.reload_active(viewport_width) {
                                     eprintln!("{error}");
                                 }
                             }
                             InputAction::Navigate(location) => {
-                                if let Err(error) = app.navigate(&location, viewport_width) {
+                                if let Err(error) = app.navigate_active(&location, viewport_width) {
                                     eprintln!("{error}");
                                 }
-                                app.update_title();
+                                app.sync_chrome();
+                            }
+                            InputAction::NextTab => {
+                                app.tabs.activate_next();
+                                if let Err(error) = app.activate_tab(viewport_width) {
+                                    eprintln!("{error}");
+                                }
+                            }
+                            InputAction::SelectTab(number) => {
+                                app.tabs.activate_number(number);
+                                if let Err(error) = app.activate_tab(viewport_width) {
+                                    eprintln!("{error}");
+                                }
                             }
                         }
                     }
@@ -154,12 +185,25 @@ pub fn run(options: UiOptions) -> Result<(), String> {
         .map_err(|error| format!("gudea-window: event loop error: {error}"))
 }
 
+/// A rendered page canvas cached for one tab.
+#[derive(Clone)]
+struct CachedPage {
+    pixels: Vec<u8>,
+    width: u32,
+    height: u32,
+}
+
 /// The GPU-side state owned by the event loop.
 struct App {
     window: Arc<Window>,
-    source: PageSource,
+    viewport_width: u32,
+    tabs: BrowserTabs,
     input: AddressInput,
     modifiers: ModifiersState,
+    /// One cached render per tab; `None` until that tab is first displayed.
+    pages: Vec<Option<CachedPage>>,
+    /// The engine-rasterized chrome strip (tab labels + address bar).
+    chrome: RenderedChrome,
     device: wgpu::Device,
     queue: wgpu::Queue,
     surface: wgpu::Surface<'static>,
@@ -284,11 +328,20 @@ impl App {
             ..Default::default()
         });
 
+        let tabs = BrowserTabs::new(source_label(&source), source);
+        let pages = vec![None; tabs.len()];
         let mut app = App {
             window,
-            source,
+            viewport_width,
+            tabs,
             input: AddressInput::new(),
             modifiers: ModifiersState::empty(),
+            pages,
+            chrome: RenderedChrome {
+                pixels: Vec::new(),
+                width: viewport_width,
+                height: 0,
+            },
             device,
             queue,
             surface,
@@ -301,41 +354,33 @@ impl App {
             bind_group: None,
             last_draw: None,
         };
-        app.upload_page(source_html, viewport_width)?;
+        app.store_page(0, source_html, viewport_width)?;
+        app.upload_chrome_and_compose(viewport_width)?;
         Ok(app)
     }
 
     /// Reflect the current location (or the text being typed) in the title.
-    /// There is no address-bar widget in this milestone.
+    /// The on-screen address bar is refreshed separately by `sync_chrome`.
     fn update_title(&self) {
-        let label = source_label(&self.source);
+        let label = source_label(self.tabs.active_source());
         self.window.set_title(&title_for(&label, &self.input));
     }
 
-    /// Navigate to a typed location: fetch/read the bytes, decode, render and
-    /// remember the new source so F5 can reload it.
-    fn navigate(&mut self, location: &str, viewport_width: u32) -> Result<(), String> {
-        let html = crate::navigation::load_location(location)?;
-        self.upload_page(&html, viewport_width)?;
-        self.source = source_for_location(location);
-        self.input.clear();
-        Ok(())
+    /// Rebuild the chrome strip and the combined GPU texture. Called on every
+    /// keystroke, navigation, reload and tab switch so the on-screen bar is
+    /// always current.
+    fn sync_chrome(&mut self) {
+        let viewport_width = self.viewport_width;
+        if let Err(error) = self.upload_chrome_and_compose(viewport_width) {
+            eprintln!("{error}");
+        }
+        self.update_title();
     }
 
-    /// Re-fetch/re-read the current source with the engine and upload it.
-    fn reload(&mut self, viewport_width: u32) -> Result<(), String> {
-        let html = load_source_for(&self.source)?;
-        self.upload_page(&html, viewport_width)?;
-        self.input.clear();
-        Ok(())
-    }
-
-    /// Runs the page's inline scripts (through the shared `gudea_browser`
-    /// runner) before CSS collection/layout/raster, then uploads the painted
-    /// canvas. Called on initial load, navigation and reload alike; script
-    /// errors are printed to stderr and never abort the upload.
-    fn upload_page(&mut self, source: &str, viewport_width: u32) -> Result<(), String> {
-        let page = crate::scripts::render_page(source, viewport_width)?;
+    /// Render `html` with the page pipeline (scripts first) and cache it for
+    /// `index`.
+    fn store_page(&mut self, index: usize, html: &str, viewport_width: u32) -> Result<(), String> {
+        let page = crate::scripts::render_page(html, viewport_width)?;
         let width = page.canvas.width() as u32;
         let height = page.canvas.height() as u32;
         let limit = self.device.limits().max_texture_dimension_2d;
@@ -344,15 +389,82 @@ impl App {
                 "gudea-window: page {width}x{height} is outside the GPU texture limit ({limit})"
             ));
         }
+        self.pages[index] = Some(CachedPage {
+            pixels: page.canvas.pixels().to_vec(),
+            width,
+            height,
+        });
+        Ok(())
+    }
 
-        let padded = pad_rows(
-            page.canvas.pixels(),
-            width as usize,
-            height as usize,
-            ROW_ALIGNMENT,
-        );
+    /// Ensures the tab at `index` has a cached page, loading its source when
+    /// it is shown for the first time.
+    fn ensure_page(&mut self, index: usize, viewport_width: u32) -> Result<(), String> {
+        if self.pages[index].is_some() {
+            return Ok(());
+        }
+        let html = load_source_for(&self.tabs.tab(index).source)?;
+        self.store_page(index, &html, viewport_width)
+    }
+
+    /// Navigate the active tab to a typed location and remember its source.
+    fn navigate_active(&mut self, location: &str, viewport_width: u32) -> Result<(), String> {
+        let html = crate::navigation::load_location(location)?;
+        let index = self.tabs.active_index();
+        self.store_page(index, &html, viewport_width)?;
+        self.tabs.set_active_url(location.to_string());
+        self.tabs.set_active_source(source_for_location(location));
+        self.input.clear();
+        self.upload_chrome_and_compose(viewport_width)?;
+        Ok(())
+    }
+
+    /// Re-fetch/re-read the current tab's source with the engine.
+    fn reload_active(&mut self, viewport_width: u32) -> Result<(), String> {
+        let index = self.tabs.active_index();
+        let html = load_source_for(self.tabs.active_source())?;
+        self.store_page(index, &html, viewport_width)?;
+        self.input.clear();
+        self.upload_chrome_and_compose(viewport_width)?;
+        self.update_title();
+        Ok(())
+    }
+
+    /// Common work after Ctrl+Tab / Ctrl+1 / Ctrl+2.
+    fn activate_tab(&mut self, viewport_width: u32) -> Result<(), String> {
+        self.input.clear();
+        let index = self.tabs.active_index();
+        self.ensure_page(index, viewport_width)?;
+        self.upload_chrome_and_compose(viewport_width)?;
+        self.update_title();
+        Ok(())
+    }
+
+    /// Rasterize the chrome from the current tab model and typed buffer, then
+    /// composite it above the active page and upload the combined texture.
+    fn upload_chrome_and_compose(&mut self, viewport_width: u32) -> Result<(), String> {
+        let typed = self.input.buffer().to_string();
+        let text = omnibox_text(&typed, &self.tabs);
+        self.chrome = render_chrome(&text, &self.tabs, viewport_width)?;
+
+        let index = self.tabs.active_index();
+        let page = self.pages[index]
+            .as_ref()
+            .ok_or_else(|| "gudea-window: no page cached for active tab".to_string())?;
+        let (pixels, page_width, page_height) = (&page.pixels, page.width, page.height);
+        let combined = composite_chrome_above_page(&self.chrome, pixels, page_width, page_height);
+
+        let width = self.chrome.width;
+        let height = self.chrome.height + page_height;
+        let limit = self.device.limits().max_texture_dimension_2d;
+        if width == 0 || height == 0 || width > limit || height > limit {
+            return Err(format!(
+                "gudea-window: composed frame {width}x{height} is outside the GPU texture limit ({limit})"
+            ));
+        }
+        let padded = pad_rows(&combined, width as usize, height as usize, ROW_ALIGNMENT);
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("gudea-page-texture"),
+            label: Some("gudea-frame-texture"),
             size: wgpu::Extent3d {
                 width,
                 height,
@@ -386,7 +498,7 @@ impl App {
         );
         let view = texture.create_view(&Default::default());
         let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("gudea-page-bind-group"),
+            label: Some("gudea-frame-bind-group"),
             layout: &self.bind_group_layout,
             entries: &[
                 wgpu::BindGroupEntry {
@@ -443,7 +555,7 @@ impl App {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("gudea-page-pass"),
+                label: Some("gudea-frame-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &target,
                     resolve_target: None,

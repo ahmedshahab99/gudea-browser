@@ -5,7 +5,11 @@
 //! * `display: block` builds a [`BoxKind::Block`] box; `display: flex` builds
 //!   [`BoxKind::Flex`] and `display: inline-flex` builds
 //!   [`BoxKind::InlineFlex`] (the documented Flexbox subset is laid out by
-//!   `crate::flex`; grid still falls back to block layout).
+//!   `crate::flex`).
+//! * `display: grid` builds [`BoxKind::Grid`] and `display: inline-grid`
+//!   builds [`BoxKind::InlineGrid`] (the documented Grid subset is laid out by
+//!   `crate::grid`; grid children are blockified grid items with no anonymous
+//!   block wrapping).
 //! * In a flex container every in-flow child is blockified into a flex item;
 //!   contiguous inline children (text runs) become one anonymous flex item.
 //! * `display: list-item` builds a block-level [`BoxKind::ListItem`] with a
@@ -91,9 +95,11 @@ fn build_node(
                 BoxKind::Float
             } else {
                 match style.display {
-                    DisplayMode::Block | DisplayMode::Grid => BoxKind::Block,
+                    DisplayMode::Block => BoxKind::Block,
                     DisplayMode::Flex => BoxKind::Flex,
                     DisplayMode::InlineFlex => BoxKind::InlineFlex,
+                    DisplayMode::Grid => BoxKind::Grid,
+                    DisplayMode::InlineGrid => BoxKind::InlineGrid,
                     DisplayMode::ListItem => BoxKind::ListItem,
                     DisplayMode::Inline => BoxKind::Inline,
                     DisplayMode::InlineBlock => BoxKind::InlineBlock,

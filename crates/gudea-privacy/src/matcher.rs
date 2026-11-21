@@ -114,6 +114,18 @@ pub struct Decision {
     pub matched_rule_text: Option<String>,
 }
 
+impl Decision {
+    /// `true` when this decision blocks a request (or hides an element).
+    pub fn is_blocked(&self) -> bool {
+        matches!(self.action, Action::Block)
+    }
+
+    /// `true` when this decision allows a request (or leaves an element visible).
+    pub fn is_allowed(&self) -> bool {
+        matches!(self.action, Action::Allow)
+    }
+}
+
 /// Is `c` a separator for `^` patterns (i.e. *not* ASCII alphanumerics and
 /// not `_`, `-`, `.`, `%`)?
 fn is_separator_char(c: char) -> bool {

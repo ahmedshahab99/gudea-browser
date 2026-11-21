@@ -271,7 +271,19 @@ impl<'a> Parser<'a> {
         let t = self.peek(LexGoal::Div)?;
         match t.kind {
             TokenKind::Punctuator(Punct::RBrace) | TokenKind::Eof => Ok(()),
-            _ if t.newline_before() => Ok(()),
+            _ if t.newline_before() => {
+                // ASI at a line terminator ends this statement. The lookahead
+                // above was taken in *division* goal (it belongs to the old
+                // statement); rewind it so the next statement is lexed from a
+                // fresh *regexp* goal - ECMA-262 §12: a `/` beginning a new
+                // statement is an InputElementRegExp, never a division.
+                // (Only a `/` that can continue the current expression keeps
+                // the division goal; that is decided by `parse_binary`.)
+                if let Some(p) = self.peeked.take() {
+                    self.tok.restore(p.state);
+                }
+                Ok(())
+            }
             _ => Err(self.error(
                 SyntaxErrorKind::UnexpectedToken,
                 t.span,

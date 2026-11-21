@@ -9,6 +9,10 @@ use gudea_dom::{
 use gudea_javascript::interp::{call_raw, Interp};
 use gudea_javascript::value::{JsObject, NativeFn, ObjectKind, Property, Value};
 use gudea_javascript::{parse_script, JsError, Span};
+use gudea_network::fetch::{FetchError, FetchSession};
+use gudea_security::Origin;
+use gudea_storage::memory::MemoryKv;
+use gudea_storage::webstorage::{StorageArea, WebStorage, WebStorageError};
 use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -18,6 +22,13 @@ use std::rc::Rc;
 /// Hidden data property used to associate an element JS object with its arena
 /// id (the token is looked up in [`Host::element_tokens`]).
 const NODE_TOKEN_KEY: &str = "\u{0}gudea_node";
+
+/// Document URL used when a [`Runtime`] is created without an explicit URL.
+/// Its origin (`http://localhost`) is also the fallback for malformed URLs.
+pub const DEFAULT_DOCUMENT_URL: &str = "http://localhost/";
+
+/// Per-origin byte quota of the default [`StorageHandle`] (5 MiB).
+pub const DEFAULT_STORAGE_QUOTA: u64 = 5 * 1024 * 1024;
 
 /// A JavaScript host runtime bound to one arena [`Document`].
 ///
@@ -99,12 +110,73 @@ struct ListenerRegistration {
     id: ListenerId,
 }
 
+/// Shared Web Storage backend behind `localStorage` and `sessionStorage`.
+///
+/// Cloning a handle shares the *same* `WebStorage` instance, so `localStorage`
+/// writes survive across [`Runtime`] instances that use the same handle. The
+/// backing store is [`MemoryKv`]: nothing is written to disk, but the
+/// real `WebStorage` origin compartments, quota and `KvStore` write path are
+/// used unchanged.
+#[derive(Clone)]
+pub struct StorageHandle {
+    inner: Rc<RefCell<WebStorage<MemoryKv>>>,
+}
+
+impl StorageHandle {
+    /// A fresh in-memory store with the default per-origin quota.
+    pub fn new() -> Self {
+        Self::with_quota(DEFAULT_STORAGE_QUOTA)
+    }
+
+    /// A fresh in-memory store with an explicit per-origin byte quota.
+    ///
+    /// `WebStorage::new` with a `MemoryKv` cannot fail; the construction is a
+    /// documented infallible case rather than a guessed error path.
+    pub fn with_quota(quota: u64) -> Self {
+        let store = WebStorage::new(MemoryKv::new(), quota)
+            .expect("MemoryKv is in-memory and cannot fail during construction");
+        StorageHandle {
+            inner: Rc::new(RefCell::new(store)),
+        }
+    }
+
+    /// Replace the per-compartment quota. Existing data is not evicted.
+    pub fn set_quota(&self, quota: u64) {
+        self.inner.borrow_mut().set_quota(quota);
+    }
+
+    /// Current per-compartment quota in bytes.
+    pub fn quota(&self) -> u64 {
+        self.inner.borrow().quota()
+    }
+
+    pub(crate) fn borrow(&self) -> Ref<'_, WebStorage<MemoryKv>> {
+        self.inner.borrow()
+    }
+
+    pub(crate) fn borrow_mut(&self) -> RefMut<'_, WebStorage<MemoryKv>> {
+        self.inner.borrow_mut()
+    }
+}
+
+impl Default for StorageHandle {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 pub(crate) struct Host {
     doc: RefCell<Document>,
     console: RefCell<Vec<String>>,
     timers: RefCell<TimerQueue>,
     now_ms: Cell<f64>,
     events: RefCell<EventRegistry>,
+    /// Document URL; its tuple origin scopes both storage areas.
+    document_url: RefCell<String>,
+    /// Shared Web Storage backend (same handle across Runtimes = persistence).
+    storage: StorageHandle,
+    /// Stateful fetch session (cache + cookie jar) used by the sync bindings.
+    fetch: RefCell<FetchSession>,
     /// Map from hidden token to arena node id.
     element_tokens: RefCell<HashMap<u64, NodeId>>,
     /// One JS object per arena node, so element identity is stable.
@@ -120,13 +192,21 @@ pub(crate) struct Host {
 pub(crate) type HostRef = Rc<Host>;
 
 impl Host {
-    fn new(doc: Document) -> HostRef {
+    fn new(
+        doc: Document,
+        document_url: String,
+        storage: StorageHandle,
+        fetch: FetchSession,
+    ) -> HostRef {
         Rc::new(Host {
             doc: RefCell::new(doc),
             console: RefCell::new(Vec::new()),
             timers: RefCell::new(TimerQueue::default()),
             now_ms: Cell::new(0.0),
             events: RefCell::new(EventRegistry::new()),
+            document_url: RefCell::new(document_url),
+            storage,
+            fetch: RefCell::new(fetch),
             element_tokens: RefCell::new(HashMap::new()),
             element_values: RefCell::new(HashMap::new()),
             next_token: Cell::new(1),
@@ -214,6 +294,25 @@ fn arg_string(args: &[Value], index: usize, name: &str) -> Result<String, JsErro
     args.get(index)
         .ok_or_else(|| type_error(format!("{name} requires an argument")))?
         .to_js_string()
+}
+
+/// The tuple origin that scopes both Web Storage areas.
+///
+/// A malformed document URL falls back to the origin of
+/// [`DEFAULT_DOCUMENT_URL`] instead of guessing a different isolation domain.
+fn document_origin(host: &HostRef) -> Origin {
+    let url = host.document_url.borrow();
+    Origin::parse(&url)
+        .or_else(|_| Origin::parse(DEFAULT_DOCUMENT_URL))
+        .expect("the default document URL is a valid tuple origin")
+}
+
+fn storage_error(e: WebStorageError) -> JsError {
+    type_error(format!("storage operation failed: {e}"))
+}
+
+fn fetch_error(op: &str, e: FetchError) -> JsError {
+    type_error(format!("{op}: {e}"))
 }
 
 fn find_by_tag(doc: &Document, tag: &str) -> Option<NodeId> {
@@ -719,11 +818,220 @@ fn make_event_value(host: &HostRef, event: &Event) -> Value {
 }
 
 // ---------------------------------------------------------------------------
+// network / URI / Web Storage host bindings
+// ---------------------------------------------------------------------------
+
+const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Deterministic, synchronous text fetch. There is no Promise engine here, so
+/// the body itself is returned rather than a response object.
+fn make_fetch_globals(host: &HostRef) -> (Value, Value) {
+    let text_host = host.clone();
+    let fetch_text = native("fetchText", move |_, args| {
+        let url = arg_string(args, 0, "fetchText")?;
+        let response = text_host
+            .fetch
+            .borrow_mut()
+            .fetch(&url)
+            .map_err(|e| fetch_error("fetchText", e))?;
+        Ok(Value::str(
+            String::from_utf8_lossy(&response.body).into_owned(),
+        ))
+    });
+    let status_host = host.clone();
+    let fetch_status = native("fetchStatus", move |_, args| {
+        let url = arg_string(args, 0, "fetchStatus")?;
+        let response = status_host
+            .fetch
+            .borrow_mut()
+            .fetch(&url)
+            .map_err(|e| fetch_error("fetchStatus", e))?;
+        Ok(Value::Number(response.status as f64))
+    });
+    (fetch_text, fetch_status)
+}
+
+/// First-party percent-encoding helpers (no dependency on a JSON/URI library).
+fn make_uri_globals() -> (Value, Value) {
+    let encode = native("encodeURIComponent", move |_, args| {
+        let input = arg_string(args, 0, "encodeURIComponent")?;
+        let mut out = String::with_capacity(input.len());
+        for &byte in input.as_bytes() {
+            match byte {
+                b'A'..=b'Z'
+                | b'a'..=b'z'
+                | b'0'..=b'9'
+                | b'-'
+                | b'_'
+                | b'.'
+                | b'!'
+                | b'~'
+                | b'*'
+                | b'\''
+                | b'('
+                | b')' => out.push(byte as char),
+                other => {
+                    out.push('%');
+                    out.push(HEX_DIGITS[(other >> 4) as usize] as char);
+                    out.push(HEX_DIGITS[(other & 0x0f) as usize] as char);
+                }
+            }
+        }
+        Ok(Value::str(out))
+    });
+
+    let decode = native("decodeURIComponent", move |_, args| {
+        let input = arg_string(args, 0, "decodeURIComponent")?;
+        let bytes = input.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' {
+                let hi = bytes
+                    .get(i + 1)
+                    .copied()
+                    .and_then(hex_value)
+                    .ok_or_else(|| type_error("decodeURIComponent: URI malformed"))?;
+                let lo = bytes
+                    .get(i + 2)
+                    .copied()
+                    .and_then(hex_value)
+                    .ok_or_else(|| type_error("decodeURIComponent: URI malformed"))?;
+                out.push((hi << 4) | lo);
+                i += 3;
+            } else {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+        let text =
+            String::from_utf8(out).map_err(|_| type_error("decodeURIComponent: URI malformed"))?;
+        Ok(Value::str(text))
+    });
+    (encode, decode)
+}
+
+/// Build one `Storage` object (`localStorage` or `sessionStorage`).
+///
+/// Every method re-derives the origin from the Runtime's document URL, so a
+/// script sees exactly one origin-scoped compartment per area.
+fn make_storage_value(host: &HostRef, area: StorageArea) -> Value {
+    let obj = JsObject::ordinary(None);
+
+    let get_host = host.clone();
+    let get_item = native("Storage.getItem", move |_, args| {
+        let key = arg_string(args, 0, "Storage.getItem")?;
+        let origin = document_origin(&get_host);
+        Ok(match get_host.storage.borrow().get(&origin, area, &key) {
+            Some(value) => Value::str(value.to_string()),
+            None => Value::Null,
+        })
+    });
+
+    let set_host = host.clone();
+    let set_item = native("Storage.setItem", move |_, args| {
+        let key = arg_string(args, 0, "Storage.setItem")?;
+        let value = arg_string(args, 1, "Storage.setItem")?;
+        let origin = document_origin(&set_host);
+        set_host
+            .storage
+            .borrow_mut()
+            .set(&origin, area, &key, &value)
+            .map_err(storage_error)?;
+        Ok(Value::Undefined)
+    });
+
+    let remove_host = host.clone();
+    let remove_item = native("Storage.removeItem", move |_, args| {
+        let key = arg_string(args, 0, "Storage.removeItem")?;
+        let origin = document_origin(&remove_host);
+        remove_host
+            .storage
+            .borrow_mut()
+            .remove(&origin, area, &key)
+            .map_err(storage_error)?;
+        Ok(Value::Undefined)
+    });
+
+    let clear_host = host.clone();
+    let clear = native("Storage.clear", move |_, _| {
+        let origin = document_origin(&clear_host);
+        clear_host
+            .storage
+            .borrow_mut()
+            .clear(&origin, area)
+            .map_err(storage_error)?;
+        Ok(Value::Undefined)
+    });
+
+    let key_host = host.clone();
+    let key = native("Storage.key", move |_, args| {
+        let index = match args.first() {
+            None | Some(Value::Undefined) => 0.0,
+            Some(value) => value.to_number()?,
+        };
+        if index.is_nan() || index < 0.0 || index.fract() != 0.0 || index > usize::MAX as f64 {
+            return Ok(Value::Null);
+        }
+        let origin = document_origin(&key_host);
+        Ok(
+            match key_host.storage.borrow().key(&origin, area, index as usize) {
+                Some(found) => Value::str(found.to_string()),
+                None => Value::Null,
+            },
+        )
+    });
+
+    let length_host = host.clone();
+    let length = native("get length", move |_, _| {
+        let origin = document_origin(&length_host);
+        Ok(Value::Number(
+            length_host.storage.borrow().length(&origin, area) as f64,
+        ))
+    });
+
+    {
+        let mut guard = obj.borrow_mut();
+        set_data(&mut guard, "getItem", get_item);
+        set_data(&mut guard, "setItem", set_item);
+        set_data(&mut guard, "removeItem", remove_item);
+        set_data(&mut guard, "clear", clear);
+        set_data(&mut guard, "key", key);
+        set_accessor(&mut guard, "length", Some(length), None);
+    }
+    Value::Object(obj)
+}
+
+// ---------------------------------------------------------------------------
 // document / console / timer / window globals
 // ---------------------------------------------------------------------------
 
-/// (document, console, setTimeout, clearTimeout, dispatchEvent, window)
-type HostGlobals = (Value, Value, Value, Value, Value, Value);
+/// (document, console, setTimeout, clearTimeout, dispatchEvent, window,
+///  fetchText, fetchStatus, encodeURIComponent, decodeURIComponent,
+///  localStorage, sessionStorage)
+type HostGlobals = (
+    Value,
+    Value,
+    Value,
+    Value,
+    Value,
+    Value,
+    Value,
+    Value,
+    Value,
+    Value,
+    Value,
+    Value,
+);
 
 fn document_value(host: &HostRef) -> HostGlobals {
     let obj = JsObject::ordinary(None);
@@ -885,6 +1193,11 @@ fn document_value(host: &HostRef) -> HostGlobals {
         Ok(Value::Number(count as f64))
     });
 
+    let (fetch_text, fetch_status) = make_fetch_globals(host);
+    let (encode_uri_component, decode_uri_component) = make_uri_globals();
+    let local_storage = make_storage_value(host, StorageArea::Local);
+    let session_storage = make_storage_value(host, StorageArea::Session);
+
     let window = JsObject::ordinary(None);
     {
         let mut guard = window.borrow_mut();
@@ -894,6 +1207,20 @@ fn document_value(host: &HostRef) -> HostGlobals {
         set_data(&mut guard, "setTimeout", set_timeout.clone());
         set_data(&mut guard, "clearTimeout", clear_timeout.clone());
         set_data(&mut guard, "dispatchEvent", dispatch.clone());
+        set_data(&mut guard, "fetchText", fetch_text.clone());
+        set_data(&mut guard, "fetchStatus", fetch_status.clone());
+        set_data(
+            &mut guard,
+            "encodeURIComponent",
+            encode_uri_component.clone(),
+        );
+        set_data(
+            &mut guard,
+            "decodeURIComponent",
+            decode_uri_component.clone(),
+        );
+        set_data(&mut guard, "localStorage", local_storage.clone());
+        set_data(&mut guard, "sessionStorage", session_storage.clone());
         set_data(&mut guard, "window", Value::Object(window.clone()));
     }
 
@@ -913,6 +1240,12 @@ fn document_value(host: &HostRef) -> HostGlobals {
         clear_timeout,
         dispatch,
         Value::Object(window),
+        fetch_text,
+        fetch_status,
+        encode_uri_component,
+        decode_uri_component,
+        local_storage,
+        session_storage,
     )
 }
 
@@ -962,19 +1295,89 @@ fn dispatch_impl(
 // ---------------------------------------------------------------------------
 
 impl Runtime {
-    /// A runtime over a fresh, empty document.
+    /// A runtime over a fresh, empty document, default origin
+    /// (`http://localhost/`), private in-memory storage and a default fetch
+    /// session.
     pub fn new() -> Self {
-        Self::from_document(Document::new())
+        Self::from_parts(
+            Document::new(),
+            DEFAULT_DOCUMENT_URL,
+            StorageHandle::new(),
+            FetchSession::new(),
+        )
     }
 
-    /// A runtime over an existing arena document.
+    /// A runtime over an existing arena document, with default origin and
+    /// storage.
     ///
     /// The document is moved into shared host state; use [`Runtime::document`]
     /// and [`Runtime::document_mut`] to access it afterwards.
     pub fn from_document(doc: Document) -> Self {
-        let host = Host::new(doc);
-        let (document, console, set_timeout, clear_timeout, dispatch, window) =
-            document_value(&host);
+        Self::from_parts(
+            doc,
+            DEFAULT_DOCUMENT_URL,
+            StorageHandle::new(),
+            FetchSession::new(),
+        )
+    }
+
+    /// Use a shared Web Storage backend. Two Runtimes with the same handle
+    /// share `localStorage` data (and the same in-memory `sessionStorage`
+    /// compartments), while origins still isolate each other.
+    pub fn with_storage(storage: StorageHandle) -> Self {
+        Self::from_parts(
+            Document::new(),
+            DEFAULT_DOCUMENT_URL,
+            storage,
+            FetchSession::new(),
+        )
+    }
+
+    /// Use a preconfigured [`FetchSession`] (for example one with an injected
+    /// deterministic transport, cache policy or clock).
+    pub fn with_fetch_session(session: FetchSession) -> Self {
+        Self::from_parts(
+            Document::new(),
+            DEFAULT_DOCUMENT_URL,
+            StorageHandle::new(),
+            session,
+        )
+    }
+
+    /// Use a deterministic fetch transport instead of real TCP/TLS. No socket
+    /// is opened; the transport sees the fully built request.
+    pub fn with_fetch_transport<F>(transport: F) -> Self
+    where
+        F: FnMut(
+                &gudea_network::fetch::ParsedUrl,
+                &gudea_network::http::Request,
+            ) -> Result<gudea_network::http::Response, FetchError>
+            + 'static,
+    {
+        Self::with_fetch_session(FetchSession::new().with_transport(transport))
+    }
+
+    fn from_parts(
+        doc: Document,
+        document_url: &str,
+        storage: StorageHandle,
+        fetch: FetchSession,
+    ) -> Self {
+        let host = Host::new(doc, document_url.to_string(), storage, fetch);
+        let (
+            document,
+            console,
+            set_timeout,
+            clear_timeout,
+            dispatch,
+            window,
+            fetch_text,
+            fetch_status,
+            encode_uri_component,
+            decode_uri_component,
+            local_storage,
+            session_storage,
+        ) = document_value(&host);
         let hosts = vec![
             ("document".to_string(), document),
             ("console".to_string(), console),
@@ -982,9 +1385,37 @@ impl Runtime {
             ("clearTimeout".to_string(), clear_timeout),
             ("dispatchEvent".to_string(), dispatch),
             ("window".to_string(), window),
+            ("fetchText".to_string(), fetch_text),
+            ("fetchStatus".to_string(), fetch_status),
+            ("encodeURIComponent".to_string(), encode_uri_component),
+            ("decodeURIComponent".to_string(), decode_uri_component),
+            ("localStorage".to_string(), local_storage),
+            ("sessionStorage".to_string(), session_storage),
         ];
         let interp = Interp::new_with_hosts("", hosts);
         Runtime { host, interp }
+    }
+
+    /// Document URL whose tuple origin scopes `localStorage` and
+    /// `sessionStorage`. Defaults to [`DEFAULT_DOCUMENT_URL`].
+    pub fn document_url(&self) -> String {
+        self.host.document_url.borrow().clone()
+    }
+
+    /// Change the document URL (and therefore the storage origin) at any time.
+    /// Malformed URLs fall back to the default origin.
+    pub fn set_document_url(&self, url: impl Into<String>) {
+        *self.host.document_url.borrow_mut() = url.into();
+    }
+
+    /// The Web Storage backend used by this Runtime's storage globals.
+    pub fn storage(&self) -> StorageHandle {
+        self.host.storage.clone()
+    }
+
+    /// Replace the fetch session (cache, cookie jar, transport, clock).
+    pub fn set_fetch_session(&self, session: FetchSession) {
+        *self.host.fetch.borrow_mut() = session;
     }
 
     /// Immutable access to the underlying arena document.

@@ -26,6 +26,16 @@
 //! with [`FetchSession::with_transport`] to observe the exact request headers
 //! and avoid sockets entirely.
 //!
+//! # Privacy Shield enforcement
+//!
+//! A [`FetchSession`] may carry a `gudea_privacy::RuleSet`. Before any network
+//! hop (the initial URL, an HTTPS-first upgrade, a fallback, or any redirect
+//! target) the URL is classified as a `gudea_privacy::Request` and decided by
+//! the rule set. A block returns [`FetchError::Blocked`] **before** a cache
+//! lookup, transport call or socket is attempted. [`FetchSession::check_privacy`]
+//! exposes the same allow/block verdict with the matched rule as data, and
+//! [`FetchSession::privacy_decisions`] records every enforced decision.
+//!
 //! # Scope / honest limitations
 //!
 //! * No HSTS state, no HTTP/2 or HTTP/3, no proxy/CONNECT support, no custom
@@ -43,6 +53,10 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
 
+use gudea_privacy::{
+    Action, Decision as PrivacyShieldDecision, DecisionReason, Request as PolicyRequest,
+    ResourceType, RuleSet,
+};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, StreamOwned};
 
@@ -75,9 +89,18 @@ pub struct FetchResponse {
     pub final_url: String,
 }
 
+/// The Privacy Shield rule that blocked a request, as reported in
+/// [`FetchError::Blocked`]. Both the numeric rule id (source order) and the
+/// original rule text are preserved for a future privacy dashboard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockedRule {
+    pub id: u32,
+    pub text: String,
+}
+
 /// Typed failures for [`fetch_url`]. No failure class is guessed: malformed
-/// URLs, unsupported schemes, socket I/O, TLS, HTTP parsing, and redirect
-/// loops are distinct.
+/// URLs, unsupported schemes, socket I/O, TLS, HTTP parsing, redirect
+/// loops, and Privacy Shield blocks are distinct.
 #[derive(Debug)]
 pub enum FetchError {
     InvalidUrl(String),
@@ -86,6 +109,11 @@ pub enum FetchError {
     Tls(String),
     Http(String),
     RedirectLimit(usize),
+    /// A `gudea_privacy` rule denied this URL. No socket was opened for it.
+    Blocked {
+        rule: Option<BlockedRule>,
+        url: String,
+    },
 }
 
 impl std::fmt::Display for FetchError {
@@ -97,6 +125,14 @@ impl std::fmt::Display for FetchError {
             FetchError::Tls(s) => write!(f, "TLS error: {s}"),
             FetchError::Http(s) => write!(f, "HTTP error: {s}"),
             FetchError::RedirectLimit(n) => write!(f, "redirect limit ({n}) exceeded"),
+            FetchError::Blocked { rule, url } => match rule {
+                Some(rule) => write!(
+                    f,
+                    "privacy shield blocked {url:?} by rule #{} ({})",
+                    rule.id, rule.text
+                ),
+                None => write!(f, "privacy shield blocked {url:?}"),
+            },
         }
     }
 }
@@ -121,6 +157,47 @@ impl From<ConnectionError> for FetchError {
         match e {
             ConnectionError::Io(io) => FetchError::Io(io),
             other => FetchError::Http(other.to_string()),
+        }
+    }
+}
+
+/// The Privacy Shield verdict for one URL, exposed as data so callers can
+/// log it (e.g. into a privacy dashboard). This is returned by
+/// [`FetchSession::check_privacy`] and recorded for every enforced URL in
+/// [`FetchSession::privacy_decisions`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrivacyDecision {
+    pub url: String,
+    pub resource_type: ResourceType,
+    pub action: Action,
+    pub reason: DecisionReason,
+    /// Id of the winning rule, if any.
+    pub matched_rule: Option<u32>,
+    /// Source text of the winning rule, if any.
+    pub matched_rule_text: Option<String>,
+}
+
+impl PrivacyDecision {
+    pub fn is_blocked(&self) -> bool {
+        matches!(self.action, Action::Block)
+    }
+
+    pub fn is_allowed(&self) -> bool {
+        matches!(self.action, Action::Allow)
+    }
+
+    fn from_shield(
+        url: &str,
+        resource_type: ResourceType,
+        decision: PrivacyShieldDecision,
+    ) -> Self {
+        PrivacyDecision {
+            url: url.to_string(),
+            resource_type,
+            action: decision.action,
+            reason: decision.reason,
+            matched_rule: decision.matched_rule,
+            matched_rule_text: decision.matched_rule_text,
         }
     }
 }
@@ -466,7 +543,10 @@ pub type FetchTransport = dyn FnMut(&ParsedUrl, &Request) -> Result<Response, Fe
 /// * a [`CookieJar`] populated from `Set-Cookie` and consulted for every
 ///   outgoing request (including redirect hops);
 /// * an HTTPS-first [`HttpsFirstMode`] and a redirect limit;
-/// * an injected [`SessionClock`] so all time decisions are deterministic.
+/// * an injected [`SessionClock`] so all time decisions are deterministic;
+/// * an optional Privacy Shield [`RuleSet`], consulted before *every*
+///   network hop (initial URL and redirects), plus the page host used for
+///   third-party/domain rule options and a log of all decisions.
 pub struct FetchSession {
     cache: HttpCache,
     cookies: CookieJar,
@@ -474,6 +554,9 @@ pub struct FetchSession {
     clock: SessionClock,
     redirect_limit: usize,
     transport: Option<Box<FetchTransport>>,
+    privacy: Option<RuleSet>,
+    page_host: Option<String>,
+    privacy_decisions: Vec<PrivacyDecision>,
 }
 
 impl std::fmt::Debug for FetchSession {
@@ -485,6 +568,12 @@ impl std::fmt::Debug for FetchSession {
             .field("clock", &self.clock)
             .field("redirect_limit", &self.redirect_limit)
             .field("transport", &self.transport.as_ref().map(|_| "<injected>"))
+            .field(
+                "privacy_rules",
+                &self.privacy.as_ref().map_or(0, RuleSet::len),
+            )
+            .field("page_host", &self.page_host)
+            .field("privacy_decisions", &self.privacy_decisions.len())
             .finish()
     }
 }
@@ -511,6 +600,9 @@ impl FetchSession {
             clock: SessionClock::System,
             redirect_limit: DEFAULT_REDIRECT_LIMIT,
             transport: None,
+            privacy: None,
+            page_host: None,
+            privacy_decisions: Vec::new(),
         }
     }
 
@@ -584,16 +676,147 @@ impl FetchSession {
         &mut self.cookies
     }
 
+    // -----------------------------------------------------------------------
+    // Privacy Shield integration
+    // -----------------------------------------------------------------------
+
+    /// Attach a Privacy Shield rule set. Every URL fetched through this
+    /// session (initial URL and each redirect target) is classified before
+    /// any cache lookup, transport call or socket is attempted. `None`
+    /// (the default) means no filtering.
+    pub fn with_privacy(mut self, rules: RuleSet) -> Self {
+        self.privacy = Some(rules);
+        self
+    }
+
+    /// Replace this session's Privacy Shield rule set.
+    pub fn set_privacy(&mut self, rules: RuleSet) -> &mut Self {
+        self.privacy = Some(rules);
+        self
+    }
+
+    /// Remove the Privacy Shield rule set (restore unfiltered fetching).
+    pub fn clear_privacy(&mut self) -> &mut Self {
+        self.privacy = None;
+        self
+    }
+
+    /// The attached rule set, if any.
+    pub fn privacy_rules(&self) -> Option<&RuleSet> {
+        self.privacy.as_ref()
+    }
+
+    /// Override the page host used for `$third-party` / `$domain=` matching.
+    /// When unset, the host of the navigation URL is used.
+    pub fn set_page_host(&mut self, host: impl Into<String>) -> &mut Self {
+        self.page_host = Some(host.into());
+        self
+    }
+
+    /// The explicit page host override, if any.
+    pub fn page_host(&self) -> Option<&str> {
+        self.page_host.as_deref()
+    }
+
+    /// Classify `url` without changing session state or touching the network.
+    /// With no rule set attached this returns an allow decision with
+    /// `AllowedNoMatch` and no matched rule. Callers that want to log every
+    /// enforced decision can read [`FetchSession::privacy_decisions`].
+    pub fn check_privacy(&self, url: &str, resource_type: ResourceType) -> PrivacyDecision {
+        let page_host = self.page_host.as_deref().unwrap_or("");
+        self.privacy_decision(url, resource_type, page_host)
+    }
+
+    /// Every decision enforced by this session so far, in URL order.
+    pub fn privacy_decisions(&self) -> &[PrivacyDecision] {
+        &self.privacy_decisions
+    }
+
+    /// Take (and clear) the enforced decision log, e.g. for reporting.
+    pub fn take_privacy_decisions(&mut self) -> Vec<PrivacyDecision> {
+        std::mem::take(&mut self.privacy_decisions)
+    }
+
+    fn privacy_decision(
+        &self,
+        url: &str,
+        resource_type: ResourceType,
+        page_host: &str,
+    ) -> PrivacyDecision {
+        let decision = match &self.privacy {
+            Some(rules) => rules.check(&PolicyRequest::from_url(url, resource_type, page_host)),
+            None => PrivacyShieldDecision {
+                action: Action::Allow,
+                reason: DecisionReason::AllowedNoMatch,
+                matched_rule: None,
+                matched_rule_text: None,
+            },
+        };
+        PrivacyDecision::from_shield(url, resource_type, decision)
+    }
+
+    /// Record the decision and fail with [`FetchError::Blocked`] before any
+    /// socket/transport is used. This is the single choke point for both the
+    /// initial URL and redirect hops.
+    fn enforce_privacy(
+        &mut self,
+        url: &str,
+        resource_type: ResourceType,
+        page_host: &str,
+    ) -> Result<(), FetchError> {
+        let decision = self.privacy_decision(url, resource_type, page_host);
+        let blocked = decision.is_blocked();
+        self.privacy_decisions.push(decision.clone());
+        if blocked {
+            let rule = match (decision.matched_rule, decision.matched_rule_text) {
+                (Some(id), Some(text)) => Some(BlockedRule { id, text }),
+                (Some(id), None) => Some(BlockedRule {
+                    id,
+                    text: format!("#{id}"),
+                }),
+                (None, _) => None,
+            };
+            Err(FetchError::Blocked {
+                rule,
+                url: url.to_string(),
+            })
+        } else {
+            Ok(())
+        }
+    }
+
     /// Fetch `url` using this session's cache, cookies and HTTPS-first policy.
     ///
     /// Fresh cache entries are served without a request. Stale entries are
     /// revalidated with conditional headers and `304` responses are merged
     /// with the stored body. `Set-Cookie` values from every response are
     /// stored, and matching `Cookie` headers are attached to every request.
+    ///
+    /// Navigations are classified as [`ResourceType::Document`]; use
+    /// [`FetchSession::fetch_with_type`] for subresource requests. When a
+    /// Privacy Shield rule blocks a URL, this returns
+    /// [`FetchError::Blocked`] before any socket is opened.
     pub fn fetch(&mut self, url: &str) -> Result<FetchResponse, FetchError> {
+        self.fetch_with_type(url, ResourceType::Document)
+    }
+
+    /// Like [`FetchSession::fetch`], but classifies the request with an
+    /// explicit [`ResourceType`] so `$script`/`$image`/… rules apply.
+    pub fn fetch_with_type(
+        &mut self,
+        url: &str,
+        resource_type: ResourceType,
+    ) -> Result<FetchResponse, FetchError> {
         // Validate the user-supplied URL up front so unsupported schemes fail
         // before any connection (or transport call) is attempted.
         let original = parse_url(url)?;
+        let page_host = self
+            .page_host
+            .clone()
+            .unwrap_or_else(|| original.host.clone());
+        // Check the caller-supplied URL *before* HTTPS-first rewrites it, so a
+        // rule written for the http URL cannot be bypassed by an upgrade.
+        self.enforce_privacy(url, resource_type, &page_host)?;
         let initial = choose_initial_url(url, self.mode)?;
         let upgraded = initial != url;
         let mut current = initial;
@@ -601,6 +824,11 @@ impl FetchSession {
         let mut fallback_used = false;
 
         loop {
+            // Every hop (including each redirect target) is classified before
+            // the cache is consulted and before any network I/O.
+            if current != url {
+                self.enforce_privacy(&current, resource_type, &page_host)?;
+            }
             let parsed = parse_url(&current)?;
             let now = self.clock.now();
             let key = cache_key(&current);
@@ -866,6 +1094,9 @@ fn read_response_from<R: Read>(reader: &mut R) -> Result<Response, FetchError> {
 
 #[cfg(test)]
 mod session_tests;
+
+#[cfg(test)]
+mod privacy_tests;
 
 #[cfg(test)]
 mod tests {

@@ -44,6 +44,10 @@
 //! - `float` and `clear` are non-inherited enum properties (initial `none`
 //!   each); explicit `inherit` reaches the parent's computed value —
 //!   **Implemented and tested**.
+//! - Grid properties (track lists and line placements) are non-inherited;
+//!   explicit `inherit` works. Track percentages stay in
+//!   [`gudea_css::TrackBreadth`] for layout to resolve against the grid
+//!   container's content box — **Implemented and tested**.
 //! - Colors: see [`crate::values::parse_color`]; `currentcolor` resolves to
 //!   the element's computed `color` (for `color` itself: the inherited
 //!   color). Per-side border colors (`border-color`, `border-*-color`, the
@@ -612,6 +616,73 @@ fn compute_element(
         pv(parent, |s| s.column_gap, init.column_gap),
         init.column_gap,
         &ctx,
+    );
+
+    // Grid properties (all non-inherited; percentages stay in TrackBreadth
+    // for layout to resolve against the grid container's content box).
+    out.grid_template_columns = resolve_with(
+        &cands,
+        Property::GridTemplateColumns,
+        pv(
+            parent,
+            |s| s.grid_template_columns,
+            init.grid_template_columns,
+        ),
+        init.grid_template_columns,
+        |spec| match spec {
+            SpecValue::Tracks(v) => Some(v),
+            _ => None,
+        },
+    );
+    out.grid_template_rows = resolve_with(
+        &cands,
+        Property::GridTemplateRows,
+        pv(parent, |s| s.grid_template_rows, init.grid_template_rows),
+        init.grid_template_rows,
+        |spec| match spec {
+            SpecValue::Tracks(v) => Some(v),
+            _ => None,
+        },
+    );
+    out.grid_column_start = resolve_with(
+        &cands,
+        Property::GridColumnStart,
+        pv(parent, |s| s.grid_column_start, init.grid_column_start),
+        init.grid_column_start,
+        |spec| match spec {
+            SpecValue::GridLine(v) => Some(v),
+            _ => None,
+        },
+    );
+    out.grid_column_end = resolve_with(
+        &cands,
+        Property::GridColumnEnd,
+        pv(parent, |s| s.grid_column_end, init.grid_column_end),
+        init.grid_column_end,
+        |spec| match spec {
+            SpecValue::GridLine(v) => Some(v),
+            _ => None,
+        },
+    );
+    out.grid_row_start = resolve_with(
+        &cands,
+        Property::GridRowStart,
+        pv(parent, |s| s.grid_row_start, init.grid_row_start),
+        init.grid_row_start,
+        |spec| match spec {
+            SpecValue::GridLine(v) => Some(v),
+            _ => None,
+        },
+    );
+    out.grid_row_end = resolve_with(
+        &cands,
+        Property::GridRowEnd,
+        pv(parent, |s| s.grid_row_end, init.grid_row_end),
+        init.grid_row_end,
+        |spec| match spec {
+            SpecValue::GridLine(v) => Some(v),
+            _ => None,
+        },
     );
 
     // Fonts.

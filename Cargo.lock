@@ -593,7 +593,10 @@ dependencies = [
  "gudea-html",
  "gudea-javascript",
  "gudea-layout",
+ "gudea-network",
+ "gudea-privacy",
  "gudea-renderer",
+ "gudea-webapi",
 ]
 
 [[package]]
@@ -606,6 +609,7 @@ dependencies = [
  "gudea-html",
  "gudea-javascript",
  "gudea-layout",
+ "gudea-privacy",
  "gudea-renderer",
  "gudea-webapi",
 ]
@@ -649,6 +653,7 @@ dependencies = [
 name = "gudea-network"
 version = "0.1.0"
 dependencies = [
+ "gudea-privacy",
  "rustls",
  "webpki-roots 0.26.11",
 ]
@@ -719,6 +724,9 @@ dependencies = [
  "gudea-engine",
  "gudea-html",
  "gudea-javascript",
+ "gudea-network",
+ "gudea-security",
+ "gudea-storage",
 ]
 
 [[package]]

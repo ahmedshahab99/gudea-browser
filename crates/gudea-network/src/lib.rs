@@ -84,6 +84,13 @@
 //!   the Mozilla root bundle, DNS/IP server-name validation, and real GET
 //!   fetches against a loopback server. No test reads the clock or needs the
 //!   internet.
+//! * Privacy Shield enforcement in [`fetch::FetchSession`]: an optional
+//!   `gudea_privacy::RuleSet` classifies the initial URL, HTTPS-first upgrade,
+//!   fallback and every redirect target *before* any cache lookup, transport
+//!   call or socket. Blocks return the typed [`fetch::FetchError::Blocked`]
+//!   with the matched rule and URL; [`fetch::FetchSession::check_privacy`]
+//!   and [`fetch::FetchSession::privacy_decisions`] expose verdicts as data.
+//!   Deterministic injected-transport tests prove no socket is touched.
 //!
 //! ### Documented simplifications (honest scope)
 //!
