@@ -37,6 +37,11 @@
 //!   (`InProgress` → `Complete`/`Cancelled`/`Failed`), byte totals and
 //!   listing by state/time. **Status: Implemented but not fully tested**
 //!   (resume of partial downloads is **Planned**).
+//! * [`download_records`] — **versioned**, corruption-tolerant download
+//!   records for the richer `gudea-downloads` state machine
+//!   (`Queued → Active → Paused → Completed/Failed/Canceled`), with byte-range
+//!   resume fields and caller-injected timing. **Status: Implemented and
+//!   tested.**
 //! * [`webstorage`] — the Rust backend for `localStorage`/`sessionStorage`:
 //!   origin-scoped compartments, deterministic key order, per-compartment
 //!   byte quota, versioned persistence of `local`, memory-only `session`.
@@ -110,6 +115,7 @@
 pub mod bookmarks;
 pub mod checksum;
 pub mod codec;
+pub mod download_records;
 pub mod downloads;
 pub mod history;
 pub mod kv;
@@ -118,6 +124,10 @@ pub mod versioned;
 pub mod webstorage;
 
 pub use bookmarks::{Bookmarks, Node, NodeKind};
+pub use download_records::{
+    decode_record, encode_record, DownloadPhase, DownloadRecordError, DownloadRecords,
+    VersionedDownloadRecord, DOWNLOAD_RECORD_VERSION,
+};
 pub use downloads::{DownloadRecord, DownloadState, Downloads};
 pub use history::{History, HistoryQuery, Visit};
 pub use kv::{KvEngine, KvStore};

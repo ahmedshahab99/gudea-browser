@@ -43,13 +43,19 @@
 //!
 //! - Scope chains, `var`/`let`/`const`, TDZ, closures — **Implemented and
 //!   tested**.
-//! - `with`/direct-`eval` dictionary environments, module live bindings,
-//!   compile-time scope analysis / upvalues — **Planned**.
+//! - `with`/direct-`eval` dictionary environments, compile-time scope
+//!   analysis / upvalues — **Planned**.
+//! - **Module live bindings** — **Implemented and tested** (see
+//!   [`crate::module`]): an import binding is an [`Accessor`]-backed slot that
+//!   reads through to the exporting module's environment at every access, so
+//!   later writes in the exporter are observed. Assignment to an import is a
+//!   runtime `TypeError` (the spec's early error is not implemented).
 
 use crate::error::{JsError, JsErrorKind};
 use crate::value::Value;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::fmt;
 use std::rc::Rc;
 
 /// Shared handle to an environment.
@@ -70,17 +76,37 @@ pub enum BindingKind {
     Function,
     /// Engine-provided binding (`undefined`, `NaN`, ...).
     Builtin,
+    /// ES module import binding (read-through accessor, read-only).
+    Import,
+}
+
+/// A live binding slot: reads (and optional writes) go through closures
+/// instead of a stored value. Used by the ES module runtime for imports.
+#[derive(Clone)]
+pub struct Accessor {
+    /// Read the current value from the source binding.
+    pub get: Rc<dyn Fn() -> Result<Value, JsError>>,
+    /// Write-through, when the binding is writable. `None` = read-only.
+    pub set: Option<Rc<dyn Fn(Value) -> Result<(), JsError>>>,
+}
+
+impl fmt::Debug for Accessor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Accessor")
+    }
 }
 
 /// One name binding in an environment.
 #[derive(Debug, Clone)]
 pub struct Binding {
-    /// Current value.
+    /// Current value (unused when `accessor` is present).
     pub value: Value,
     /// Binding kind (const-ness is checked on assignment).
     pub kind: BindingKind,
     /// `false` while a `let`/`const` binding is in its temporal dead zone.
     pub initialized: bool,
+    /// Live read-through slot for module imports (`None` for ordinary slots).
+    pub accessor: Option<Accessor>,
 }
 
 /// A lexical environment: bindings plus the enclosing environment.
@@ -132,6 +158,29 @@ impl Env {
                 value,
                 kind,
                 initialized,
+                accessor: None,
+            },
+        );
+    }
+
+    /// Declare a **live import binding**: every read invokes `get`, so the
+    /// importing module observes later writes in the exporting module.
+    /// Imports are read-only (assignment raises `TypeError`).
+    pub fn declare_accessor<F>(env: &EnvRef, name: &str, get: F)
+    where
+        F: Fn() -> Result<Value, JsError> + 'static,
+    {
+        let mut e = env.borrow_mut();
+        e.bindings.insert(
+            name.to_string(),
+            Binding {
+                value: Value::Undefined,
+                kind: BindingKind::Import,
+                initialized: true,
+                accessor: Some(Accessor {
+                    get: Rc::new(get),
+                    set: None,
+                }),
             },
         );
     }
@@ -143,6 +192,7 @@ impl Env {
             value: Value::Undefined,
             kind,
             initialized: false,
+            accessor: None,
         });
     }
 
@@ -154,10 +204,12 @@ impl Env {
             value: Value::Undefined,
             kind,
             initialized: true,
+            accessor: None,
         });
         b.value = value;
         b.kind = kind;
         b.initialized = true;
+        b.accessor = None;
     }
 
     /// Hoist a `var` name to the nearest function/global scope (no-op when
@@ -173,6 +225,7 @@ impl Env {
                         value: Value::Undefined,
                         kind: BindingKind::Var,
                         initialized: true,
+                        accessor: None,
                     });
                     return;
                 }
@@ -211,7 +264,10 @@ impl Env {
                             crate::span::Span::default(),
                         ));
                     }
-                    return Ok(Some(b.value.clone()));
+                    return match &b.accessor {
+                        Some(acc) => (acc.get)().map(Some),
+                        None => Ok(Some(b.value.clone())),
+                    };
                 }
                 e.outer.clone()
             };
@@ -231,6 +287,15 @@ impl Env {
             let next = {
                 let mut e = cur.borrow_mut();
                 if let Some(b) = e.bindings.get_mut(name) {
+                    if let Some(acc) = &b.accessor {
+                        return match &acc.set {
+                            Some(set) => set(value).map(|_| true),
+                            None => Err(JsError::type_error(
+                                format!("Assignment to import binding '{name}'"),
+                                crate::span::Span::default(),
+                            )),
+                        };
+                    }
                     if matches!(b.kind, BindingKind::Const) {
                         return Err(JsError::type_error(
                             format!("Assignment to constant variable '{name}'"),

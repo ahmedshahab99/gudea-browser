@@ -17,6 +17,11 @@
 //!   and `marker-position` are **Planned**).
 //! * `display: inline` builds [`BoxKind::Inline`] boxes; `display:
 //!   inline-block` builds atomic [`BoxKind::InlineBlock`] boxes.
+//! * The CSS table display values build [`BoxKind::Table`],
+//!   [`BoxKind::InlineTable`], [`BoxKind::TableRowGroup`],
+//!   [`BoxKind::TableRow`] and [`BoxKind::TableCell`] boxes (laid out by
+//!   `crate::table`). Table internals are not wrapped in anonymous blocks;
+//!   cell content is a block container.
 //! * Block containers with mixed block-level and inline-level children wrap
 //!   maximal runs of inline-level children in anonymous block boxes.
 //! * Absolutely/fixed positioned elements are blockified and kept as children
@@ -122,6 +127,13 @@ fn build_node(
                     DisplayMode::ListItem => BoxKind::ListItem,
                     DisplayMode::Inline => BoxKind::Inline,
                     DisplayMode::InlineBlock => BoxKind::InlineBlock,
+                    DisplayMode::Table => BoxKind::Table,
+                    DisplayMode::InlineTable => BoxKind::InlineTable,
+                    DisplayMode::TableRow => BoxKind::TableRow,
+                    DisplayMode::TableCell => BoxKind::TableCell,
+                    DisplayMode::TableHeaderGroup
+                    | DisplayMode::TableRowGroup
+                    | DisplayMode::TableFooterGroup => BoxKind::TableRowGroup,
                     DisplayMode::None => return None,
                 }
             };
@@ -184,7 +196,11 @@ fn build_children(
     let flex_container = matches!(parent_kind, BoxKind::Flex | BoxKind::InlineFlex);
     let block_container = matches!(
         parent_kind,
-        BoxKind::Block | BoxKind::AnonymousBlock | BoxKind::ListItem | BoxKind::InlineBlock
+        BoxKind::Block
+            | BoxKind::AnonymousBlock
+            | BoxKind::ListItem
+            | BoxKind::InlineBlock
+            | BoxKind::TableCell
     );
     let has_block = raw.iter().any(|(_, l)| *l == Level::Block);
     if !flex_container && (!block_container || !has_block) {

@@ -26,7 +26,9 @@
 //!    line/span placement, block-axis alignment). The four min/max size
 //!    constraints are clamped in every path with exact
 //!    [`BoxSizing`](gudea_engine::style::BoxSizing) interaction (see
-//!    [`constraints`]). In-tree coordinates:
+//!    [`constraints`]). Table containers use [`table`] (rows/cells, fixed and
+//!    auto column sizing, border spacing, cell heights and cell vertical
+//!    alignment). In-tree coordinates:
 //!    absolute `x`, `y` relative to the box's own border top; the parent then
 //!    places the box.
 //! 3. [`positioning_pass`]-style positioning — relative offsets shift
@@ -114,6 +116,13 @@
 //!   preservation when only one axis is given, block/inline participation,
 //!   a documented placeholder box for broken sources, and a 64-entry LRU
 //!   decode cache keyed by source string.
+//! * Tables ([`table`], documented subset): `display: table`/`inline-table`
+//!   with `table-row`/`table-cell` and the three row-group displays;
+//!   `table-layout: fixed` (explicit first-row widths, leftover distributed)
+//!   and `auto` (content-sized columns, leftover distributed); row heights
+//!   from cell content; `border-collapse: collapse|separate` with
+//!   `border-spacing`; cell padding/border; `vertical-align:
+//!   top|middle|bottom`; nested tables and `inline-table` shrink-to-fit.
 //!
 //! **Implemented but not fully tested**:
 //! * Shrink-to-fit widths (inline-block `width: auto`, absolute boxes with a
@@ -130,8 +139,12 @@
 //!   newline emits an empty final line.
 //!
 //! **Planned** (unsupported — not faked):
-//! * Tables, baseline alignment, `wrap-reverse`, intrinsic flex sizing and
-//!   fragmentation (pagination/columns). Grid non-goals (all unsupported,
+//! * Full CSS 2.1 table layout (see [`table`] for the supported subset and
+//!   non-goals: no row/col spans without span data, no table caption,
+//!   no border merging in `collapse` mode, no vertical border-spacing
+//!   collapsing, no fragmentation). Baseline alignment, `wrap-reverse`,
+//!   intrinsic flex sizing and fragmentation (pagination/columns). Grid
+//!   non-goals (all unsupported,
 //!   never faked): implicit named lines/areas, `auto-fit`/`auto-fill`,
 //!   dense packing, subgrid, `justify-items`/`justify-self`/`align-content`,
 //!   `minmax()`/`fit-content()`, grid item `order`, grid fragmentation.
@@ -167,6 +180,7 @@ mod flex;
 mod grid;
 mod inline;
 mod position;
+mod table;
 mod tree;
 
 pub use constraints::{AlignContent, LayoutConstraints, LayoutExtras, LayoutJustifyContent};

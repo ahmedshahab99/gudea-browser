@@ -49,6 +49,21 @@ pub enum BoxKind {
     /// block-like, [`LayoutBox::is_block_level`] reports it as block-level so
     /// it participates in block formatting normally too.
     Image,
+    /// A block-level table (`display: table`). Its children are rows and/or
+    /// row groups; laid out by [`crate::table`].
+    Table,
+    /// An atomic inline-level table (`display: inline-table`), laid out by
+    /// [`crate::table`] as a shrink-to-fit atomic inline box.
+    InlineTable,
+    /// A table row group (`table-header-group`/`table-row-group`/
+    /// `table-footer-group`). Internal box laid out by [`crate::table`].
+    TableRowGroup,
+    /// A table row (`display: table-row`). Internal box laid out by
+    /// [`crate::table`].
+    TableRow,
+    /// A table cell (`display: table-cell`). Its content is laid out by
+    /// [`crate::block`] at the column width from [`crate::table`].
+    TableCell,
 }
 
 impl BoxKind {
@@ -62,6 +77,8 @@ impl BoxKind {
                 | BoxKind::Grid
                 | BoxKind::AnonymousBlock
                 | BoxKind::ListItem
+                | BoxKind::Table
+                | BoxKind::TableRowGroup
         )
     }
 

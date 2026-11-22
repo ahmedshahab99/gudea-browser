@@ -1,6 +1,7 @@
 //! The host runtime: an arena `Document`, captured console, deterministic
 //! timers, an event registry, and a JavaScript interpreter wired together.
 
+use crate::platform::{ParamsRef, UrlData};
 use gudea_css::parse_selectors;
 use gudea_dom::{
     DispatchError, Document, Event, EventInit, EventRegistry, ListenerId, ListenerOptions,
@@ -26,6 +27,11 @@ const NODE_TOKEN_KEY: &str = "\u{0}gudea_node";
 /// Hidden data property associating a JS event object (or a per-listener event
 /// snapshot) with the shared [`EventState`] it reads and mutates.
 const EVENT_STATE_KEY: &str = "\u{0}gudea_event";
+
+/// Hidden data property on the platform API objects (`URL`,
+/// `URLSearchParams`, `Blob`) carrying the token that indexes their Rust state
+/// in the corresponding [`Host`] map.
+pub(crate) const PLATFORM_STATE_KEY: &str = "\u{0}gudea_platform";
 
 /// Document URL used when a [`Runtime`] is created without an explicit URL.
 /// Its origin (`http://localhost`) is also the fallback for malformed URLs.
@@ -235,6 +241,16 @@ pub(crate) struct Host {
     /// pump. Checked before each callback so a clear from one callback can
     /// suppress a later callback in the same pump.
     cancelled: RefCell<HashSet<u64>>,
+    /// Shared state behind the high-value platform APIs (see
+    /// [`crate::platform`]). Each JS wrapper object carries a hidden token
+    /// ([`PLATFORM_STATE_KEY`]) indexing exactly one of these maps.
+    pub(crate) next_platform_token: Cell<u64>,
+    pub(crate) url_states: RefCell<HashMap<u64, Rc<RefCell<UrlData>>>>,
+    pub(crate) param_states: RefCell<HashMap<u64, ParamsRef>>,
+    pub(crate) blob_states: RefCell<HashMap<u64, Rc<RefCell<Vec<u8>>>>>,
+    /// One cached `URLSearchParams` JS object per `URL` token, so repeated
+    /// `url.searchParams` reads are reference-identical (as in the DOM).
+    pub(crate) search_params_values: RefCell<HashMap<u64, Value>>,
 }
 
 pub(crate) type HostRef = Rc<Host>;
@@ -264,6 +280,11 @@ impl Host {
             event_states: RefCell::new(HashMap::new()),
             next_event_token: Cell::new(1),
             cancelled: RefCell::new(HashSet::new()),
+            next_platform_token: Cell::new(1),
+            url_states: RefCell::new(HashMap::new()),
+            param_states: RefCell::new(HashMap::new()),
+            blob_states: RefCell::new(HashMap::new()),
+            search_params_values: RefCell::new(HashMap::new()),
         })
     }
 
@@ -276,13 +297,20 @@ impl Host {
         self.event_states.borrow_mut().insert(token, state.clone());
         state
     }
+
+    /// Fresh, process-local token for a platform API wrapper object.
+    pub(crate) fn next_platform_token(&self) -> u64 {
+        let token = self.next_platform_token.get();
+        self.next_platform_token.set(token + 1);
+        token
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Small helpers for building JS values
 // ---------------------------------------------------------------------------
 
-fn type_error(msg: impl Into<String>) -> JsError {
+pub(crate) fn type_error(msg: impl Into<String>) -> JsError {
     JsError::type_error(msg, Span::default())
 }
 
@@ -290,7 +318,7 @@ fn dom_error(e: gudea_dom::DomError) -> JsError {
     type_error(format!("DOM operation failed: {e}"))
 }
 
-fn native(
+pub(crate) fn native(
     name: &str,
     f: impl Fn(Option<Value>, &[Value]) -> Result<Value, JsError> + 'static,
 ) -> Value {
@@ -303,14 +331,19 @@ fn native(
     ))
 }
 
-fn set_data(obj: &mut JsObject, key: &str, value: Value) {
+pub(crate) fn set_data(obj: &mut JsObject, key: &str, value: Value) {
     if !obj.props.contains_key(key) {
         obj.prop_order.push(key.to_string());
     }
     obj.props.insert(key.to_string(), Property::Data(value));
 }
 
-fn set_accessor(obj: &mut JsObject, key: &str, getter: Option<Value>, setter: Option<Value>) {
+pub(crate) fn set_accessor(
+    obj: &mut JsObject,
+    key: &str,
+    getter: Option<Value>,
+    setter: Option<Value>,
+) {
     if !obj.props.contains_key(key) {
         obj.prop_order.push(key.to_string());
     }
@@ -352,7 +385,7 @@ fn this_token(this: Option<Value>, host: &HostRef) -> Result<NodeId, JsError> {
     node_id_of(this.as_ref(), host)
 }
 
-fn arg_string(args: &[Value], index: usize, name: &str) -> Result<String, JsError> {
+pub(crate) fn arg_string(args: &[Value], index: usize, name: &str) -> Result<String, JsError> {
     args.get(index)
         .ok_or_else(|| type_error(format!("{name} requires an argument")))?
         .to_js_string()
@@ -361,7 +394,7 @@ fn arg_string(args: &[Value], index: usize, name: &str) -> Result<String, JsErro
 /// Read a property from a plain JS init object (own properties and prototype
 /// chain). Missing properties yield `undefined` rather than an error, which is
 /// what the `EventInit` / `CustomEventInit` dictionary defaults need.
-fn get_prop(value: &Value, key: &str) -> Value {
+pub(crate) fn get_prop(value: &Value, key: &str) -> Value {
     match find_property_raw(value, key) {
         Some(Property::Data(v)) => v,
         Some(Property::Accessor {
@@ -1168,9 +1201,9 @@ fn make_event_value(host: &HostRef, event: &Event, state: &EventStateRef) -> Val
 // network / URI / Web Storage host bindings
 // ---------------------------------------------------------------------------
 
-const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
+pub(crate) const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
 
-fn hex_value(byte: u8) -> Option<u8> {
+pub(crate) fn hex_value(byte: u8) -> Option<u8> {
     match byte {
         b'0'..=b'9' => Some(byte - b'0'),
         b'a'..=b'f' => Some(byte - b'a' + 10),
@@ -1364,8 +1397,15 @@ fn make_storage_value(host: &HostRef, area: StorageArea) -> Value {
 
 /// (document, console, setTimeout, clearTimeout, setInterval, clearInterval,
 ///  Event, CustomEvent, dispatchEvent, window, fetchText, fetchStatus,
-///  encodeURIComponent, decodeURIComponent, localStorage, sessionStorage)
+///  encodeURIComponent, decodeURIComponent, localStorage, sessionStorage,
+///  URL, URLSearchParams, TextEncoder, TextDecoder, Blob, structuredClone)
 type HostGlobals = (
+    Value,
+    Value,
+    Value,
+    Value,
+    Value,
+    Value,
     Value,
     Value,
     Value,
@@ -1690,6 +1730,8 @@ fn document_value(host: &HostRef) -> HostGlobals {
     let (encode_uri_component, decode_uri_component) = make_uri_globals();
     let local_storage = make_storage_value(host, StorageArea::Local);
     let session_storage = make_storage_value(host, StorageArea::Session);
+    let (url_ctor, params_ctor, text_encoder_ctor, text_decoder_ctor, blob_ctor, structured_clone) =
+        crate::platform::platform_globals(host);
 
     let window = JsObject::ordinary(None);
     {
@@ -1718,6 +1760,12 @@ fn document_value(host: &HostRef) -> HostGlobals {
         );
         set_data(&mut guard, "localStorage", local_storage.clone());
         set_data(&mut guard, "sessionStorage", session_storage.clone());
+        set_data(&mut guard, "URL", url_ctor.clone());
+        set_data(&mut guard, "URLSearchParams", params_ctor.clone());
+        set_data(&mut guard, "TextEncoder", text_encoder_ctor.clone());
+        set_data(&mut guard, "TextDecoder", text_decoder_ctor.clone());
+        set_data(&mut guard, "Blob", blob_ctor.clone());
+        set_data(&mut guard, "structuredClone", structured_clone.clone());
         set_data(&mut guard, "window", Value::Object(window.clone()));
     }
 
@@ -1750,6 +1798,12 @@ fn document_value(host: &HostRef) -> HostGlobals {
         decode_uri_component,
         local_storage,
         session_storage,
+        url_ctor,
+        params_ctor,
+        text_encoder_ctor,
+        text_decoder_ctor,
+        blob_ctor,
+        structured_clone,
     )
 }
 
@@ -1894,6 +1948,12 @@ impl Runtime {
             decode_uri_component,
             local_storage,
             session_storage,
+            url_ctor,
+            params_ctor,
+            text_encoder_ctor,
+            text_decoder_ctor,
+            blob_ctor,
+            structured_clone,
         ) = document_value(&host);
         let hosts = vec![
             ("document".to_string(), document),
@@ -1912,6 +1972,12 @@ impl Runtime {
             ("decodeURIComponent".to_string(), decode_uri_component),
             ("localStorage".to_string(), local_storage),
             ("sessionStorage".to_string(), session_storage),
+            ("URL".to_string(), url_ctor),
+            ("URLSearchParams".to_string(), params_ctor),
+            ("TextEncoder".to_string(), text_encoder_ctor),
+            ("TextDecoder".to_string(), text_decoder_ctor),
+            ("Blob".to_string(), blob_ctor),
+            ("structuredClone".to_string(), structured_clone),
         ];
         let interp = Interp::new_with_hosts("", hosts);
         Runtime { host, interp }

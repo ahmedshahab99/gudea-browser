@@ -44,6 +44,11 @@
 //! - `float` and `clear` are non-inherited enum properties (initial `none`
 //!   each); explicit `inherit` reaches the parent's computed value —
 //!   **Implemented and tested**.
+//! - CSS table properties (`border-collapse`, `table-layout`,
+//!   `vertical-align`, `border-spacing`) are non-inherited; explicit
+//!   `inherit` works. `border-spacing` lengths resolve to pixels against the
+//!   element's font-size (`em`/`rem`) — percentages are rejected by the
+//!   parser — **Implemented and tested**.
 //! - Grid properties (track lists and line placements) are non-inherited;
 //!   explicit `inherit` works. Track percentages stay in
 //!   [`gudea_css::TrackBreadth`] for layout to resolve against the grid
@@ -87,7 +92,7 @@ use crate::matching;
 use crate::math::{MathAxis, MathBasis};
 use crate::media::Viewport;
 use crate::style::{
-    BorderColors, Color, ComputedStyle, DisplayMode, EdgeF32, EdgeSizes, SizeValue,
+    BorderColors, BorderSpacing, Color, ComputedStyle, DisplayMode, EdgeF32, EdgeSizes, SizeValue,
 };
 use crate::values::{
     self, AbsFontSize, ColorSpec, FontSizeSpec, FontWeightSpec, GlobalKeyword, LineHeightSpec,
@@ -526,6 +531,54 @@ fn compute_element(
         init.clear,
         |spec| match spec {
             SpecValue::Clear(v) => Some(v),
+            _ => None,
+        },
+    );
+    // CSS table properties: all non-inherited (explicit `inherit` works) and
+    // the `border-spacing` lengths resolve to pixels at compute time.
+    out.border_collapse = resolve_with(
+        &cands,
+        Property::BorderCollapse,
+        pv(parent, |s| s.border_collapse, init.border_collapse),
+        init.border_collapse,
+        |spec| match spec {
+            SpecValue::BorderCollapse(v) => Some(v),
+            _ => None,
+        },
+    );
+    out.table_layout = resolve_with(
+        &cands,
+        Property::TableLayout,
+        pv(parent, |s| s.table_layout, init.table_layout),
+        init.table_layout,
+        |spec| match spec {
+            SpecValue::TableLayout(v) => Some(v),
+            _ => None,
+        },
+    );
+    out.vertical_align = resolve_with(
+        &cands,
+        Property::VerticalAlign,
+        pv(parent, |s| s.vertical_align, init.vertical_align),
+        init.vertical_align,
+        |spec| match spec {
+            SpecValue::VerticalAlign(v) => Some(v),
+            _ => None,
+        },
+    );
+    out.border_spacing = resolve_with(
+        &cands,
+        Property::BorderSpacing,
+        pv(parent, |s| s.border_spacing, init.border_spacing),
+        init.border_spacing,
+        |spec| match spec {
+            SpecValue::BorderSpacing {
+                horizontal,
+                vertical,
+            } => Some(BorderSpacing {
+                horizontal: ctx.length_px(horizontal)?.max(0.0),
+                vertical: ctx.length_px(vertical)?.max(0.0),
+            }),
             _ => None,
         },
     );

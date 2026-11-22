@@ -1,0 +1,15 @@
+[package]
+name = "gudea-font"
+description = "GUDEA Font — system font discovery, OpenType parsing, shaping and glyph mask rasterization."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+# Approved font stack (documentation/dependencies.md §3, Option A).
+# Minimal features: no autohinting, no variable-font spec extensions, no
+# serialization, no WASM shaper. `std` is required for filesystem discovery.
+read-fonts = { version = "0.47.0", default-features = false, features = ["std"] }
+skrifa = { version = "0.50.0", default-features = false, features = ["std"] }
+rustybuzz = { version = "0.20.1", default-features = false }

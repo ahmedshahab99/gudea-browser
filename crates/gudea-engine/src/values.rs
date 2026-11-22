@@ -36,11 +36,18 @@
 //! - `white-space` `normal pre nowrap` — **Implemented and tested**.
 //! - `overflow` `visible hidden auto scroll` — **Implemented and tested**.
 //! - `display` `block inline inline-block flex inline-flex grid inline-grid
-//!   list-item none` — **Implemented and tested**.
+//!   list-item table inline-table table-row table-cell table-header-group
+//!   table-row-group table-footer-group none` — **Implemented and tested**.
 //! - `float` `left right none` and `clear` `none left right both` —
 //!   **Implemented and tested**. Both are non-inherited; unsupported keywords
 //!   (`inline-start`, `inline-end`, etc.) are invalid declarations that fall
 //!   through the cascade (never faked).
+//! - Table properties: `border-collapse` (`separate`/`collapse`),
+//!   `border-spacing` (1–2 non-negative `px`/`em`/`rem` lengths, unitless zero;
+//!   percentages and `calc()` are non-goals), `table-layout` (`auto`/`fixed`)
+//!   and `vertical-align` (`baseline`/`top`/`middle`/`bottom`) —
+//!   **Implemented and tested**. All four are non-inherited; unsupported
+//!   keywords are invalid declarations (never faked).
 //! - Flexbox: `flex-direction` (`row`, `row-reverse`, `column`,
 //!   `column-reverse`), `flex-wrap` (`nowrap`, `wrap`), `justify-content`
 //!   (`flex-start`, `center`, `flex-end`, `space-between`, `space-around`),
@@ -77,10 +84,10 @@
 //!   it) — **Planned**.
 //! - `white-space: pre-wrap` / `pre-line` (the frozen [`WhiteSpaceMode`]
 //!   enum cannot represent them) — **Planned**.
-//! - `display` values `table`, `table-row`, `table-cell`, `inline-table`,
-//!   `table-caption`, `contents`, `flow-root` (the frozen [`DisplayMode`]
-//!   enum cannot represent them; note the UA table still gives table
-//!   elements `Block` display) — **Planned**.
+//! - `display` values `table-caption`, `contents`, `flow-root` (the frozen
+//!   [`DisplayMode`] enum cannot represent them) — **Planned**. The table
+//!   display values above are supported; the UA table now maps `table`/`tr`/
+//!   `td`/`th`/`thead`/`tbody`/`tfoot` to them (see [`crate::cascade`]).
 //! - `position: sticky` (the frozen [`PositionMode`] enum cannot represent
 //!   it) — **Planned**.
 //! - `overflow: clip` — **Planned**.
@@ -111,8 +118,9 @@ use crate::animation::{
 };
 use crate::math::MathExpr;
 use crate::style::{
-    AlignItems, AlignSelf, BoxSizing, Clear, Color, DisplayMode, FlexDirection, FlexWrap, Float,
-    JustifyContent, OverflowMode, PositionMode, TextAlign, WhiteSpaceMode,
+    AlignItems, AlignSelf, BorderCollapse, BoxSizing, Clear, Color, DisplayMode, FlexDirection,
+    FlexWrap, Float, JustifyContent, OverflowMode, PositionMode, TableLayout, TextAlign,
+    VerticalAlign, WhiteSpaceMode,
 };
 
 /// Initial (and root fallback) font size: CSS `medium` = 16px in GUDEA.
@@ -173,6 +181,11 @@ pub(crate) enum Property {
     GridRowEnd,
     Float,
     Clear,
+    // --- CSS table properties (additive, all non-inherited) ---
+    BorderCollapse,
+    BorderSpacing,
+    TableLayout,
+    VerticalAlign,
     // --- Transition / animation data model (additive, non-inherited) ---
     /// The `transition` shorthand (resolved directly; see module docs).
     Transition,
@@ -190,7 +203,7 @@ pub(crate) enum Property {
 
 impl Property {
     /// Number of longhand properties (for array indexing).
-    pub(crate) const COUNT: usize = 62;
+    pub(crate) const COUNT: usize = 66;
 
     /// Index of this property in cascade candidate arrays.
     pub(crate) fn index(self) -> usize {
@@ -273,6 +286,10 @@ pub(crate) fn target_for(name: &str) -> Option<Target> {
         "position" => Long(Position),
         "float" => Long(Float),
         "clear" => Long(Clear),
+        "border-collapse" => Long(BorderCollapse),
+        "border-spacing" => Long(BorderSpacing),
+        "table-layout" => Long(TableLayout),
+        "vertical-align" => Long(VerticalAlign),
         "top" => Long(Top),
         "right" => Long(Right),
         "bottom" => Long(Bottom),
@@ -444,6 +461,14 @@ pub(crate) enum SpecValue {
     Position(PositionMode),
     Float(Float),
     Clear(Clear),
+    BorderCollapse(BorderCollapse),
+    /// `border-spacing`: one length (both axes) or two (horizontal, vertical).
+    BorderSpacing {
+        horizontal: SizeSpec,
+        vertical: SizeSpec,
+    },
+    TableLayout(TableLayout),
+    VerticalAlign(VerticalAlign),
     FontSize(FontSizeSpec),
     FontWeight(FontWeightSpec),
     LineHeight(LineHeightSpec),
@@ -679,7 +704,16 @@ fn parse_display(toks: &[Token]) -> Option<SpecValue> {
             "grid" => DisplayMode::Grid,
             "inline-grid" => DisplayMode::InlineGrid,
             "list-item" => DisplayMode::ListItem,
+            "table" => DisplayMode::Table,
+            "inline-table" => DisplayMode::InlineTable,
+            "table-row" => DisplayMode::TableRow,
+            "table-cell" => DisplayMode::TableCell,
+            "table-header-group" => DisplayMode::TableHeaderGroup,
+            "table-row-group" => DisplayMode::TableRowGroup,
+            "table-footer-group" => DisplayMode::TableFooterGroup,
             "none" => DisplayMode::None,
+            // `table-caption`, `contents`, `flow-root` are unsupported values
+            // (documented, never faked): they are invalid declarations.
             _ => return None,
         }))
     })
@@ -729,6 +763,71 @@ fn parse_clear(toks: &[Token]) -> Option<SpecValue> {
             "both" => Clear::Both,
             _ => return None,
         }))
+    })
+}
+
+fn parse_border_collapse(toks: &[Token]) -> Option<SpecValue> {
+    parse_ident(toks, |n| {
+        Some(SpecValue::BorderCollapse(match n {
+            "separate" => BorderCollapse::Separate,
+            "collapse" => BorderCollapse::Collapse,
+            _ => return None,
+        }))
+    })
+}
+
+fn parse_table_layout(toks: &[Token]) -> Option<SpecValue> {
+    parse_ident(toks, |n| {
+        Some(SpecValue::TableLayout(match n {
+            "auto" => TableLayout::Auto,
+            "fixed" => TableLayout::Fixed,
+            _ => return None,
+        }))
+    })
+}
+
+fn parse_vertical_align(toks: &[Token]) -> Option<SpecValue> {
+    parse_ident(toks, |n| {
+        Some(SpecValue::VerticalAlign(match n {
+            "baseline" => VerticalAlign::Baseline,
+            "top" => VerticalAlign::Top,
+            "middle" => VerticalAlign::Middle,
+            "bottom" => VerticalAlign::Bottom,
+            // Other keywords (`sub`, `super`, lengths, percentages, ...) are
+            // Planned: invalid declarations, never faked.
+            _ => return None,
+        }))
+    })
+}
+
+/// `border-spacing`: one or two non-negative lengths (horizontal, vertical).
+/// Percentages and `calc()` are documented non-goals for this property.
+fn parse_border_spacing(toks: &[Token]) -> Option<SpecValue> {
+    fn length(t: &Token) -> Option<SizeSpec> {
+        match t {
+            Token::Number { value, .. } if *value == 0.0 => Some(SizeSpec::Px(0.0)),
+            Token::Dimension { value, unit, .. } if *value >= 0.0 => {
+                match unit.to_ascii_lowercase().as_str() {
+                    "px" => Some(SizeSpec::Px(*value as f32)),
+                    "em" => Some(SizeSpec::Em(*value as f32)),
+                    "rem" => Some(SizeSpec::Rem(*value as f32)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+    let horizontal = length(toks.first()?)?;
+    let vertical = match toks.get(1) {
+        Some(t) => length(t)?,
+        None => horizontal,
+    };
+    if toks.len() > 2 {
+        return None;
+    }
+    Some(SpecValue::BorderSpacing {
+        horizontal,
+        vertical,
     })
 }
 
@@ -1199,6 +1298,10 @@ fn parse_value_inner(prop: Property, toks: &[Token]) -> Option<SpecValue> {
         Position => parse_position(toks),
         Float => parse_float(toks),
         Clear => parse_clear(toks),
+        BorderCollapse => parse_border_collapse(toks),
+        BorderSpacing => parse_border_spacing(toks),
+        TableLayout => parse_table_layout(toks),
+        VerticalAlign => parse_vertical_align(toks),
         TextAlign => parse_text_align(toks),
         WhiteSpace => parse_white_space(toks),
         OverflowX | OverflowY => parse_overflow(toks),
@@ -2088,7 +2191,9 @@ mod tests {
     #[test]
     fn unsupported_values_are_invalid() {
         // Documented unsupported values must NOT parse (never faked).
-        assert_eq!(parse_value(Property::Display, "table"), None);
+        // Table display values are now supported (see `tests/table_style.rs`).
+        assert_eq!(parse_value(Property::Display, "table-caption"), None);
+        assert_eq!(parse_value(Property::Display, "contents"), None);
         assert_eq!(parse_value(Property::TextAlign, "justify"), None);
         assert_eq!(parse_value(Property::WhiteSpace, "pre-wrap"), None);
         assert_eq!(parse_value(Property::Position, "sticky"), None);

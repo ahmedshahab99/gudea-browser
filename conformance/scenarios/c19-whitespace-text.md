@@ -159,15 +159,14 @@ Expected DOM outline (indented, one node per line, text in double quotes, attrib
     head
     body
       textarea
-        "\n  a & b\n  c"
+        "  a & b\n  c"
 ```
 Expected serialization (the fixed point):
 ```html
-<!DOCTYPE html><html><head></head><body><textarea>
-  a &amp; b
+<!DOCTYPE html><html><head></head><body><textarea>  a &amp; b
   c</textarea></body></html>
 ```
 Expected parse errors: none
-Rules applied: 4 (RCDATA: character references are decoded into the text node and whitespace is preserved verbatim, including the newline directly after the start tag; content ends at the matching end tag), 9 (text escaping re-emits & as &amp;, keeping the fixed point)
+Rules applied: 4 (RCDATA: character references are decoded into the text node; the tokenizer emits the leading LF, but the tree builder ignores the first LF character token after `<textarea>` per WHATWG, so the DOM text starts with the spaces), 9 (the serializer emits an extra LF when a textarea's first text character is an LF, restoring the newline and keeping the fixed point; & is re-emitted as &amp;)
 
 Status: Design complete

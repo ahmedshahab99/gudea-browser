@@ -7,6 +7,24 @@ number appears here without a live measurement behind it; see
 feature matrix and [documentation/benchmarks.md](documentation/benchmarks.md)
 for how measurements are produced.
 
+## Wave 13 (10 parallel squads + integration fixes)
+
+- Real font stack: system font discovery, rustybuzz shaping, skrifa outline
+  masks with a bounded LRU; bitmap font retained as explicit fallback.
+- ES module runtime: live bindings, cycles, re-exports, namespace imports.
+- CSS table layout and HTML form model (controls, `FormData`, validation data).
+- WebSocket client subset with first-party SHA-1/base64 and deterministic masks.
+- URL/URLSearchParams, TextEncoder/Decoder, Blob and structuredClone Web APIs.
+- `gudea-downloads`, `gudea-platform` and site-isolation decision models.
+- Native settings page, Ctrl+K command palette and viewport-aware re-render.
+- Conformance c79–c86; the c19 textarea oracle was corrected to the real
+  WHATWG parse/serialize fixed point, and the font scenario is now verified.
+
+Verification: 2899 tests passed, 0 failed; conformance 86 files / 351
+scenarios / 349 verified / 1 allowlisted / 0 failing / 1 pending (dynamic
+`import()` non-goal); `cargo deny check` and `cargo audit` clean with a
+documented rustybuzz exception.
+
 ## Wave 12 (10 parallel squads + oracle reconciliation)
 
 - DOM: mutation observers, ranges, passive listeners and element collections.

@@ -84,9 +84,15 @@
 //!   that inserts and immediately closes an empty `<p></p>`.
 //! * **In select** — inside a `select` the subtree is built with the WHATWG
 //!   "in select" rules: `option`/`optgroup` implied closes insert directly,
-//!   and any other start or end tag (including formatting tags such as `b`
-//!   and `i`) is ignored with a parse error. This yields the strict option
-//!   trees that html5lib/parse5 produce.
+//!   formatting and other non-option tags are ignored with a parse error, and
+//!   `input`/`textarea`/`keygen` break out of the select and are reprocessed in
+//!   "in body". This yields the strict option trees that html5lib/parse5
+//!   produce.
+//! * **Form insertion** — the form element pointer ignores a nested `<form>`
+//!   start tag with a parse error, `</form>` clears the pointer, a new
+//!   `<button>` implicitly closes a button in scope, and `<textarea>` applies
+//!   the "ignore one leading LF" RCDATA rule. Form *association* of controls
+//!   is computed by nearest ancestor `form` in `gudea-dom`.
 //! * **Attributes** — tag names and doctype names are ASCII-lowercased at
 //!   tree-construction time (attribute names are lowercased defensively; the
 //!   tokenizer already lowercases them and drops duplicates). A repeated
@@ -160,9 +166,9 @@
 //! tested**, **Partially implemented**, **Planned**, **Blocked**.
 //!
 //! *Testing status (honest snapshot):* `cargo test -p gudea-html` passes all
-//! 135 tests: 3 unit tests, 42 tests in `tests/table_modes.rs`, 32 tests in
+//! 155 tests: 3 unit tests, 42 tests in `tests/table_modes.rs`, 32 tests in
 //! `tests/parsing.rs`, 29 tests in `tests/tokenizer.rs`, 28 tests in
-//! `tests/adoption_agency.rs` and 1 doc test.
+//! `tests/adoption_agency.rs`, 20 tests in `tests/forms.rs` and 1 doc test.
 //! The earlier note that the tokenizer panicked with `unimplemented!()` was
 //! true only when the first parsing suite was written; it is no longer the
 //! case. Labels below describe what is actually exercised by those tests.
@@ -187,10 +193,11 @@
 //!   **Implemented and tested**.
 //! * RAWTEXT elements (`script style xmp iframe noembed noframes`): content
 //!   captured verbatim via the tokenizer's special-text mode (no character
-//!   reference decoding) — **Implemented but not fully tested**.
+//!   reference decoding); `</nameX` does not terminate — **Implemented and
+//!   tested** in `tests/tokenizer.rs` and `tests/forms.rs`.
 //! * RCDATA elements (`textarea title`): content captured with character
-//!   reference decoding (`<textarea>a &amp; b</textarea>` yields `a & b`) —
-//!   **Implemented and tested**.
+//!   reference decoding (`<textarea>a &amp; b</textarea>` yields `a & b`);
+//!   `<textarea>` ignores one leading LF — **Implemented and tested**.
 //! * Implied end tags: `p` closed by block-level start tags; `li` by `li`;
 //!   `dt`/`dd` by `dt`/`dd` and block-level tags; `option` by
 //!   `option`/`optgroup`; `optgroup` by `optgroup` — **Implemented and tested**.
@@ -201,8 +208,13 @@
 //!   whitespace-only text retained by `in table text` — **Implemented and
 //!   tested** in `tests/table_modes.rs`.
 //! * "In select" subtree: formatting and other non-option tags are ignored
-//!   with a parse error; `option`/`optgroup` implied closes insert directly —
-//!   **Implemented and tested** in `tests/parsing.rs`.
+//!   with a parse error; `option`/`optgroup` implied closes insert directly;
+//!   `input`/`textarea`/`keygen` break out — **Implemented and tested** in
+//!   `tests/parsing.rs` and `tests/forms.rs`.
+//! * Form insertion: nested `<form>` ignored with a parse error, `</form>`
+//!   clears the form pointer, nested `<button>` implicitly closes the previous
+//!   one, `textarea` strips one leading LF from RCDATA — **Implemented and
+//!   tested** in `tests/forms.rs`.
 //! * After-body modes do not pop the stack; non-whitespace trailing characters
 //!   are parse errors reprocessed at the current node — **Implemented and
 //!   tested** in `tests/parsing.rs` and `tests/adoption_agency.rs`.
@@ -244,9 +256,9 @@
 //! * **Template element** — **Planned**. `<template>` is an ordinary element;
 //!   template contents are not placed in a separate document fragment and the
 //!   template insertion mode is not implemented.
-//! * **Form association / form element pointer** — **Planned**. The form
-//!   pointer, `form` attribute association, and nested-form handling are not
-//!   implemented.
+//! * **`form="id"` association** — **Planned**. The form element pointer and
+//!   nested-form handling are implemented; the `form` attribute override is
+//!   not. Controls associate with their nearest ancestor `form`.
 //! * **Fragment parsing API** — **Planned**. There is no `parse_fragment`;
 //!   only whole-document parsing is exposed.
 //! * **Incremental / chunked parsing** — **Planned**. `parse` consumes the
@@ -742,6 +754,16 @@ struct TreeBuilder {
     /// `applet`/`marquee`/`object`) and stop reconstruction/rewind at cell and
     /// caption boundaries.
     afe: Vec<FormattingEntry>,
+    /// The "form element pointer": the most recently opened `form` element.
+    /// A second `<form>` start tag is ignored with a parse error while this
+    /// pointer still refers to an element on the open-element stack. Form
+    /// *association* of controls is computed by nearest ancestor form in the
+    /// DOM data model; this pointer exists only to enforce the nested-form
+    /// parse rule.
+    form_element: Option<NodeId>,
+    /// Set when a `<textarea>` is inserted. The HTML "ignore the next LF
+    /// token" rule strips one leading newline from its RCDATA content.
+    textarea_leading_lf: bool,
 }
 
 impl TreeBuilder {
@@ -760,6 +782,8 @@ impl TreeBuilder {
             pending_table_text: String::new(),
             foster_parenting: false,
             afe: Vec::new(),
+            form_element: None,
+            textarea_leading_lf: false,
         }
     }
 
@@ -850,7 +874,7 @@ impl TreeBuilder {
         // with a parse error, so formatting elements never open inside a
         // select and option trees stay strict.
         if self.in_select_mode() && name != "html" {
-            self.handle_start_in_select(&name, attributes);
+            self.handle_start_in_select(&name, attributes, tokenizer);
             return;
         }
         // Table-family insertion modes dispatch here. They return `true` when
@@ -914,6 +938,23 @@ impl TreeBuilder {
         attributes: &[Attribute],
         tokenizer: &mut Tokenizer,
     ) {
+        // A nested `<form>` start tag is a parse error and is ignored while a
+        // form is still on the open-element stack. The form element pointer
+        // also guards against a form popped by some other insertion rule.
+        if name == "form"
+            && self
+                .form_element
+                .map_or(false, |id| self.open.contains(&id))
+        {
+            self.error("nested <form> start tag ignored (parse error)");
+            return;
+        }
+        // A `<button>` in button scope is implicitly closed before a new one
+        // opens (the "in body" button rule), with a parse error.
+        if name == "button" && self.in_scope_named("button") {
+            self.error("nested <button> start tag closed the previous <button> (parse error)");
+            self.close_nearest(&["button"]);
+        }
         self.apply_implied_end_tags(name);
         self.ensure_body();
         // An `<a>` start tag implicitly closes an earlier active `<a>` (the
@@ -946,6 +987,12 @@ impl TreeBuilder {
         if name == "select" {
             self.in_select = true;
         }
+        if name == "form" {
+            self.form_element = Some(el);
+        }
+        if name == "textarea" {
+            self.textarea_leading_lf = true;
+        }
         if is_formatting(name) {
             self.push_afe(el, name, attributes);
         }
@@ -966,12 +1013,17 @@ impl TreeBuilder {
     /// <https://html.spec.whatwg.org/#parsing-main-inselect>
     ///
     /// The subset implements the select-specific rules that shape option
-    /// trees: `option`/`optgroup` implied closes and direct insertion, and
-    /// "anything else is a parse error; ignore the token". The `input`,
-    /// `keygen` and `textarea` break-out rules, the in-head handling of
-    /// `script`/`template` and foreign-content integration are not modelled
-    /// by this builder and are ignored here with a parse error.
-    fn handle_start_in_select(&mut self, name: &str, attributes: &[Attribute]) {
+    /// trees: `option`/`optgroup` implied closes and direct insertion, the
+    /// `input`/`textarea`/`keygen` break-out rule, and the "anything else is a
+    /// parse error; ignore the token" fallback. The in-head handling of
+    /// `script`/`template` and foreign-content integration are not modelled by
+    /// this builder and are ignored here with a parse error.
+    fn handle_start_in_select(
+        &mut self,
+        name: &str,
+        attributes: &[Attribute],
+        tokenizer: &mut Tokenizer,
+    ) {
         match name {
             "option" => {
                 if self.current_tag() == Some("option") {
@@ -988,10 +1040,19 @@ impl TreeBuilder {
                 }
                 self.insert_in_select(name, attributes);
             }
-            "select" | "script" | "template" => {
+            "input" | "textarea" | "keygen" => {
                 self.error(format!(
-                    "stray <{name}> start tag ignored in select insertion mode (parse error)"
+                    "<{name}> start tag in select insertion mode: select closed (parse error)"
                 ));
+                if let Some(pos) = self
+                    .open
+                    .iter()
+                    .rposition(|&id| self.document.tag_name(id) == Some("select"))
+                {
+                    self.open.truncate(pos);
+                    self.in_select = false;
+                    self.handle_start_tag(name, attributes, false, tokenizer);
+                }
             }
             _ => {
                 self.error(format!(
@@ -1169,6 +1230,14 @@ impl TreeBuilder {
             self.adoption_agency(&name);
             return;
         }
+        if name == "form" {
+            // Closing the form clears the form element pointer so a following
+            // `<form>` is a new form rather than a nested one.
+            self.form_element = None;
+        }
+        if name == "textarea" {
+            self.textarea_leading_lf = false;
+        }
         match name.as_str() {
             "body" => {
                 if let Some(body) = self.body {
@@ -1321,6 +1390,23 @@ impl TreeBuilder {
     }
 
     fn insert_text_in_body(&mut self, text: &str) {
+        // HTML preprocessing rule for `<textarea>`: ignore one leading LF in
+        // its RCDATA so `<textarea>\ntext</textarea>` stores just `text`.
+        // The tokenizer emits the whole RCDATA run as a single Character
+        // token, so this runs exactly once per textarea.
+        let text = if self.textarea_leading_lf {
+            self.textarea_leading_lf = false;
+            if let Some(rest) = text.strip_prefix('\n') {
+                rest
+            } else {
+                text
+            }
+        } else {
+            text
+        };
+        if text.is_empty() {
+            return;
+        }
         // A character token processed in "in body" reconstructs the active
         // formatting elements before the text is inserted. In the "after
         // body"/"after after body" modes, however, whitespace is inserted

@@ -5,16 +5,19 @@
 //! * [`Rasterizer`] — replays a [`DisplayList`](crate::DisplayList) with
 //!   src-over alpha blending ([`src_over`]), a clip stack (intersection
 //!   semantics) and group-opacity layers (offscreen compositing).
-//! * [`font`](crate::font) text drawing: placeholder 5×7 micro-font,
-//!   nearest-neighbour integer scaling.
+//! * Text drawing: real fonts via [`gudea_font`] when a [`FontBook`] is
+//!   configured ([`Rasterizer::with_fonts`]), otherwise the explicit 5×7
+//!   bitmap fallback ([`crate::font`]). Both paths composite through the same
+//!   src-over blend.
 //!
 //! Sampling: pixel `(px, py)` is covered when its centre
 //! `(px + 0.5, py + 0.5)` lies inside the half-open rect
 //! `[x, x + width) × [y, y + height)`; clips use the same rule.
 //!
 //! Blending arithmetic is `f64` and rounded to the nearest `u8` at the
-//! pixel boundary, so output is bit-identical everywhere. Text is bi-level
-//! (no antialiasing). Rendering is a simple reference implementation —
+//! pixel boundary, so output is bit-identical everywhere. Bitmap-fallback
+//! text is bi-level; system-font text has 8-bit grayscale coverage from 4×4
+//! supersampling. Rendering is a simple reference implementation —
 //! performance work is **Planned** alongside the GPU (wgpu) back end.
 //!
 //! Image draws sample the source with either nearest-neighbour or bilinear
@@ -53,6 +56,7 @@ use crate::display_list::{
 };
 use crate::font;
 use crate::image::RgbaImage;
+use gudea_font::{CoverageMask, FontBook, TextStyle};
 
 /// Straight-alpha src-over blend of `src` onto `dst`.
 ///
@@ -794,6 +798,10 @@ pub struct Rasterizer {
     clip_stack: Vec<Rect>,
     layers: Vec<(Canvas, f64)>,
     transforms: Vec<Transform>,
+    /// `None` selects the deterministic bitmap fallback. `Some` carries the
+    /// discovered faces and the family/weight/italic request; the `font_size`
+    /// of each `DrawText` command still overrides the style's size.
+    font_engine: Option<(FontBook, TextStyle)>,
 }
 
 /// Maximum depth of the transform state stack. Extra `PushTransform` commands
@@ -809,6 +817,7 @@ impl Rasterizer {
             clip_stack: Vec::new(),
             layers: Vec::new(),
             transforms: Vec::new(),
+            font_engine: None,
         }
     }
 
@@ -817,6 +826,69 @@ impl Rasterizer {
         let mut r = Rasterizer::new(width, height);
         r.canvas.clear(background);
         r
+    }
+
+    /// A rasterizer that renders text with real fonts from `book` using
+    /// `style` (the command's `font_size` overrides `style.size`).
+    ///
+    /// When `book` has no faces, text transparently falls back to the bitmap
+    /// font. Display-list commands are unchanged by this choice.
+    pub fn with_fonts(width: usize, height: usize, book: FontBook, style: TextStyle) -> Rasterizer {
+        let mut r = Rasterizer::new(width, height);
+        r.font_engine = Some((book, style));
+        r
+    }
+
+    /// Like [`Self::with_background`], but with a configured font engine.
+    pub fn with_background_and_fonts(
+        width: usize,
+        height: usize,
+        background: Color,
+        book: FontBook,
+        style: TextStyle,
+    ) -> Rasterizer {
+        let mut r = Rasterizer::with_fonts(width, height, book, style);
+        r.canvas.clear(background);
+        r
+    }
+
+    /// Installs (or replaces) the font engine.
+    pub fn set_fonts(&mut self, book: FontBook, style: TextStyle) {
+        self.font_engine = Some((book, style));
+    }
+
+    /// Removes the font engine, restoring the explicit bitmap fallback.
+    pub fn clear_fonts(&mut self) {
+        self.font_engine = None;
+    }
+
+    /// Updates only the family/weight/italic request, keeping the book.
+    pub fn set_text_style(&mut self, style: TextStyle) {
+        if let Some((_, existing)) = self.font_engine.as_mut() {
+            *existing = style;
+        }
+    }
+
+    /// `true` when a font engine is configured (a configured but empty book
+    /// still falls back at draw time).
+    pub fn uses_system_fonts(&self) -> bool {
+        self.font_engine.is_some()
+    }
+
+    /// The configured text style, if any.
+    pub fn text_style(&self) -> Option<&TextStyle> {
+        self.font_engine.as_ref().map(|(_, s)| s)
+    }
+
+    /// The configured font book, if any.
+    pub fn font_book(&self) -> Option<&FontBook> {
+        self.font_engine.as_ref().map(|(b, _)| b)
+    }
+
+    /// Mutable access to the configured font book (for adding faces after
+    /// construction), if any.
+    pub fn font_book_mut(&mut self) -> Option<&mut FontBook> {
+        self.font_engine.as_mut().map(|(b, _)| b)
     }
 
     /// The current canvas.
@@ -1020,10 +1092,9 @@ impl Rasterizer {
         }
     }
 
-    /// Draws `text` at (`x`, `y`) with the placeholder micro-font (see
-    /// [`crate::font`]): 5×7 glyphs at integer scale
-    /// `round(font_size / 7)` (≥ 1), advance 6 × scale, unmapped
-    /// characters drawn as the tofu box.
+    /// Dispatches a `DrawText` command. Without a configured font engine, or
+    /// when the engine cannot serve the run, the bitmap font is the explicit
+    /// fallback. Command semantics are identical on both paths.
     fn draw_text(
         &mut self,
         x: f32,
@@ -1036,21 +1107,148 @@ impl Rasterizer {
         if color.a == 0 {
             return;
         }
-        let scale = font::scale_for(font_size);
-        let s = scale as f32;
+        if self.font_engine.is_some() && self.draw_text_system(x, y, text, font_size, color, clip) {
+            return;
+        }
+        self.draw_text_bitmap(x, y, text, font_size, color, clip);
+    }
+
+    /// Bitmap fallback: 5×7 glyphs at integer scale `round(font_size / 7)`
+    /// (≥ 1), advance 6 × scale, unmapped characters drawn as the tofu box.
+    fn draw_text_bitmap(
+        &mut self,
+        x: f32,
+        y: f32,
+        text: &str,
+        font_size: f32,
+        color: Color,
+        clip: Option<Rect>,
+    ) {
+        let s = font::scale_for(font_size) as f32;
         let mut pen_x = x;
         for c in text.chars() {
-            let glyph = font::glyph(c);
-            for row in 0..font::GLYPH_HEIGHT {
-                for col in 0..font::GLYPH_WIDTH {
-                    if font::pixel(&glyph, col, row) {
-                        let px = pen_x + col as f32 * s;
-                        let py = y + row as f32 * s;
-                        self.fill_rect_current(Rect::new(px, py, s, s), color, 1.0, clip);
-                    }
+            self.draw_bitmap_glyph(c, pen_x, y, s, color, clip);
+            pen_x += font::ADVANCE as f32 * s;
+        }
+    }
+
+    fn draw_bitmap_glyph(
+        &mut self,
+        c: char,
+        x: f32,
+        y: f32,
+        s: f32,
+        color: Color,
+        clip: Option<Rect>,
+    ) {
+        let glyph = font::glyph(c);
+        for row in 0..font::GLYPH_HEIGHT {
+            for col in 0..font::GLYPH_WIDTH {
+                if font::pixel(&glyph, col, row) {
+                    let px = x + col as f32 * s;
+                    let py = y + row as f32 * s;
+                    self.fill_rect_current(Rect::new(px, py, s, s), color, 1.0, clip);
                 }
             }
-            pen_x += font::ADVANCE as f32 * s;
+        }
+    }
+
+    /// Real-font path. Returns `false` when no usable face exists so the
+    /// caller falls back to the bitmap font. Individual glyphs without an
+    /// outline fall back one character at a time while keeping shaped advances.
+    fn draw_text_system(
+        &mut self,
+        x: f32,
+        y: f32,
+        text: &str,
+        font_size: f32,
+        color: Color,
+        clip: Option<Rect>,
+    ) -> bool {
+        if !font_size.is_finite() || font_size <= 0.0 {
+            return false;
+        }
+        let mut placed: Vec<(f32, f32, std::sync::Arc<CoverageMask>, Color)> = Vec::new();
+        let mut fallback_glyphs: Vec<(f32, f32, char)> = Vec::new();
+        {
+            // Scope the immutable borrow of the font engine so painting below
+            // can mutably borrow the whole rasterizer.
+            let (book, style) = self.font_engine.as_ref().expect("checked by caller");
+            let family = style.family.clone();
+            let face = match book.select(&family, font_size, style.weight, style.italic) {
+                Some(face) => face,
+                None => return false,
+            };
+            let shaped = book.shape(&face, text);
+            // Display-list `y` is the top of the line box; the baseline is the
+            // ascender below it. Shaped y offsets are upward-positive.
+            let baseline = y + face.info().ascender_px(font_size);
+            let mut pen = x;
+            for glyph in shaped {
+                let glyph_x = pen + glyph.x_offset;
+                let glyph_y = baseline - glyph.y_offset;
+                match book.glyph_mask(&face, glyph.glyph_id, font_size) {
+                    Some(mask) if !mask.is_empty() => {
+                        placed.push((glyph_x + mask.left, glyph_y + mask.top, mask, color));
+                    }
+                    Some(_) => {} // empty outline (e.g. space): advance only
+                    None => {
+                        if let Some(c) = text.get(glyph.cluster..).and_then(|s| s.chars().next()) {
+                            fallback_glyphs.push((pen, y, c));
+                        }
+                    }
+                }
+                pen += glyph.x_advance;
+            }
+        }
+        for (px, py, mask, src) in placed {
+            self.draw_coverage(&mask, px, py, src, clip);
+        }
+        if !fallback_glyphs.is_empty() {
+            let s = font::scale_for(font_size) as f32;
+            for (px, py, c) in fallback_glyphs {
+                self.draw_bitmap_glyph(c, px, py, s, color, clip);
+            }
+        }
+        true
+    }
+
+    /// Src-over composites one coverage mask texel at a time, reusing the
+    /// existing rect coverage/clip/transform path so behaviour is consistent
+    /// with every other draw command.
+    fn draw_coverage(
+        &mut self,
+        mask: &CoverageMask,
+        origin_x: f32,
+        origin_y: f32,
+        color: Color,
+        clip: Option<Rect>,
+    ) {
+        let mut py = 0usize;
+        while py < mask.height {
+            let mut px = 0usize;
+            while px < mask.width {
+                let coverage = mask.data[py * mask.width + px];
+                if coverage > 0 {
+                    let a = ((color.a as u32 * coverage as u32 + 127) / 255) as u8;
+                    if a > 0 {
+                        let src = Color {
+                            r: color.r,
+                            g: color.g,
+                            b: color.b,
+                            a,
+                        };
+                        self.fill_rect_current(
+                            Rect::new(origin_x + px as f32, origin_y + py as f32, 1.0, 1.0),
+                            src,
+                            1.0,
+                            clip,
+                        );
+                    }
+                }
+                px += 1;
+            }
+            py += 1;
         }
     }
 }

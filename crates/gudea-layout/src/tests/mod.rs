@@ -70,3 +70,4 @@ mod grid_tests;
 mod image_tests;
 mod inline_tests;
 mod position_tests;
+mod table_tests;

@@ -8,6 +8,7 @@ rust-version.workspace = true
 
 [dependencies]
 gudea-dom = { path = "../gudea-dom" }
+gudea-font = { path = "../gudea-font" }
 gudea-engine = { path = "../gudea-engine" }
 gudea-layout = { path = "../gudea-layout" }
 # Decode-only image support. No default features: we do not need rayon or

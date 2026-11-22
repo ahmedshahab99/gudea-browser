@@ -34,6 +34,10 @@ fn is_raw_text(tag: &str) -> bool {
         .any(|v| v.eq_ignore_ascii_case(tag))
 }
 
+fn is_newline_sensitive(tag: &str) -> bool {
+    matches!(tag, "pre" | "textarea" | "listing")
+}
+
 fn escape_text(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -144,6 +148,18 @@ pub(crate) fn serialize_node(
                 return;
             }
             let children = doc.children(id);
+            // HTML fragment serialization: a `pre`, `textarea` or `listing`
+            // whose first child text node starts with LF gets one extra LF.
+            // Together with the tree builder's "ignore a leading LF" rule
+            // this makes form documents reach a serialization fixed point.
+            if is_newline_sensitive(tag_name)
+                && children
+                    .first()
+                    .and_then(|&child| doc.text_data(child))
+                    .map_or(false, |data| data.starts_with('\n'))
+            {
+                out.push('\n');
+            }
             // A single text child stays inline: `<li>one</li>`.
             if let [only] = children {
                 if matches!(doc.data(*only), Some(NodeData::Text(_))) {

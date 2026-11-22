@@ -107,6 +107,7 @@
 pub mod images;
 pub mod privacy;
 
+pub use gudea_engine::Viewport;
 pub use images::{
     base64_decode, collect_images, load_image, resolve_src, Base64Error, ImageSourceError,
 };
@@ -873,6 +874,48 @@ pub fn render_html_source_with_scripts_in(
     render_document(parsed.document, width, base_dir)
 }
 
+/// Raster width derived from a viewport's CSS-pixel width (never zero).
+fn viewport_pixel_width(viewport: Viewport) -> u32 {
+    (viewport.width.max(1.0).round()) as u32
+}
+
+/// Renders HTML with an explicit [`Viewport`], re-evaluating `@media`
+/// conditions against it. This is the responsive path used by the native
+/// window when the viewport changes (e.g. on resize): call it again with the
+/// new viewport and the cascade produces freshly matched styles.
+///
+/// The raster width is `viewport.width` (CSS px) and the layout viewport
+/// height is `viewport.height`; DPR comes from the viewport too. Page scripts
+/// run first as in every pipeline path; their errors go to stderr.
+pub fn render_html_source_in_viewport(
+    source: &str,
+    viewport: Viewport,
+) -> Result<RenderedPage, RenderError> {
+    let (page, script_errors) = render_html_source_with_scripts_in_viewport(source, viewport)?;
+    let mut stderr = std::io::stderr();
+    report_page_script_errors(&script_errors, &mut stderr);
+    Ok(page)
+}
+
+/// Like [`render_html_source_in_viewport`], but returns page-script errors as
+/// data instead of printing them (used by the native UI's script reporter).
+pub fn render_html_source_with_scripts_in_viewport(
+    source: &str,
+    viewport: Viewport,
+) -> Result<(RenderedPage, Vec<PageScriptError>), RenderError> {
+    let parsed = gudea_html::parse(source);
+    for error in &parsed.errors {
+        eprintln!("parse error: {}", error.message);
+    }
+    render_document_in_viewport(
+        parsed.document,
+        viewport_pixel_width(viewport),
+        viewport.height,
+        None,
+        viewport,
+    )
+}
+
 /// Stages 1a–8 of the render pipeline over an already parsed (and, for the
 /// privacy path, already privacy-filtered) document. Factored out so the
 /// default and privacy paths execute byte-for-byte the same stages.
@@ -880,6 +923,28 @@ fn render_document(
     doc: Document,
     width: u32,
     base_dir: Option<&Path>,
+) -> Result<(RenderedPage, Vec<PageScriptError>), RenderError> {
+    // Backwards-compatible default: the style engine keeps its documented
+    // 800x600 viewport and the layout height stays a nominal 4:3 of `width`.
+    // Callers that need responsive behaviour use the `*_in_viewport` APIs.
+    render_document_in_viewport(
+        doc,
+        width,
+        width as f32 * 3.0 / 4.0,
+        base_dir,
+        Viewport::default(),
+    )
+}
+
+/// Stages 1a–8 with an explicit style viewport. `viewport` drives `@media`
+/// evaluation in the cascade; `viewport_height` drives percentage heights and
+/// `position: fixed` in layout. `width` remains the raster/image width.
+fn render_document_in_viewport(
+    doc: Document,
+    width: u32,
+    viewport_height: f32,
+    base_dir: Option<&Path>,
+    viewport: Viewport,
 ) -> Result<(RenderedPage, Vec<PageScriptError>), RenderError> {
     // Stage 1a: run page scripts against this very document BEFORE any CSS
     // collection, cascade, layout or raster. Scripts share one interpreter,
@@ -903,20 +968,20 @@ fn render_document(
     // StyleEngine::compute runs during box-tree construction through
     // gudea-layout's StyleSource impl for StyleEngine. UA defaults come
     // from gudea-engine's UA element table (module docs).
-    let mut engine = StyleEngine::new();
+    // The engine's viewport-aware style API: media queries are re-evaluated
+    // against `viewport` on every cascade pass (here: every render call).
+    let mut engine = StyleEngine::with_viewport(viewport);
     engine.add_stylesheet(parsed_css.stylesheet);
     let styles: &dyn StyleSource = &engine;
 
-    // Stage 5: layout. The viewport height is nominal 4:3 (it only feeds
-    // percentage heights and position: fixed); the image height below is
-    // content-driven. Text metrics use the documented placeholder
-    // measurer until GUDEA's font stack lands.
+    // Stage 5: layout. The viewport height only feeds percentage heights and
+    // position: fixed; the image height below is content-driven. Text metrics
+    // use the documented placeholder measurer until GUDEA's font stack lands.
     // <img> sources are resolved before layout: data: URLs and local files
     // only (no network). Failures become documented placeholder boxes.
     let image_cache = collect_images(&doc, base_dir);
     let measurer = FixedWidthMeasurer::new();
     let viewport_width = width as f32;
-    let viewport_height = (width as f32) * 3.0 / 4.0;
     let layout = gudea_layout::layout_document_with_images(
         &doc,
         doc.root(),
@@ -986,6 +1051,22 @@ pub fn render_html_source_with_privacy(
     width: u32,
     policy: &PrivacyPolicy,
 ) -> Result<PrivacyRenderResult, PrivacyRenderError> {
+    let viewport = Viewport {
+        width: width as f32,
+        height: width as f32 * 3.0 / 4.0,
+        device_pixel_ratio: 1.0,
+    };
+    render_html_source_with_privacy_in_viewport(source, viewport, policy)
+}
+
+/// Privacy Shield render with an explicit [`Viewport`], so element hiding,
+/// subresource verdicts and `@media` re-evaluation all use the same live
+/// viewport as the normal responsive path. Same data, no network I/O.
+pub fn render_html_source_with_privacy_in_viewport(
+    source: &str,
+    viewport: Viewport,
+    policy: &PrivacyPolicy,
+) -> Result<PrivacyRenderResult, PrivacyRenderError> {
     let parsed = gudea_html::parse(source);
     for error in &parsed.errors {
         eprintln!("parse error: {}", error.message);
@@ -999,7 +1080,13 @@ pub fn render_html_source_with_privacy(
         .filter(|decision| decision.is_blocked())
         .cloned()
         .collect();
-    let (page, script_errors) = render_document(doc, width, None)?;
+    let (page, script_errors) = render_document_in_viewport(
+        doc,
+        viewport_pixel_width(viewport),
+        viewport.height,
+        None,
+        viewport,
+    )?;
     Ok(PrivacyRenderResult {
         page,
         script_errors,

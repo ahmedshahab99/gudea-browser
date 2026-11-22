@@ -12,6 +12,8 @@ use crate::navigation::is_url;
 pub enum PageSource {
     /// The built-in welcome document (no file I/O, no network).
     Welcome,
+    /// The engine-rendered settings page ("about:settings").
+    Settings,
     /// A local HTML file, read once at startup and on reload.
     File(PathBuf),
     /// An `http://` or `https://` URL fetched through `gudea-network`.
@@ -106,7 +108,7 @@ pub fn usage() -> String {
          URL is fetched with rustls-backed TLS; any other argument is a file.\n\
          Type a URL or path and press Enter to navigate; Backspace edits the\n\
          text, Escape exits, F5 (or Ctrl+R) reloads. Ctrl+Tab, Ctrl+1 and\n\
-         Ctrl+2 switch tabs. The typed text is shown live in the on-screen\n\
+         Ctrl+2 switch tabs; F3 toggles reader mode. Ctrl+K opens the command palette (type to filter, Up/Down to select, Enter to run, Esc to close), including the engine-rendered settings page. The typed text is shown live in the on-screen\n\
          address bar, which is drawn by GUDEA's own engine.\n\
          \n\
          The page and chrome are parsed, styled, laid out and rasterized by\n\

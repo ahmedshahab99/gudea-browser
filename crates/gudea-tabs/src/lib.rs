@@ -15,6 +15,9 @@
 //!
 //! ## Modules
 //!
+//! * [`downloads_tab`] — the Downloads-tab *model* entry (filter/sort state)
+//!   and a bounded notification feed with caller-injected timestamps. No UI,
+//!   no download execution. **Status: Implemented and tested.**
 //! * [`model`] — [`model::Tab`] (id, URL/title, [`model::TabState`],
 //!   timestamps, provisional scroll/favicon), [`model::TabGroup`],
 //!   [`model::Workspace`] and the [`model::TabModel`] manager with stable,
@@ -121,12 +124,17 @@
 
 #![forbid(unsafe_code)]
 
+pub mod downloads_tab;
 pub mod model;
 pub mod recovery;
 pub mod session;
 pub mod smart_memory;
 pub mod suspend;
 
+pub use downloads_tab::{
+    DownloadNotification, DownloadsFilter, DownloadsSort, DownloadsTab, NotificationKind,
+    MAX_NOTIFICATIONS,
+};
 pub use model::{
     now_ms, GroupColor, GroupId, ModelError, RecentlyClosed, ScrollPosition, Tab, TabGroup, TabId,
     TabModel, TabState, TimestampMs, Workspace, WorkspaceId, WorkspaceItem, MAX_RECENTLY_CLOSED,

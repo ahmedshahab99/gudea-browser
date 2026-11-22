@@ -24,6 +24,14 @@ pub enum InputKey {
     TabNumber(usize),
     /// F3: toggle reader mode for the active tab.
     ToggleReader,
+    /// Ctrl+K: open/toggle the command palette.
+    OpenPalette,
+    /// Arrow Up: move the palette selection up.
+    Up,
+    /// Arrow Down: move the palette selection down.
+    Down,
+    /// Ctrl+Delete: run the settings "clear browsing data" action.
+    ClearBrowsingData,
     Other,
 }
 
@@ -40,6 +48,14 @@ pub enum InputAction {
     SelectTab(usize),
     /// Toggle reader mode for the active tab (F3).
     ToggleReader,
+    /// Open the command palette (Ctrl+K).
+    OpenPalette,
+    /// Arrow Up (only used while the palette is open).
+    Up,
+    /// Arrow Down (only used while the palette is open).
+    Down,
+    /// Clear profile history/bookmarks (Ctrl+Delete).
+    ClearBrowsingData,
 }
 
 /// The typed address buffer. Printable characters append, Backspace pops one
@@ -104,6 +120,10 @@ impl AddressInput {
             InputKey::NextTab => InputAction::NextTab,
             InputKey::TabNumber(number) => InputAction::SelectTab(number),
             InputKey::ToggleReader => InputAction::ToggleReader,
+            InputKey::OpenPalette => InputAction::OpenPalette,
+            InputKey::Up => InputAction::Up,
+            InputKey::Down => InputAction::Down,
+            InputKey::ClearBrowsingData => InputAction::ClearBrowsingData,
             InputKey::Other => InputAction::None,
         }
     }
@@ -120,6 +140,7 @@ pub fn is_url(location: &str) -> bool {
 pub fn source_label(source: &PageSource) -> String {
     match source {
         PageSource::Welcome => "about:welcome (built-in)".to_string(),
+        PageSource::Settings => "about:settings (built-in)".to_string(),
         PageSource::File(path) => path.display().to_string(),
         PageSource::Url(url) => url.clone(),
     }
@@ -151,7 +172,11 @@ pub fn load_location(location: &str) -> Result<String, String> {
 
 /// Convert a typed location into the [`PageSource`] used for reloads.
 pub fn source_for_location(location: &str) -> PageSource {
-    if is_url(location) {
+    if location.eq_ignore_ascii_case("about:welcome") {
+        PageSource::Welcome
+    } else if location.eq_ignore_ascii_case("about:settings") {
+        PageSource::Settings
+    } else if is_url(location) {
         PageSource::Url(location.to_string())
     } else {
         PageSource::File(PathBuf::from(location))
@@ -328,6 +353,10 @@ mod tests {
             "about:welcome (built-in)"
         );
         assert_eq!(
+            source_label(&PageSource::Settings),
+            "about:settings (built-in)"
+        );
+        assert_eq!(
             source_label(&PageSource::Url("https://a.test/x".into())),
             "https://a.test/x"
         );
@@ -335,5 +364,28 @@ mod tests {
             source_label(&PageSource::File(PathBuf::from("p.html"))),
             "p.html"
         );
+    }
+
+    #[test]
+    fn special_about_locations_map_to_builtin_sources() {
+        assert_eq!(source_for_location("about:welcome"), PageSource::Welcome);
+        assert_eq!(source_for_location("ABOUT:SETTINGS"), PageSource::Settings);
+        assert_eq!(
+            source_for_location("https://a.test"),
+            PageSource::Url("https://a.test".to_string())
+        );
+    }
+
+    #[test]
+    fn palette_keys_map_to_actions_without_touching_the_url_buffer() {
+        let mut input = AddressInput::new();
+        input.push_char('a');
+        assert_eq!(
+            input.process(InputKey::OpenPalette),
+            InputAction::OpenPalette
+        );
+        assert_eq!(input.process(InputKey::Up), InputAction::Up);
+        assert_eq!(input.process(InputKey::Down), InputAction::Down);
+        assert_eq!(input.buffer(), "a");
     }
 }

@@ -4,7 +4,10 @@
 //!
 //! This crate provides an arena-based document tree (no `Rc`/`RefCell`, no
 //! reference cycles, deterministic memory layout), DOM-style tree mutation,
-//! attribute handling, traversal, and HTML serialization.
+//! attribute handling, traversal, HTML serialization, and a parsed form data
+//! model ([`FormControl`], [`FormData`], [`FormData::from_form`]) with
+//! constraint-validation data ([`ValidityConstraints`],
+//! [`ValidationViolation`]).
 //!
 //! ## Status
 //!
@@ -21,21 +24,30 @@
 
 mod collections;
 mod document;
+mod element;
 mod error;
 pub mod events;
+mod form;
 mod mutation;
 mod node;
+pub mod pattern;
 pub mod range;
 mod serialize;
 mod walk;
 
 pub use document::Document;
+pub use element::Element;
 pub use error::DomError;
 pub use events::{
     CustomEvent, DispatchError, Event, EventContext, EventDetail, EventInit, EventPhase,
     EventRegistry, ListenerCallback, ListenerId, ListenerOptions,
 };
+pub use form::{
+    ButtonType, FormControl, FormControlKind, FormData, InputType, OptionState,
+    ValidationViolation, ValidityConstraints,
+};
 pub use mutation::{MutationObserverOptions, MutationRecord, MutationRecordType, ObserverId};
 pub use node::{Attribute, Node, NodeData, NodeId};
+pub use pattern::pattern_matches;
 pub use range::{compare_boundary_points, BoundaryPoint, Range};
 pub use walk::DomWalk;

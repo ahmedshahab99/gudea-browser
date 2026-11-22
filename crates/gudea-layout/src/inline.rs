@@ -657,6 +657,12 @@ pub(crate) fn preferred_widths(
     measurer: &dyn TextMeasurer,
     containing_width: f32,
 ) -> (f32, f32) {
+    // A table's intrinsic width is its column widths plus border spacing, not
+    // the generic sum over its row/cell children (which would double-count
+    // cell padding and borders).
+    if matches!(b.kind, BoxKind::Table | BoxKind::InlineTable) {
+        return crate::table::table_preferred_widths(b, measurer, containing_width);
+    }
     let kids: Vec<&LayoutBox> = b.children.iter().filter(|c| !c.is_out_of_flow()).collect();
     let block_level = kids.iter().any(|c| c.is_block_level());
     let mut min = 0.0f32;
@@ -710,6 +716,12 @@ fn pref_box(b: &LayoutBox, measurer: &dyn TextMeasurer, cw: f32) -> (f32, f32) {
                 .unwrap_or(0.0);
             let total = used + margins + pad_h;
             (total, total)
+        }
+        BoxKind::Table | BoxKind::InlineTable => {
+            // Atomic table: preferred width is the sum of column widths plus
+            // border spacing (see `crate::table`).
+            let (mn, mx) = crate::table::table_preferred_widths(b, measurer, cw);
+            (mn + margins + pad_h, mx + margins + pad_h)
         }
         _ => {
             let (mut mn, mut mx) = preferred_widths(b, measurer, cw);

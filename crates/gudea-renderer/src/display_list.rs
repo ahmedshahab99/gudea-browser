@@ -238,9 +238,14 @@ pub enum DisplayCommand {
         widths: EdgeF32,
         colors: BorderColors,
     },
-    /// Draws the string `text` with its top-left at `(x, y)`, using the
-    /// embedded placeholder micro-font at `font_size` CSS pixels (see
-    /// [`crate::font`] — this is not real font rendering yet).
+    /// Draws the string `text` with its top-left at `(x, y)` at `font_size`
+    /// CSS pixels. The command carries no family/weight/italic: those come
+    /// from the [`Rasterizer`](crate::Rasterizer)'s configured
+    /// [`TextStyle`](crate::TextStyle). When a [`FontBook`](crate::FontBook)
+    /// is configured, the real font path shapes outlines and composites
+    /// cached coverage masks; otherwise (or if no face is available) the
+    /// embedded bitmap font is the explicit fallback. Command semantics are
+    /// the same in both cases.
     DrawText {
         x: f32,
         y: f32,

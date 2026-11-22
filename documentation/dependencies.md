@@ -64,6 +64,20 @@ crates from §3. Nothing from the absolute deny list (§4) is present.
 from 1.74 to 1.88. Only the first frame of animated images is used; no
 colour-management or gamma-correct blending is claimed.
 
+### Adoption record: font parsing and shaping
+
+| Crate | Version | Justification |
+| --- | --- | --- |
+| `read-fonts` | 0.47.0 | Font table parsing from the maintained fontations project |
+| `skrifa` | 0.50.0 | Outline scaling/rasterization from the same project |
+| `rustybuzz` | 0.20.1 | OpenType shaping; HarfBuzz-derived, permissive license |
+
+`rustybuzz` is marked unmaintained upstream (RUSTSEC-2026-0206); it is a
+documented audit exception, not a vulnerability. The maintained alternative
+`harfrust` would require a shaper-API redesign and is a follow-up item. All
+three crates are used only by `gudea-font`; the bitmap font remains an
+explicit fallback when no system font is present.
+
 `webpki-roots` is a data-only crate licensed `CDLA-Permissive-2.0`. It is
 permissive and MIT-compatible (no copyleft, no field-of-use restriction) and
 is added to `deny.toml`'s explicit license allow-list with a review note; it

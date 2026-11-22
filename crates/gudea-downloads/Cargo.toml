@@ -1,0 +1,10 @@
+[package]
+name = "gudea-downloads"
+description = "GUDEA download manager — deterministic state machine, byte-range resume, safe filenames, bounded concurrency and versioned persistence, std-only."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+gudea-storage = { path = "../gudea-storage" }

@@ -22,6 +22,9 @@
 //!   data ([`csp::Violation`]).
 //! * [`capability`] — typed IPC capability tokens with origin scopes and
 //!   operation sets, plus a deny-by-default checker and one-way attenuation.
+//! * [`site_isolation`] — site instances, process keys as data, browsing
+//!   context groups, a site-isolation decision table, and capability
+//!   carry-over checks. **No process is spawned or isolated.**
 //!
 //! ## Coverage and status
 //!
@@ -42,6 +45,10 @@
 //!   structured violations.
 //! * Capability grant/revoke/check, exact and site scopes, deny-by-default
 //!   semantics with typed deny reasons, and subset-only attenuation.
+//! * Site-isolation decision table (cross-site, sensitive scheme, opaque and
+//!   same-site-origin rules), browsing context groups, deterministic process
+//!   **keys as strings**, and capability-transfer checks integrated with the
+//!   existing checker.
 //!
 //! ### Documented simplifications (honest scope)
 //!
@@ -55,13 +62,15 @@
 //!
 //! ### Explicit non-goals (nothing here is claimed as implemented)
 //!
-//! * **No sandboxing** of any kind (no process isolation, seccomp, jails, or
-//!   OS capability enforcement).
+//! * **No OS sandboxing or enforcement** of any kind: no process spawning,
+//!   no seccomp/jails/AppContainer, no OS capability enforcement. Site
+//!   isolation here produces *decisions and string keys as data* only.
 //! * **No certificate validation**, TLS, or HTTPS trust-chain checking.
 //! * No full CSP spec conformance, report-only mode, report delivery, or
 //!   level-3 features (`trusted-types`, `upgrade-insecure-requests`, etc.).
-//! * No full Public Suffix List, no IDNA/punycode conversion, and no opaque
-//!   origins (`data:`, `blob:`, `file:`, `about:`).
+//! * No full Public Suffix List and no IDNA/punycode conversion. Opaque
+//!   origins are *labeled* in [`site_isolation`] but not parsed; [`Origin`]
+//!   still requires a tuple origin.
 //! * No network integration: this crate never blocks an actual request.
 
 #![forbid(unsafe_code)]
@@ -69,6 +78,7 @@
 pub mod capability;
 pub mod csp;
 pub mod origin;
+pub mod site_isolation;
 
 pub use capability::{
     Capability, CapabilityChecker, CheckResult, DenyReason, IpcRequest, Operation, OriginScope,
@@ -80,4 +90,9 @@ pub use csp::{
 };
 pub use origin::{
     default_port, registrable_domain, same_origin, same_site, site_key, Origin, OriginError,
+};
+pub use site_isolation::{
+    is_sensitive_scheme, BrowsingContextGroup, IsolationDecision, IsolationReason, OpaqueReason,
+    OriginKey, ProcessKey, ProcessKeyError, SiteInstance, SiteIsolationPolicy, TransferDecision,
+    TransferDeny,
 };

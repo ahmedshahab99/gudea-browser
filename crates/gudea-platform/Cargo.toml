@@ -1,0 +1,10 @@
+[package]
+name = "gudea-platform"
+description = "GUDEA Platform — OS detection, static capability data and process-launch plans as data; std-only, no unsafe, no OS enforcement."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+# std-only per workspace policy: no dependencies, no unsafe, no OS calls.

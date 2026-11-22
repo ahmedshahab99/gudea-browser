@@ -42,7 +42,11 @@
 //! - **Block**: `html body address article aside blockquote caption center
 //!   colgroup dd details dialog dir div dl dt fieldset figcaption figure
 //!   footer form h1 h2 h3 h4 h5 h6 header hgroup hr main menu nav ol p pre
-//!   section summary table tbody td tfoot th thead tr ul`
+//!   section summary ul`
+//! - **Table display values**: `table` → `Table`; `thead` → `TableHeaderGroup`;
+//!   `tbody` → `TableRowGroup`; `tfoot` → `TableFooterGroup`; `tr` →
+//!   `TableRow`; `td`/`th` → `TableCell`. All are overridable by author
+//!   declarations (as an origin below author in the cascade).
 //! - **ListItem**: `li`
 //! - **Inline**: `a abbr b bdi bdo big blink code data del dfn em font i
 //!   ins kbd label mark output q rp rt ruby s samp small span strike strong
@@ -216,7 +220,13 @@ pub fn ua_display(tag: &str) -> crate::style::DisplayMode {
         | "colgroup" | "dd" | "details" | "dialog" | "dir" | "div" | "dl" | "dt" | "fieldset"
         | "figcaption" | "figure" | "footer" | "form" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
         | "header" | "hgroup" | "hr" | "main" | "menu" | "nav" | "ol" | "p" | "pre" | "section"
-        | "summary" | "table" | "tbody" | "td" | "tfoot" | "th" | "thead" | "tr" | "ul" => Block,
+        | "summary" | "ul" => Block,
+        "table" => Table,
+        "thead" => TableHeaderGroup,
+        "tbody" => TableRowGroup,
+        "tfoot" => TableFooterGroup,
+        "tr" => TableRow,
+        "td" | "th" => TableCell,
         "li" => ListItem,
         "base" | "head" | "link" | "meta" | "param" | "script" | "style" | "template" | "title"
         | "track" => None,

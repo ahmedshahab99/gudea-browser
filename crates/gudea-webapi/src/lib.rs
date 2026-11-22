@@ -53,6 +53,14 @@
 //! - `localStorage` / `sessionStorage` bound to
 //!   [`gudea_storage::webstorage::WebStorage`], scoped to the Runtime's
 //!   document URL origin; quota failures surface as JS `TypeError`s.
+//! - High-value platform globals: `URL` (absolute URLs; `href`, `protocol`,
+//!   `host`, `hostname`, `port`, `pathname`, `search`, `hash`, `username`,
+//!   `password` getters and setters, plus a live `searchParams` view),
+//!   `URLSearchParams` (`get`/`getAll`/`set`/`append`/`delete`/`has`/
+//!   `forEach`, and `keys`/`values`/`entries` returning real arrays), UTF-8
+//!   `TextEncoder` / `TextDecoder` (with `fatal` and `ignoreBOM`), a `Blob`
+//!   data model and `structuredClone` (deep copy with cycle support). See
+//!   [`platform`] in the source for the exact divergences.
 //!
 //! ## Non-goals (honest limitations)
 //!
@@ -94,9 +102,18 @@
 //!   event object, matching the DOM.
 //! - Reference cycles between host objects and listener closures are not
 //!   collected (the engine's GC milestone is Planned).
+//! - **Platform APIs:** no relative-URL base resolution, no WHATWG path/IDNA
+//!   normalization, no `Uint8Array`/typed arrays (`encode()` returns a plain
+//!   Array), no streams, no `File`/`FileReader`, no Promises/async. In
+//!   particular `Blob.text()` is **synchronous** and returns the string
+//!   directly instead of a Promise — an intentional divergence because this
+//!   engine has no Promise or task engine. `structuredClone` copies engine
+//!   value data (objects/arrays/primitives) and throws on functions,
+//!   accessors, RegExp and host wrapper objects.
 
 #![forbid(unsafe_code)]
 
+mod platform;
 mod runtime;
 
 pub use runtime::{

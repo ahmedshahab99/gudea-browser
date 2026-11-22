@@ -47,6 +47,17 @@
 //!   and other `clear` keywords are invalid declarations (documented, never
 //!   faked). Layout consumes these in `gudea-layout` (see its documented
 //!   float subset).
+//! - Table properties: the `display` values `table`, `table-row`,
+//!   `table-cell`, `table-header-group`, `table-row-group`,
+//!   `table-footer-group` and `inline-table`, plus `border-collapse`
+//!   (`separate`/`collapse`, initial `separate`), `border-spacing` (1–2
+//!   lengths, initial `0 0`), `table-layout` (`auto`/`fixed`, initial `auto`)
+//!   and `vertical-align` (`top`/`middle`/`bottom` plus the `baseline` initial
+//!   value) — **Implemented and tested** (see [`crate::values`],
+//!   [`crate::compute`]). All four new properties are non-inherited;
+//!   `table-caption`, `contents` and other display values remain invalid.
+//!   Layout consumes them in `gudea-layout` (see its documented table
+//!   subset).
 //! - `html`/`body` default to `display: Block` (and the rest of the UA
 //!   element table applies) regardless of which sheets are registered;
 //!   author declarations still cascade over UA defaults normally —
@@ -88,6 +99,20 @@ pub enum DisplayMode {
     Grid,
     InlineGrid,
     ListItem,
+    // --- CSS table display values (documented subset) ---
+    /// A block-level table (`display: table`).
+    Table,
+    /// An atomic inline-level table (`display: inline-table`).
+    InlineTable,
+    /// A table row (`display: table-row`).
+    TableRow,
+    /// A table cell (`display: table-cell`).
+    TableCell,
+    /// A row group: `table-header-group`, `table-row-group` or
+    /// `table-footer-group` (all three share one layout box kind).
+    TableHeaderGroup,
+    TableRowGroup,
+    TableFooterGroup,
     None,
 }
 
@@ -200,6 +225,53 @@ pub enum Clear {
     Both,
 }
 
+/// Computed `border-collapse` (CSS 2.1 §17.6.2). The initial value is
+/// `separate`; `collapse` suppresses table border spacing. Borders are still
+/// painted per cell (they are not merged with neighbours — documented).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BorderCollapse {
+    Separate,
+    Collapse,
+}
+
+/// Resolved `border-spacing` (CSS 2.1 §17.6.2.1): horizontal then vertical
+/// spacing between cell borders. Both components are resolved pixels; the
+/// initial value is `0px 0px`. Used only in the `separate` border model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BorderSpacing {
+    pub horizontal: f32,
+    pub vertical: f32,
+}
+
+impl Default for BorderSpacing {
+    fn default() -> Self {
+        BorderSpacing {
+            horizontal: 0.0,
+            vertical: 0.0,
+        }
+    }
+}
+
+/// Computed `table-layout` (CSS 2.1 §17.5). `fixed` sizes columns from the
+/// first row's explicit widths and distributes the rest; `auto` sizes columns
+/// from cell content. Initial value: `auto`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TableLayout {
+    Auto,
+    Fixed,
+}
+
+/// Computed `vertical-align` for table cell content (the documented subset is
+/// `top`/`middle`/`bottom`; `baseline`, the CSS initial value, top-aligns
+/// content in this engine — other keywords are invalid declarations).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerticalAlign {
+    Baseline,
+    Top,
+    Middle,
+    Bottom,
+}
+
 /// Computed `text-align` (`start`/`end` map to `Left`/`Right`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextAlign {
@@ -295,6 +367,16 @@ pub struct ComputedStyle {
     pub float: Float,
     /// `clear` (initial `none`, non-inherited).
     pub clear: Clear,
+    // --- CSS table properties (additive extension of the frozen contract) ---
+    /// `border-collapse` (initial `separate`, non-inherited).
+    pub border_collapse: BorderCollapse,
+    /// `border-spacing` (initial `0px 0px`, non-inherited; resolved pixels).
+    pub border_spacing: BorderSpacing,
+    /// `table-layout` (initial `auto`, non-inherited).
+    pub table_layout: TableLayout,
+    /// `vertical-align` (initial `baseline`, non-inherited). Only the
+    /// `top`/`middle`/`bottom` subset affects table cell content.
+    pub vertical_align: VerticalAlign,
     pub top: SizeValue,
     pub right: SizeValue,
     pub bottom: SizeValue,
@@ -384,6 +466,10 @@ impl Default for ComputedStyle {
             position: PositionMode::Static,
             float: Float::None,
             clear: Clear::None,
+            border_collapse: BorderCollapse::Separate,
+            border_spacing: BorderSpacing::default(),
+            table_layout: TableLayout::Auto,
+            vertical_align: VerticalAlign::Baseline,
             top: SizeValue::Auto,
             right: SizeValue::Auto,
             bottom: SizeValue::Auto,

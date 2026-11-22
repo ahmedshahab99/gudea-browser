@@ -147,6 +147,28 @@ impl BrowserTabs {
         tab.reader = !tab.reader;
         tab.reader
     }
+
+    /// Adds a tab at the end and makes it active (used by "New tab").
+    pub fn add_tab(&mut self, url: impl Into<String>, source: PageSource) -> usize {
+        self.tabs.push(Tab::new(url, source));
+        self.active = self.tabs.len() - 1;
+        self.active
+    }
+
+    /// Closes the active tab and returns its old index. The last tab is kept
+    /// so the window always has a page; callers must remove their per-tab
+    /// caches at the returned index as well.
+    pub fn close_active(&mut self) -> Option<usize> {
+        if self.tabs.len() <= 1 {
+            return None;
+        }
+        let removed = self.active;
+        self.tabs.remove(removed);
+        if self.active >= self.tabs.len() {
+            self.active = self.tabs.len() - 1;
+        }
+        Some(removed)
+    }
 }
 
 /// Escapes text so a URL can be inserted into the chrome document safely.
@@ -368,6 +390,94 @@ pub fn is_white(pixels: &[u8], width: usize, x: usize, y: usize) -> bool {
     pixels[i] > 245 && pixels[i + 1] > 245 && pixels[i + 2] > 245
 }
 
+/// Rasterizes an engine-generated overlay document (e.g. the command palette)
+/// into the same tightly packed RGBA strip used by the browser chrome. The
+/// overlay is then composited above the page by [`composite_overlay_at`] and
+/// [`compose_frame`] — no new rendering or GPU path is introduced.
+pub fn render_overlay(html: &str, width: u32) -> Result<RenderedChrome, String> {
+    let page = gudea_browser::render_html_source(html, width)
+        .map_err(|error| format!("gudea-window: overlay render failed: {}", error.message()))?;
+    let width = page.canvas.width();
+    let height = page.canvas.height().max(MIN_CHROME_HEIGHT as usize);
+    Ok(RenderedChrome {
+        pixels: page.canvas.pixels().to_vec(),
+        width: width as u32,
+        height: height as u32,
+    })
+}
+
+/// Overlays an RGBA strip on top of a full frame at row `top`, clipping rows
+/// that would fall below `page_height`. This is a pure pixel operation; it is
+/// used for the palette overlay above the page texture.
+///
+/// # Panics
+///
+/// Panics when widths disagree or either buffer is too short.
+pub fn composite_overlay_at(
+    frame_pixels: &[u8],
+    frame_width: u32,
+    frame_height: u32,
+    overlay: &RenderedChrome,
+    top: u32,
+) -> Vec<u8> {
+    assert_eq!(
+        overlay.width, frame_width,
+        "overlay and frame widths must match"
+    );
+    let width = frame_width as usize;
+    let row_bytes = width * 4;
+    let expected = row_bytes * frame_height as usize;
+    assert!(
+        frame_pixels.len() >= expected,
+        "frame pixel buffer too small"
+    );
+    assert!(
+        overlay.pixels.len() >= row_bytes * overlay.height as usize,
+        "overlay pixel buffer too small"
+    );
+
+    let mut out = frame_pixels[..expected].to_vec();
+    for row in 0..overlay.height as usize {
+        let y = top as usize + row;
+        if y >= frame_height as usize {
+            break;
+        }
+        let start = y * row_bytes;
+        out[start..start + row_bytes]
+            .copy_from_slice(&overlay.pixels[row * row_bytes..(row + 1) * row_bytes]);
+    }
+    out
+}
+
+/// Composites chrome (top strip), an optional palette overlay, and the page
+/// into one RGBA frame. With no overlay this is byte-for-byte the same as
+/// [`composite_chrome_above_page`], so the existing compositing path is reused
+/// unchanged.
+pub fn compose_frame(
+    chrome: &RenderedChrome,
+    overlay: Option<&RenderedChrome>,
+    overlay_top: u32,
+    page_pixels: &[u8],
+    page_width: u32,
+    page_height: u32,
+) -> Vec<u8> {
+    let base = composite_chrome_above_page(chrome, page_pixels, page_width, page_height);
+    match overlay {
+        None => base,
+        Some(overlay) => {
+            let frame_width = chrome.width;
+            let frame_height = chrome.height + page_height;
+            composite_overlay_at(
+                &base,
+                frame_width,
+                frame_height,
+                overlay,
+                chrome.height + overlay_top,
+            )
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -462,6 +572,28 @@ mod tests {
         tabs.set_reader_active_at(0, false);
         assert!(!tabs.reader_active_at(0));
         assert!(tabs.reader_active_at(1));
+    }
+
+    #[test]
+    fn add_tab_appends_and_activates() {
+        let mut tabs = tabs();
+        let index = tabs.add_tab("about:settings", PageSource::Settings);
+        assert_eq!(index, 2);
+        assert_eq!(tabs.len(), 3);
+        assert_eq!(tabs.active_index(), 2);
+        assert_eq!(tabs.active_url(), "about:settings");
+        assert_eq!(tabs.labels()[1], "about:welcome");
+    }
+
+    #[test]
+    fn close_active_removes_a_tab_and_keeps_one() {
+        let mut tabs = tabs();
+        assert_eq!(tabs.close_active(), Some(0));
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs.active_index(), 0);
+        assert_eq!(tabs.active_url(), "about:welcome");
+        assert_eq!(tabs.close_active(), None, "the last tab is never closed");
+        assert_eq!(tabs.len(), 1);
     }
 
     // ---- HTML / escape / omnibox (7 tests) ---------------------------------
@@ -639,5 +771,90 @@ mod tests {
         let dark = [16, 16, 16, 255];
         assert!(is_white(&white, 1, 0, 0));
         assert!(!is_white(&dark, 1, 0, 0));
+    }
+
+    // ---- Overlay generation / compositing (6 tests) ------------------------
+
+    #[test]
+    fn render_overlay_has_requested_width_and_content() {
+        let overlay = render_overlay("<p>commands</p>", 480).expect("overlay renders");
+        assert_eq!(overlay.width, 480);
+        assert!(overlay.height >= MIN_CHROME_HEIGHT);
+        assert_eq!(overlay.pixels.len(), 480 * overlay.height as usize * 4);
+    }
+
+    #[test]
+    fn render_overlay_uses_the_engine_dark_background() {
+        let overlay = render_overlay(
+            "<html><head><style>html,body{margin:0;background-color:#101318}</style>\
+             <body><p>x</p></body></html>",
+            320,
+        )
+        .expect("overlay renders");
+        let top_left = (overlay.pixels[0], overlay.pixels[1], overlay.pixels[2]);
+        assert!(
+            top_left.0 < 80 && top_left.1 < 80 && top_left.2 < 80,
+            "overlay background should be dark, got {top_left:?}"
+        );
+    }
+
+    #[test]
+    fn overlay_composite_overwrites_only_its_rows() {
+        let frame = vec![10u8; 4 * 2 * 3]; // 2px wide, 3px tall
+        let overlay = RenderedChrome {
+            pixels: vec![200u8; 4 * 2 * 1],
+            width: 2,
+            height: 1,
+        };
+        let out = composite_overlay_at(&frame, 2, 3, &overlay, 1);
+        assert_eq!(out.len(), frame.len());
+        assert_eq!(&out[..8], &frame[..8], "row 0 is untouched");
+        assert!(out[8..16].iter().all(|p| *p == 200), "row 1 is the overlay");
+        assert_eq!(&out[16..], &frame[16..], "row 2 is untouched");
+    }
+
+    #[test]
+    fn overlay_composite_clips_at_the_frame_bottom() {
+        let frame = vec![10u8; 4 * 1 * 2];
+        let overlay = RenderedChrome {
+            pixels: vec![200u8; 4 * 1 * 3],
+            width: 1,
+            height: 3,
+        };
+        let out = composite_overlay_at(&frame, 1, 2, &overlay, 1);
+        assert_eq!(out.len(), frame.len());
+        assert_eq!(out[0], 10);
+        assert_eq!(out[4], 200);
+    }
+
+    #[test]
+    fn compose_frame_without_overlay_matches_legacy_compositing() {
+        let chrome = render_chrome("x", &tabs(), 320).expect("chrome");
+        let page = vec![255u8; 4 * 320 * 5];
+        let legacy = composite_chrome_above_page(&chrome, &page, 320, 5);
+        let frame = compose_frame(&chrome, None, 4, &page, 320, 5);
+        assert_eq!(frame, legacy);
+    }
+
+    #[test]
+    fn compose_frame_with_overlay_changes_only_the_overlay_band() {
+        let chrome = RenderedChrome {
+            pixels: vec![30u8; 4 * 2 * 1],
+            width: 2,
+            height: 1,
+        };
+        let page = vec![255u8; 4 * 2 * 4];
+        let overlay = RenderedChrome {
+            pixels: vec![90u8; 4 * 2 * 1],
+            width: 2,
+            height: 1,
+        };
+        let frame = compose_frame(&chrome, Some(&overlay), 2, &page, 2, 4);
+        assert_eq!(frame.len(), 4 * 2 * 5);
+        // chrome row, two page rows, overlay row, last page row.
+        assert!(frame[..8].iter().all(|p| *p == 30));
+        assert!(frame[8..24].iter().all(|p| *p == 255));
+        assert!(frame[24..32].iter().all(|p| *p == 90));
+        assert!(frame[32..].iter().all(|p| *p == 255));
     }
 }

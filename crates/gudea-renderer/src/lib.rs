@@ -2,10 +2,10 @@
 //!
 //! GUDEA's rendering pipeline: display-list construction from laid-out,
 //! styled boxes ([`builder`]), a deterministic software rasterizer (the
-//! reference back end, [`raster`]), an embedded placeholder micro-font
-//! ([`font`]), and image output ([`image`]). The display-list model
-//! ([`display_list`]) is the contract the future GPU (wgpu) back end will
-//! consume unchanged.
+//! reference back end, [`raster`]), real font rendering via [`gudea_font`]
+//! with the embedded 5×7 bitmap font ([`font`]) as an explicit fallback, and
+//! image output ([`image`]). The display-list model ([`display_list`]) is the
+//! contract the future GPU (wgpu) back end will consume unchanged.
 //!
 //! ## Pipeline
 //!
@@ -28,13 +28,29 @@
 //! pixel at its centre: pixel `(px, py)` is covered by a rectangle when
 //! `(px + 0.5, py + 0.5)` lies inside `[x, x + width) × [y, y + height)`.
 //!
-//! ## Micro-font (honest placeholder)
+//! ## Text rendering and fallback
 //!
-//! Text is drawn from an embedded 5×7 ASCII bitmap ([`font`]) with
-//! nearest-neighbour integer scaling. It is a **placeholder**, not font
-//! rendering: there is no glyph outline rasterization, hinting, kerning,
-//! shaping or fallback. It exists so text runs are visible and testable
-//! until GUDEA's font stack lands.
+//! A [`Rasterizer`] created with [`Rasterizer::new`] or
+//! [`Rasterizer::with_background`] uses the embedded 5×7 ASCII bitmap
+//! ([`font`]) with nearest-neighbour integer scaling. This keeps existing
+//! deterministic pixel tests and headless environments working and is the
+//! **explicit fallback**, not a claim about real font rendering.
+//!
+//! To render with real fonts, construct a [`FontBook`] (for example
+//! [`FontBook::discover_system`]) and pass it with a [`TextStyle`] to
+//! [`Rasterizer::with_fonts`] or [`Rasterizer::set_fonts`]. The book shapes
+//! each run with rustybuzz and rasterizes outlines with skrifa into cached
+//! 8-bit coverage masks, composited through the same src-over primitive as
+//! every other draw command. Display-list command semantics do not change:
+//! [`DisplayCommand::DrawText`] still carries only position, text, size and
+//! colour; the family/weight/italic come from the rasterizer's configured
+//! [`TextStyle`], while the command's `font_size` remains authoritative.
+//!
+//! Fallback behaviour: if no font file is discoverable, if selection fails,
+//! or if an individual glyph has no rasterizable outline, the bitmap font
+//! (and its tofu box for unmapped characters) is used for that run or glyph.
+//! System-font raster tests are `#[ignore]`d with an explicit reason so a
+//! machine without fonts never silently skips or fakes a result.
 //!
 //! ## Status coverage
 //!
@@ -55,8 +71,9 @@
 //! * Software rasterizer ([`raster`]): RGBA32 canvas, src-over alpha
 //!   blending (straight alpha), pixel-centre rect coverage, clip stack with
 //!   intersection, group-opacity layers via offscreen compositing,
-//!   deterministic integer output, text via the micro-font, and image draws
-//!   with nearest/bilinear sampling, opacity and clipping. Paint effects:
+//!   deterministic integer output, text via the configured font engine (or
+//!   the bitmap fallback), and image draws with nearest/bilinear sampling,
+//!   opacity and clipping. Paint effects:
 //!   linear/radial gradients sampled with sRGB-space stop interpolation, box
 //!   shadows with a deterministic separable box blur, and affine transforms
 //!   (translate/scale/rotate) applied by inverse-mapping pixel centres, with
@@ -75,14 +92,18 @@
 //!   rendering is width-only, **Documented**, never faked.
 //! * Per-line inline border boxes are not painted (gudea-layout reports a
 //!   union rect per inline box — its documented simplification).
-//! * Text is bi-level (no antialiasing) and integer-scaled.
+//! * With the bitmap fallback, text is bi-level and integer-scaled. System-font
+//!   text uses 4×4 supersampled grayscale coverage, but is unhinted and does
+//!   not implement fractional/subpixel LCD positioning.
 //!
 //! **Planned** (unsupported — not faked):
 //! * GPU (wgpu) back end — deferred per the dependencies policy (std only
 //!   for now); the display list is designed so this back end can consume
 //!   the same commands.
-//! * Real font rasterization/shaping (micro-font is a placeholder), font
-//!   fallback, bidirectional text, kerning, hinting, antialiasing.
+//! * Variable-font instances beyond the default, color fonts, hinting,
+//!   bidirectional reordering validation and complex-script conformance
+//!   suites. Real font shaping/rasterization and basic family/weight/italic
+//!   fallback are implemented in [`gudea_font`] (see its non-goals).
 //! * Animated GIF/WebP (first frame only), colour management.
 //! * Gamma-correct (linear-light) gradient interpolation and true Gaussian
 //!   shadows — the current sRGB-space stops and box blur are documented
@@ -103,11 +124,14 @@ pub mod image;
 pub mod raster;
 
 pub use builder::{build_display_list, DisplayListBuilder};
+// Real font stack re-exported so callers can configure a Rasterizer without
+// depending on gudea-font directly.
 pub use display_list::{
     ColorStop, DisplayCommand, DisplayList, Gradient, ImageFilter, LinearGradient, RadialGradient,
     Transform,
 };
 pub use gudea_engine::style::{Color, EdgeF32};
+pub use gudea_font::{CoverageMask, FontBook, FontError, ShapedGlyph, TextStyle, UsedFace};
 pub use gudea_layout::Rect;
 pub use image::{
     decode_image, placeholder_image, render_to_canvas, render_to_file, write_png, write_ppm,

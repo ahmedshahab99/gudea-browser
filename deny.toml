@@ -31,7 +31,15 @@ yanked = "deny"
 #   * RUSTSEC-2026-0192 ttf-parser — pulled by winit's Wayland `adwaita`
 #     decoration backend (not used on Windows; no safe upgrade available).
 # Neither is a vulnerability and neither is web-content parsing code.
-ignore = ["RUSTSEC-2024-0436", "RUSTSEC-2026-0192"]
+ignore = [
+    "RUSTSEC-2024-0436",
+    "RUSTSEC-2026-0192",
+    # Unmaintained (not vulnerable): rustybuzz is the shaper in the approved
+    # font stack (dependencies.md §3 Option A). The maintained alternative
+    # harfrust requires a separate shaper API redesign; revisit at that point.
+    # Re-reviewed at adoption in the font wave.
+    "RUSTSEC-2026-0206",
+]
 
 # ---------------------------------------------------------------------------
 # Licenses. MIT-licensed project (see ADR 0005); allow only permissive

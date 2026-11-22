@@ -13,7 +13,9 @@
 
 use gudea_css::media::parse_media_query_list_from_str;
 use gudea_css::{parse_stylesheet, AtRuleBlock, Rule as CssRule};
-use gudea_dom::Document;
+use std::collections::HashMap;
+
+use gudea_dom::{Document, FormData, NodeData};
 use gudea_engine::media::matches_media_query_list;
 use gudea_engine::style::StyleEngine;
 use gudea_engine::style::{
@@ -21,18 +23,33 @@ use gudea_engine::style::{
     SizeValue,
 };
 use gudea_engine::Viewport;
-use gudea_javascript::eval_program;
-use gudea_layout::{layout_document, FixedWidthMeasurer, StyleMap};
+use gudea_font::{generic_preferences, FontBook};
+use gudea_html::parse as parse_html;
+use gudea_javascript::ast::{ExportDecl, Ident, ImportSpecifier, ModuleName, Stmt};
+use gudea_javascript::module::ModuleGraph;
+use gudea_javascript::{eval_program, parse_module, ProgramKind};
+use gudea_layout::{layout_document, FixedWidthMeasurer, StyleMap, TextMeasurer};
 use gudea_network::cache::store::StoredResponse;
 use gudea_network::cache::{current_age, freshness_lifetime, lookup, parse_cache_control};
 use gudea_network::fetch::{choose_initial_url, is_redirect, next_redirect, parse_url};
 use gudea_network::http::Response;
 use gudea_network::https_first::{self, Attempt, HttpsFirstMode};
+use gudea_network::websocket::{
+    decode_frame_with_policy, encode_client_frame, is_valid_close_code, parse_websocket_url,
+    FixedMask, Frame, MaskPolicy, OpCode,
+};
 use gudea_privacy::{Request, ResourceType, RuleSet};
 use gudea_security::capability::{
     Capability, CapabilityChecker, CheckResult, DenyReason, Operation, OriginScope,
 };
+use gudea_security::csp::{
+    parse as parse_csp, CheckContext, Decision, ResourceSource, ResourceType as CspResourceType,
+    ViolationReason,
+};
 use gudea_security::origin::{registrable_domain, same_origin, same_site, site_key, Origin};
+use gudea_security::{OpaqueReason, SiteInstance, SiteIsolationPolicy};
+use gudea_storage::downloads::Downloads;
+use gudea_storage::webstorage::{StorageArea, WebStorage};
 use gudea_webapi::Runtime as WebRuntime;
 
 use super::allowlist::Allowlist;
@@ -62,6 +79,22 @@ pub enum ScenarioKind {
     Float,
     /// gudea-network URL parsing / redirect resolution decisions.
     FetchUrl,
+    /// ES module parse-time linking shape (`gudea-javascript::parse_module`).
+    ModuleLinking,
+    /// CSS table display / geometry decisions (`gudea-engine` computed style).
+    TableGeometry,
+    /// HTML form control markup decisions (`gudea-html` + `gudea-dom`).
+    FormData,
+    /// WebSocket URL / resource-classification decisions.
+    WebSocket,
+    /// URL / URLSearchParams-style URL decisions.
+    UrlApi,
+    /// Download manager state-machine transitions (`gudea-storage::downloads`).
+    Download,
+    /// Site-isolation / storage-compartment decisions.
+    SiteIsolation,
+    /// Text measurement and font-size/weight decisions.
+    TextFont,
 }
 
 impl ScenarioKind {
@@ -83,6 +116,16 @@ impl ScenarioKind {
             "web-storage" | "storage" | "origin-isolation" => Some(ScenarioKind::WebStorage),
             "float" | "float-layout" | "float-geometry" => Some(ScenarioKind::Float),
             "url" | "url-resolution" | "fetch-url" | "fetch" => Some(ScenarioKind::FetchUrl),
+            "module" | "module-linking" | "es-module" => Some(ScenarioKind::ModuleLinking),
+            "table-geometry" | "css-table" | "table-layout" => Some(ScenarioKind::TableGeometry),
+            "form" | "form-data" | "html-form" => Some(ScenarioKind::FormData),
+            "websocket" | "ws" | "websocket-decision" => Some(ScenarioKind::WebSocket),
+            "url-api" | "url-api-decision" | "urlsearchparams" => Some(ScenarioKind::UrlApi),
+            "download" | "download-state" | "downloads" => Some(ScenarioKind::Download),
+            "site-isolation" | "site-isolation-decision" | "site-isolate" => {
+                Some(ScenarioKind::SiteIsolation)
+            }
+            "text-font" | "text-font-selection" | "text-measure" => Some(ScenarioKind::TextFont),
             _ => None,
         }
     }
@@ -100,6 +143,14 @@ impl ScenarioKind {
             ScenarioKind::WebStorage => "web-storage",
             ScenarioKind::Float => "float",
             ScenarioKind::FetchUrl => "fetch-url",
+            ScenarioKind::ModuleLinking => "module-linking",
+            ScenarioKind::TableGeometry => "table-geometry",
+            ScenarioKind::FormData => "form-data",
+            ScenarioKind::WebSocket => "websocket",
+            ScenarioKind::UrlApi => "url-api",
+            ScenarioKind::Download => "download",
+            ScenarioKind::SiteIsolation => "site-isolation",
+            ScenarioKind::TextFont => "text-font",
         }
     }
 }
@@ -519,6 +570,25 @@ fn verify_scenario(s: &TableScenario) -> ScenarioOutcome {
             "fetch-policy" => check_fetch_policy(row, &mut out),
             "registrable-domain" => check_registrable_domain(row, &mut out),
             "float-geometry" => check_float_geometry(row, &mut out),
+            "table-geometry" => check_table_geometry(row, &mut out),
+            "module-parse" => check_module_parse(row, &mut out),
+            "module-link" => check_module_link(row, &mut out),
+            "computed-display" => check_computed_display(row, &mut out),
+            "form-controls" => check_form_controls(row, &mut out),
+            "form-data" => check_form_data(row, &mut out),
+            "ws-resource-type" => check_ws_resource_type(row, &mut out),
+            "ws-csp" => check_ws_csp(row, &mut out),
+            "ws-url" => check_ws_url(row, &mut out),
+            "ws-frame" => check_ws_frame(row, &mut out),
+            "ws-close-code" => check_ws_close_code(row, &mut out),
+            "web-api" => check_console(row, &mut out),
+            "isolate-decision" => check_isolate_decision(row, &mut out),
+            "download-transition" => check_download_transition(row, &mut out),
+            "storage-compartment" => check_storage_compartment(row, &mut out),
+            "text-measure" => check_text_measure(row, &mut out),
+            "computed-font" => check_computed_font(row, &mut out),
+            "generic-family" => check_generic_family(row, &mut out),
+            "empty-book-fallback" => check_empty_book_fallback(row, &mut out),
             other => {
                 out.checks += 1;
                 out.failures.push(format!(
@@ -1742,4 +1812,825 @@ fn check_fetch_policy(row: &Row, out: &mut ScenarioOutcome) {
 /// The registrable-domain heuristic that backs same-site isolation.
 fn check_registrable_domain(row: &Row, out: &mut ScenarioOutcome) {
     assert_row(row, out, registrable_domain(row.input.trim()));
+}
+
+// ---------------------------------------------------------------------------
+// c79-c86: newer wave. Each helper below calls a real public engine API;
+// nothing is mocked. Sections whose feature has not landed are marked
+// `Verification: pending ...` in the corpus and never reach these helpers.
+// ---------------------------------------------------------------------------
+
+fn module_name(name: &ModuleName) -> String {
+    match name {
+        ModuleName::Ident(i) => i.name.clone(),
+        ModuleName::Str { cooked, .. } => cooked.clone(),
+    }
+}
+
+fn ident_name(i: &Ident) -> String {
+    i.name.clone()
+}
+
+/// Structural digest of a parsed ES module: goal, import sources/specifier
+/// kinds and export clause kinds. Uses the real `gudea_javascript::parse_module`.
+pub fn module_parse_digest(src: &str) -> String {
+    match parse_module(src) {
+        Ok(program) => {
+            let goal = match program.kind {
+                ProgramKind::Module => "M",
+                ProgramKind::Script => "S",
+            };
+            let mut items = Vec::new();
+            for stmt in &program.body {
+                match stmt {
+                    Stmt::Import(d) => {
+                        let mut kinds = Vec::new();
+                        for spec in &d.specifiers {
+                            match spec {
+                                ImportSpecifier::Default { local, .. } => {
+                                    kinds.push(format!("d:{}", ident_name(local)))
+                                }
+                                ImportSpecifier::Namespace { local, .. } => {
+                                    kinds.push(format!("ns:{}", ident_name(local)))
+                                }
+                                ImportSpecifier::Named {
+                                    imported, local, ..
+                                } => kinds.push(format!(
+                                    "n:{}>{}",
+                                    module_name(imported),
+                                    ident_name(local)
+                                )),
+                            }
+                        }
+                        let kinds = if kinds.is_empty() {
+                            "-".to_string()
+                        } else {
+                            kinds.join("+")
+                        };
+                        items.push(format!("import({}:{})", d.source, kinds));
+                    }
+                    Stmt::Export(decl) => match decl {
+                        ExportDecl::Named {
+                            specifiers, source, ..
+                        } => {
+                            let names: Vec<String> = specifiers
+                                .iter()
+                                .map(|s| module_name(&s.exported))
+                                .collect();
+                            let names = if names.is_empty() {
+                                "-".to_string()
+                            } else {
+                                names.join(",")
+                            };
+                            match source {
+                                Some(src) => items.push(format!("reexport({}):{}", src, names)),
+                                None => items.push(format!("export-named:{}", names)),
+                            }
+                        }
+                        ExportDecl::All { source, .. } => {
+                            items.push(format!("export-all:{}", source))
+                        }
+                        ExportDecl::Default { .. } => items.push("export-default".to_string()),
+                        ExportDecl::Decl { .. } => items.push("export-decl".to_string()),
+                    },
+                    _ => items.push("stmt".to_string()),
+                }
+            }
+            format!("{}({})", goal, items.join(","))
+        }
+        Err(e) => format!("ERROR:{:?}", e.kind),
+    }
+}
+
+fn check_module_parse(row: &Row, out: &mut ScenarioOutcome) {
+    assert_row(row, out, module_parse_digest(row.input.trim()));
+}
+
+fn display_label(mode: DisplayMode) -> &'static str {
+    match mode {
+        DisplayMode::Block => "block",
+        DisplayMode::Inline => "inline",
+        DisplayMode::InlineBlock => "inline-block",
+        DisplayMode::Flex => "flex",
+        DisplayMode::InlineFlex => "inline-flex",
+        DisplayMode::Grid => "grid",
+        DisplayMode::InlineGrid => "inline-grid",
+        DisplayMode::ListItem => "list-item",
+        DisplayMode::Table => "table",
+        DisplayMode::InlineTable => "inline-table",
+        DisplayMode::TableRow => "table-row",
+        DisplayMode::TableCell => "table-cell",
+        DisplayMode::TableHeaderGroup => "table-header-group",
+        DisplayMode::TableRowGroup => "table-row-group",
+        DisplayMode::TableFooterGroup => "table-footer-group",
+        DisplayMode::None => "none",
+    }
+}
+
+/// Computes a real style for one element from a tag name plus author CSS.
+/// Returns an error string for malformed input (never a guessed style).
+fn computed_for(tag: &str, css: &str) -> Result<ComputedStyle, String> {
+    let mut doc = Document::new();
+    let html = doc.create_element("html");
+    doc.append_child(doc.root(), html).unwrap();
+    let body = doc.create_element("body");
+    doc.append_child(html, body).unwrap();
+    let el = doc.create_element(tag);
+    doc.append_child(body, el).unwrap();
+    let mut engine = StyleEngine::new();
+    if !css.trim().is_empty() {
+        let parsed = parse_stylesheet(css);
+        if !parsed.errors.is_empty() {
+            return Err(format!("stylesheet errors: {:?}", parsed.errors));
+        }
+        engine.add_stylesheet(parsed.stylesheet);
+    }
+    Ok(engine.compute(&doc, el))
+}
+
+/// `tag=<tag>;css=<css>` → computed `display`, via the real style engine.
+pub fn computed_display_digest(input: &str) -> Result<String, String> {
+    let mut tag: Option<&str> = None;
+    let mut css = "";
+    for field in input.split(';') {
+        let field = field.trim();
+        if let Some(v) = field.strip_prefix("tag=") {
+            tag = Some(v.trim());
+        } else if let Some(v) = field.strip_prefix("css=") {
+            css = v.trim();
+        } else if !field.is_empty() {
+            return Err(format!("bad field {field:?}"));
+        }
+    }
+    let tag = tag.ok_or_else(|| "missing tag= field".to_string())?;
+    Ok(display_label(computed_for(tag, css)?.display).to_string())
+}
+
+fn check_computed_display(row: &Row, out: &mut ScenarioOutcome) {
+    match computed_display_digest(row.input.trim()) {
+        Ok(got) => assert_row(row, out, got),
+        Err(e) => row_fail(row, out, e),
+    }
+}
+
+const FORM_TAGS: &[&str] = &[
+    "form", "input", "select", "textarea", "button", "option", "optgroup", "label", "fieldset",
+    "datalist", "output", "meter", "progress",
+];
+
+/// Parses real HTML and digests form controls with their attributes in
+/// document order. This is the verifiable DOM half of form handling; the
+/// form-data *set* algorithm is a separate (pending) feature.
+pub fn form_controls_digest(html: &str) -> String {
+    fn walk(doc: &Document, id: gudea_dom::NodeId, out: &mut Vec<String>) {
+        if let Some(NodeData::Element {
+            tag_name,
+            attributes,
+        }) = doc.data(id)
+        {
+            if FORM_TAGS.contains(&tag_name.as_str()) {
+                let mut attrs: Vec<String> = attributes
+                    .iter()
+                    .map(|a| format!("{}={}", a.name, a.value))
+                    .collect();
+                attrs.sort();
+                out.push(format!("{}[{}]", tag_name, attrs.join(",")));
+            }
+        }
+        for &child in doc.children(id) {
+            walk(doc, child, out);
+        }
+    }
+    let doc = parse_html(html).document;
+    let mut out = Vec::new();
+    walk(&doc, doc.root(), &mut out);
+    if out.is_empty() {
+        "-".to_string()
+    } else {
+        out.join(";")
+    }
+}
+
+fn check_form_controls(row: &Row, out: &mut ScenarioOutcome) {
+    assert_row(row, out, form_controls_digest(row.input.trim()));
+}
+
+fn check_ws_resource_type(row: &Row, out: &mut ScenarioOutcome) {
+    let got = match ResourceType::from_keyword(row.input.trim()) {
+        Some(rt) => format!("{:?}/{}", rt, rt.keyword()),
+        None => "none".to_string(),
+    };
+    assert_row(row, out, got);
+}
+
+/// `policy;url;document` → a real CSP `connect-src` decision for a WS(S) URL.
+pub fn ws_csp_digest(input: &str) -> Result<String, String> {
+    let spec: Vec<&str> = input.split(';').map(str::trim).collect();
+    if spec.len() != 3 {
+        return Err("ws-csp input needs policy;url;document".to_string());
+    }
+    let origin = parse_origin(spec[2])?;
+    let policy = parse_csp(spec[0]);
+    let hashes: Vec<String> = Vec::new();
+    let decision = policy.check(&CheckContext {
+        resource_type: CspResourceType::Connect,
+        source: ResourceSource::Url(spec[1]),
+        nonce: None,
+        hashes: &hashes,
+        document_origin: &origin,
+    });
+    Ok(match decision {
+        Decision::Allow { .. } => "allow".to_string(),
+        Decision::Block(v) => format!(
+            "block/{}",
+            match v.reason {
+                ViolationReason::NoMatchingSource => "no-match",
+                ViolationReason::InvalidUrl => "invalid-url",
+            }
+        ),
+    })
+}
+
+fn check_ws_csp(row: &Row, out: &mut ScenarioOutcome) {
+    match ws_csp_digest(row.input.trim()) {
+        Ok(got) => assert_row(row, out, got),
+        Err(e) => row_fail(row, out, e),
+    }
+}
+
+fn io_error_label(err: &std::io::Error) -> String {
+    match err.kind() {
+        std::io::ErrorKind::InvalidInput => "err/invalid-input".to_string(),
+        other => format!("err/{other:?}"),
+    }
+}
+
+/// `total;op,op,...` → results of a real download state-machine run.
+/// Ops: `progress(n)`, `total(n)`, `complete`, `cancel`, `fail`, `state`, `count`.
+pub fn download_transition_digest(input: &str) -> Result<String, String> {
+    let spec: Vec<&str> = input.split(';').map(str::trim).collect();
+    if spec.len() != 2 {
+        return Err("download input needs total;ops".to_string());
+    }
+    let total = spec[0]
+        .parse::<u64>()
+        .map_err(|e| format!("bad total: {e}"))?;
+    let mut dl = Downloads::private().map_err(|e| format!("private store: {e}"))?;
+    let id = dl
+        .start("https://example.test/file", "downloads/file", total, 1000)
+        .map_err(|e| format!("start: {e}"))?;
+    let mut results = Vec::new();
+    for (index, op) in spec[1].split(',').enumerate() {
+        let op = op.trim();
+        let now = 1001 + index as u64;
+        let result = if let Some(n) = op
+            .strip_prefix("progress(")
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            match n.trim().parse::<u64>() {
+                Ok(n) => match dl.progress(id, n, now) {
+                    Ok(()) => "progress=ok".to_string(),
+                    Err(e) => format!("progress={}", io_error_label(&e)),
+                },
+                Err(e) => return Err(format!("bad progress value: {e}")),
+            }
+        } else if let Some(n) = op.strip_prefix("total(").and_then(|s| s.strip_suffix(')')) {
+            match n.trim().parse::<u64>() {
+                Ok(n) => match dl.set_total(id, n, now) {
+                    Ok(()) => "total=ok".to_string(),
+                    Err(e) => format!("total={}", io_error_label(&e)),
+                },
+                Err(e) => return Err(format!("bad total value: {e}")),
+            }
+        } else {
+            match op {
+                "complete" => match dl.complete(id, now) {
+                    Ok(()) => "complete=ok".to_string(),
+                    Err(e) => format!("complete={}", io_error_label(&e)),
+                },
+                "cancel" => match dl.cancel(id, now) {
+                    Ok(()) => "cancel=ok".to_string(),
+                    Err(e) => format!("cancel={}", io_error_label(&e)),
+                },
+                "fail" => match dl.fail(id, now) {
+                    Ok(()) => "fail=ok".to_string(),
+                    Err(e) => format!("fail={}", io_error_label(&e)),
+                },
+                "state" => match dl.get(id) {
+                    Some(r) => {
+                        format!("state={:?}/{}/{}", r.state, r.received_bytes, r.total_bytes)
+                    }
+                    None => "state=missing".to_string(),
+                },
+                "count" => format!("count={}", dl.count()),
+                _ => return Err(format!("unknown op {op:?}")),
+            }
+        };
+        results.push(result);
+    }
+    Ok(results.join(";"))
+}
+
+fn check_download_transition(row: &Row, out: &mut ScenarioOutcome) {
+    match download_transition_digest(row.input.trim()) {
+        Ok(got) => assert_row(row, out, got),
+        Err(e) => row_fail(row, out, e),
+    }
+}
+
+fn parse_storage_area(s: &str) -> Result<StorageArea, String> {
+    for area in [StorageArea::Local, StorageArea::Session] {
+        if s.trim() == area.as_str() {
+            return Ok(area);
+        }
+    }
+    Err(format!("unknown storage area {s:?}"))
+}
+
+/// `urlA;areaA;urlB;areaB;key;value` → whether a write in compartment A is
+/// visible from compartment B, checked with a real in-memory `WebStorage`.
+pub fn storage_compartment_digest(input: &str) -> Result<String, String> {
+    let spec: Vec<&str> = input.split(';').map(str::trim).collect();
+    if spec.len() != 6 {
+        return Err("compartment input needs urlA;areaA;urlB;areaB;key;value".to_string());
+    }
+    let a = parse_origin(spec[0])?;
+    let b = parse_origin(spec[2])?;
+    let area_a = parse_storage_area(spec[1])?;
+    let area_b = parse_storage_area(spec[3])?;
+    let mut store = WebStorage::in_memory(1024 * 1024).map_err(|e| format!("store: {e}"))?;
+    store
+        .set(&a, area_a, spec[4], spec[5])
+        .map_err(|e| format!("set: {e}"))?;
+    let in_a = store.get(&a, area_a, spec[4]).unwrap_or("-").to_string();
+    let in_b = store.get(&b, area_b, spec[4]).unwrap_or("-").to_string();
+    Ok(format!(
+        "A={};B={};origins={}",
+        in_a,
+        in_b,
+        store.origins().len()
+    ))
+}
+
+fn check_storage_compartment(row: &Row, out: &mut ScenarioOutcome) {
+    match storage_compartment_digest(row.input.trim()) {
+        Ok(got) => assert_row(row, out, got),
+        Err(e) => row_fail(row, out, e),
+    }
+}
+
+fn format_float(v: f32) -> String {
+    if v.fract() == 0.0 {
+        format!("{}", v as i64)
+    } else {
+        format!("{v}")
+    }
+}
+
+/// `text;ratio;font_size` → `FixedWidthMeasurer::measure` result (CSS px).
+pub fn text_measure_digest(input: &str) -> Result<String, String> {
+    let spec: Vec<&str> = input.split(';').map(str::trim).collect();
+    if spec.len() != 3 {
+        return Err("text-measure input needs text;ratio;font_size".to_string());
+    }
+    let measurer = if spec[1] == "default" {
+        FixedWidthMeasurer::new()
+    } else {
+        let ratio = spec[1]
+            .parse::<f32>()
+            .map_err(|e| format!("bad ratio: {e}"))?;
+        FixedWidthMeasurer::with_ratio(ratio)
+    };
+    let size = spec[2]
+        .parse::<f32>()
+        .map_err(|e| format!("bad font size: {e}"))?;
+    Ok(format_float(measurer.measure(spec[0], size)))
+}
+
+fn check_text_measure(row: &Row, out: &mut ScenarioOutcome) {
+    match text_measure_digest(row.input.trim()) {
+        Ok(got) => assert_row(row, out, got),
+        Err(e) => row_fail(row, out, e),
+    }
+}
+
+/// `generic-family`: the real first-party generic-family preference list.
+fn check_generic_family(row: &Row, out: &mut ScenarioOutcome) {
+    let preferences = generic_preferences(row.input.trim());
+    let got = if preferences.is_empty() {
+        "none".to_string()
+    } else {
+        preferences.join(", ")
+    };
+    assert_row(row, out, got);
+}
+
+/// `empty-book-fallback`: with no fonts registered, selection must fail so the
+/// renderer falls back to its bitmap font. Deterministic on every machine.
+fn check_empty_book_fallback(row: &Row, out: &mut ScenarioOutcome) {
+    let book = FontBook::new();
+    let selected = book.select(row.input.trim(), 16.0, 400, false);
+    assert_row(
+        row,
+        out,
+        if selected.is_some() {
+            "selected".to_string()
+        } else {
+            "fallback".to_string()
+        },
+    );
+}
+
+/// `tag=<tag>;css=<css>;prop=<font-size|font-weight|line-height>` → the real
+/// computed text/font value, including inheritance and the bolder/lighter
+/// weight table implemented by the style engine.
+pub fn computed_font_digest(input: &str) -> Result<String, String> {
+    let mut tag: Option<&str> = None;
+    let mut css = "";
+    let mut prop: Option<&str> = None;
+    for field in input.split(';') {
+        let field = field.trim();
+        if let Some(v) = field.strip_prefix("tag=") {
+            tag = Some(v.trim());
+        } else if let Some(v) = field.strip_prefix("css=") {
+            css = v.trim();
+        } else if let Some(v) = field.strip_prefix("prop=") {
+            prop = Some(v.trim());
+        } else if !field.is_empty() {
+            return Err(format!("bad field {field:?}"));
+        }
+    }
+    let tag = tag.ok_or_else(|| "missing tag= field".to_string())?;
+    let prop = prop.ok_or_else(|| "missing prop= field".to_string())?;
+    let style = computed_for(tag, css)?;
+    Ok(match prop {
+        "font-size" => format_float(style.font_size),
+        "font-weight" => style.font_weight.to_string(),
+        "line-height" => format_float(style.line_height),
+        other => return Err(format!("unsupported prop {other:?}")),
+    })
+}
+
+fn check_computed_font(row: &Row, out: &mut ScenarioOutcome) {
+    match computed_font_digest(row.input.trim()) {
+        Ok(got) => assert_row(row, out, got),
+        Err(e) => row_fail(row, out, e),
+    }
+}
+
+/// Verifies a `table-geometry` row by building a real table DOM with CSS table
+/// display values, running `gudea_layout::layout_document` and comparing each
+/// cell's border box with the expected rectangles.
+fn check_table_geometry(row: &Row, out: &mut ScenarioOutcome) {
+    let spec: Vec<&str> = row.input.split('|').map(str::trim).collect();
+    if spec.len() != 2 {
+        row_fail(row, out, "table input needs container|cellwidths");
+        return;
+    }
+    let container = match parse_size_pair(spec[0]) {
+        Some(v) => v,
+        None => {
+            row_fail(row, out, format!("bad table size {:?}", spec[0]));
+            return;
+        }
+    };
+    let mut widths = Vec::new();
+    for pair in spec[1].split(',') {
+        match parse_size(pair) {
+            Some(v) => widths.push(v),
+            None => {
+                row_fail(row, out, format!("bad cell width {pair:?}"));
+                return;
+            }
+        }
+    }
+    let expected: Vec<[f32; 4]> = row.expected.split(';').filter_map(parse_rect).collect();
+    if expected.len() != widths.len() {
+        row_fail(
+            row,
+            out,
+            format!(
+                "{} cell(s) but {} expected rect(s)",
+                widths.len(),
+                expected.len()
+            ),
+        );
+        return;
+    }
+
+    let mut doc = Document::new();
+    let root = doc.create_element("r");
+    doc.append_child(doc.root(), root).unwrap();
+    let table = doc.create_element("table");
+    doc.append_child(root, table).unwrap();
+    let tbody = doc.create_element("tbody");
+    doc.append_child(table, tbody).unwrap();
+    let tr = doc.create_element("tr");
+    doc.append_child(tbody, tr).unwrap();
+    let cells: Vec<_> = (0..widths.len())
+        .map(|_| {
+            let id = doc.create_element("td");
+            doc.append_child(tr, id).unwrap();
+            id
+        })
+        .collect();
+
+    let mut styles = StyleMap::new();
+    let mut root_style = ComputedStyle::default();
+    root_style.display = DisplayMode::Block;
+    styles.insert(root, root_style);
+    let mut table_style = ComputedStyle::default();
+    table_style.display = DisplayMode::Table;
+    table_style.width = container.0;
+    table_style.height = container.1;
+    styles.insert(table, table_style);
+    let mut group_style = ComputedStyle::default();
+    group_style.display = DisplayMode::TableRowGroup;
+    styles.insert(tbody, group_style);
+    let mut row_style = ComputedStyle::default();
+    row_style.display = DisplayMode::TableRow;
+    styles.insert(tr, row_style);
+    for (&id, &w) in cells.iter().zip(widths.iter()) {
+        let mut s = ComputedStyle::default();
+        s.display = DisplayMode::TableCell;
+        s.width = w;
+        s.height = SizeValue::Px(20.0);
+        styles.insert(id, s);
+    }
+    let result = match layout_document(
+        &doc,
+        table,
+        &styles,
+        &FixedWidthMeasurer::new(),
+        200.0,
+        1000.0,
+    ) {
+        Some(v) => v,
+        None => {
+            row_fail(row, out, "table layout returned None");
+            return;
+        }
+    };
+    for (i, &id) in cells.iter().enumerate() {
+        out.checks += 1;
+        let box_ = match result.root.find_by_node(id) {
+            Some(b) => b,
+            None => {
+                out.failures.push(format!(
+                    "row {:?} at table line {}: no layout box for cell {}",
+                    row.label,
+                    row.line,
+                    i + 1
+                ));
+                continue;
+            }
+        };
+        let rect = box_.border_box;
+        let got = [rect.x, rect.y, rect.width, rect.height];
+        for axis in 0..4 {
+            if (got[axis] - expected[i][axis]).abs() > 1e-2 {
+                out.failures.push(format!(
+                    "row {:?} at table line {}: cell {} axis {} differs (expected {}, got {}; full rect {:?})",
+                    row.label,
+                    row.line,
+                    i + 1,
+                    axis,
+                    expected[i][axis],
+                    got[axis],
+                    got
+                ));
+                break;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// c79-c86 continued: real linker, FormData, WebSocket codec and site-isolation
+// decisions. All inputs are supplied by the scenario; there are no mocked
+// engine results.
+// ---------------------------------------------------------------------------
+
+/// `root|<spec=source~...>|<name,name,...>` → a real ModuleGraph link+evaluate
+/// digest. The `~`/`=`/`|` DSL keeps JS source (which may contain `;`/`:`)
+/// intact inside a single table cell.
+pub fn module_link_digest(input: &str) -> Result<String, String> {
+    let parts: Vec<&str> = input.split('|').collect();
+    if parts.len() != 3 {
+        return Err("module-link input needs root|modules|exports".to_string());
+    }
+    let root = parts[0].trim();
+    let mut sources: HashMap<String, String> = HashMap::new();
+    for def in parts[1].split('~') {
+        let (spec, src) = def
+            .split_once('=')
+            .ok_or_else(|| format!("bad module definition {def:?}"))?;
+        sources.insert(spec.trim().to_string(), src.trim().to_string());
+    }
+    let root_source = sources
+        .get(root)
+        .cloned()
+        .ok_or_else(|| format!("root module {root:?} has no source"))?;
+    let resolver = |spec: &str| sources.get(spec).cloned();
+    let mut graph = ModuleGraph::new(&resolver);
+    graph
+        .add(root, root_source)
+        .map_err(|e| format!("add: {:?}", e.kind))?;
+    if let Err(e) = graph.link() {
+        return Ok(format!("ERROR:link:{:?}", e.kind));
+    }
+    let mut out = vec![
+        format!("count={}", graph.module_count()),
+        format!("order={}", graph.post_order().join(",")),
+        format!(
+            "cycles={}",
+            if graph.has_cycle() {
+                graph
+                    .cycles()
+                    .iter()
+                    .map(|c| c.join(">"))
+                    .collect::<Vec<_>>()
+                    .join(";")
+            } else {
+                "none".to_string()
+            }
+        ),
+    ];
+    match graph.evaluate() {
+        Ok(ns) => {
+            out.push("eval=ok".to_string());
+            out.push(format!("ns={}", ns.names().join(",")));
+            for name in parts[2].split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                let value = match ns.get(name) {
+                    Ok(v) => v.to_debug_string(),
+                    Err(e) => format!("ERROR:{:?}", e.kind),
+                };
+                out.push(format!("{name}={value}"));
+            }
+        }
+        Err(e) => out.push(format!("eval=ERROR:{:?}", e.kind)),
+    }
+    Ok(out.join("|"))
+}
+
+fn check_module_link(row: &Row, out: &mut ScenarioOutcome) {
+    match module_link_digest(row.input.trim()) {
+        Ok(got) => assert_row(row, out, got),
+        Err(e) => row_fail(row, out, e),
+    }
+}
+
+fn first_form(doc: &Document) -> Option<gudea_dom::NodeId> {
+    fn walk(doc: &Document, id: gudea_dom::NodeId) -> Option<gudea_dom::NodeId> {
+        if let Some(NodeData::Element { tag_name, .. }) = doc.data(id) {
+            if tag_name == "form" {
+                return Some(id);
+            }
+        }
+        for &child in doc.children(id) {
+            if let Some(found) = walk(doc, child) {
+                return Some(found);
+            }
+        }
+        None
+    }
+    walk(doc, doc.root())
+}
+
+/// Parses real HTML, finds the first `<form>` and builds its real `FormData`.
+pub fn form_data_digest(html: &str) -> String {
+    let doc = parse_html(html).document;
+    let Some(form) = first_form(&doc) else {
+        return "no-form".to_string();
+    };
+    let data = FormData::from_form(&doc, form);
+    let entries: Vec<String> = data
+        .iter()
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect();
+    if entries.is_empty() {
+        "empty".to_string()
+    } else {
+        entries.join("&")
+    }
+}
+
+fn check_form_data(row: &Row, out: &mut ScenarioOutcome) {
+    assert_row(row, out, form_data_digest(row.input.trim()));
+}
+
+fn check_ws_url(row: &Row, out: &mut ScenarioOutcome) {
+    let got = match parse_websocket_url(row.input.trim()) {
+        Ok(u) => format!("{}/{}/{}/{}", u.secure, u.host, u.host_header, u.target),
+        Err(e) => format!("ERROR:{e:?}"),
+    };
+    assert_row(row, out, got);
+}
+
+fn parse_opcode(s: &str) -> Option<OpCode> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "continuation" => Some(OpCode::Continuation),
+        "text" => Some(OpCode::Text),
+        "binary" => Some(OpCode::Binary),
+        "close" => Some(OpCode::Close),
+        "ping" => Some(OpCode::Ping),
+        "pong" => Some(OpCode::Pong),
+        _ => None,
+    }
+}
+
+/// `opcode;fin;payload;mask(8 hex)` → a real client-frame encode followed by a
+/// strict server-side decode, reporting wire bytes and the decoded frame.
+pub fn ws_frame_digest(input: &str) -> Result<String, String> {
+    let spec: Vec<&str> = input.split(';').map(str::trim).collect();
+    if spec.len() != 4 {
+        return Err("ws-frame input needs opcode;fin;payload;mask".to_string());
+    }
+    let opcode = parse_opcode(spec[0]).ok_or_else(|| format!("bad opcode {:?}", spec[0]))?;
+    let fin = match spec[1] {
+        "true" => true,
+        "false" => false,
+        other => return Err(format!("bad fin {other:?}")),
+    };
+    let mask_hex = spec[3];
+    if mask_hex.len() != 8 {
+        return Err("mask must be 8 hex digits".to_string());
+    }
+    let mut key = [0u8; 4];
+    for (i, chunk) in mask_hex.as_bytes().chunks(2).enumerate() {
+        let byte = u8::from_str_radix(std::str::from_utf8(chunk).unwrap_or(""), 16)
+            .map_err(|e| format!("bad mask: {e}"))?;
+        key[i] = byte;
+    }
+    let frame = Frame::new(fin, opcode, spec[2].as_bytes().to_vec());
+    let wire =
+        encode_client_frame(&frame, &mut FixedMask(key)).map_err(|e| format!("encode: {e:?}"))?;
+    let hex: String = wire.iter().map(|b| format!("{b:02x}")).collect();
+    let (decoded, consumed) = decode_frame_with_policy(&wire, 1024, MaskPolicy::ClientToServer)
+        .map_err(|e| format!("decode: {e:?}"))?;
+    Ok(format!(
+        "wire={hex};frame={}/{}/{};consumed={}",
+        decoded.fin,
+        decoded.opcode.name(),
+        String::from_utf8_lossy(&decoded.payload),
+        consumed
+    ))
+}
+
+fn check_ws_frame(row: &Row, out: &mut ScenarioOutcome) {
+    match ws_frame_digest(row.input.trim()) {
+        Ok(got) => assert_row(row, out, got),
+        Err(e) => row_fail(row, out, e),
+    }
+}
+
+fn check_ws_close_code(row: &Row, out: &mut ScenarioOutcome) {
+    let code = match row.input.trim().parse::<u16>() {
+        Ok(c) => c,
+        Err(e) => {
+            row_fail(row, out, format!("bad close code: {e}"));
+            return;
+        }
+    };
+    assert_row(row, out, is_valid_close_code(code).to_string());
+}
+
+fn parse_site(input: &str) -> Result<SiteInstance, String> {
+    if let Some(id) = input.trim().strip_prefix("opaque:") {
+        let id = id
+            .parse::<u64>()
+            .map_err(|e| format!("bad opaque id: {e}"))?;
+        return Ok(SiteInstance::opaque(id, OpaqueReason::SandboxedDocument));
+    }
+    let origin = parse_origin(input)?;
+    Ok(SiteInstance::for_origin(origin))
+}
+
+/// `policy;siteA;siteB` → a real site-isolation decision. `policy` is one of
+/// `strict`, `permissive`, `cross-off`, `origin-off`, `sensitive-off`,
+/// `opaque-off`; a site is a URL or `opaque:<id>`.
+pub fn isolate_decision_digest(input: &str) -> Result<String, String> {
+    let spec: Vec<&str> = input.split(';').map(str::trim).collect();
+    if spec.len() != 3 {
+        return Err("isolate input needs policy;siteA;siteB".to_string());
+    }
+    let policy = match spec[0] {
+        "strict" => SiteIsolationPolicy::strict(),
+        "permissive" => SiteIsolationPolicy::permissive(),
+        "cross-off" => SiteIsolationPolicy::strict().with_isolate_cross_site(false),
+        "origin-off" => SiteIsolationPolicy::strict().with_isolate_same_site_origins(false),
+        "sensitive-off" => SiteIsolationPolicy::strict().with_isolate_sensitive_schemes(false),
+        "opaque-off" => SiteIsolationPolicy::strict().with_isolate_opaque_origins(false),
+        other => return Err(format!("unknown policy {other:?}")),
+    };
+    let a = parse_site(spec[1])?;
+    let b = parse_site(spec[2])?;
+    Ok(policy.decide(&a, &b).to_string())
+}
+
+fn check_isolate_decision(row: &Row, out: &mut ScenarioOutcome) {
+    match isolate_decision_digest(row.input.trim()) {
+        Ok(got) => assert_row(row, out, got),
+        Err(e) => row_fail(row, out, e),
+    }
 }

@@ -14,8 +14,10 @@
 //!   the program completion value (the value of the last value-producing
 //!   statement; expression statements always produce one).
 //! - [`parse_script`] — parse a classic script ([`ProgramKind::Script`]).
-//! - [`parse_module`] — parse an ES module (always strict; parse-only —
-//!   module *evaluation* is **Planned**).
+//! - [`parse_module`] — parse an ES module (always strict).
+//! - [`eval_module`] / [`ModuleGraph`] — **link and evaluate** ES modules with
+//!   caller-supplied source resolution (no filesystem/URL I/O), live bindings,
+//!   re-exports and cycle support.
 //! - [`to_debug_string`] / `Program::to_debug_string` — deterministic
 //!   structural dump of the AST (test/tooling aid, *not* a source printer).
 //! - [`Value::to_debug_string`] — stable, test-friendly value rendering.
@@ -106,9 +108,12 @@
 //! - **Generators/`yield`, async/`await`, `for await`, Promises** —
 //!   **Planned** (parse-only today; evaluating them raises a non-catchable
 //!   engine error — never faked).
-//! - **Module evaluation/resolution/loading** — **Planned** (module syntax
-//!   is parsed only). `import.meta` / `import()` — **Planned**. Import
-//!   attributes (`with { type: "json" }`) — **Planned**.
+//! - **Module evaluation/resolution/loading** — **Implemented and tested**
+//!   ([`module`]): host-driven linking/evaluation with live bindings,
+//!   re-export forwarding, deterministic cycle detection, module scope
+//!   isolation and side-effect imports. Non-goals: dynamic `import()`,
+//!   top-level `await`, `import.meta` evaluation, real URL/path resolution
+//!   and import attributes (`with { type: "json" }`) — all **Planned**.
 //! - **Builtins** ([`builtins`]): a deterministic subset is **Implemented and
 //!   tested** — `Array.prototype` (`map`/`filter`/`reduce`/`forEach`/`push`/
 //!   `pop`/`join`/`slice`/`indexOf`/`includes`), `String.prototype` (`charAt`/
@@ -166,6 +171,7 @@ pub mod env;
 pub mod error;
 pub mod interp;
 pub mod json;
+pub mod module;
 pub mod parser;
 pub mod regexp;
 pub mod span;
@@ -175,6 +181,9 @@ pub mod value;
 
 pub use crate::ast::{to_debug_string, Program, ProgramKind};
 pub use crate::error::{JsError, JsErrorKind, SyntaxError, SyntaxErrorKind};
+pub use crate::module::{
+    eval_module, eval_module_with_hosts, eval_modules, ModuleGraph, ModuleNamespace,
+};
 pub use crate::parser::{parse_module, parse_script};
 pub use crate::span::Span;
 pub use crate::value::Value;

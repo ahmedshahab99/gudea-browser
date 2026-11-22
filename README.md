@@ -117,6 +117,9 @@ repository cites no benchmark numbers; run `bench` yourself to obtain them.
     ├── gudea-tabs/          # tab model, sessions, Smart Memory suspension
     ├── gudea-webapi/        # JS ↔ DOM bindings, console, timers, events
     ├── gudea-security/      # origin/site model, CSP, IPC capability tokens
+    ├── gudea-platform/      # OS detection, sandbox plans (data only, no enforcement)
+    ├── gudea-font/          # system font discovery, shaping and glyph masks
+    ├── gudea-downloads/     # download state machine and resume bookkeeping
     ├── gudea-extensions/    # permissioned extension manifest/registry model
     ├── gudea-devtools/      # DOM/style/layout/display-list inspectors + dashboards
     ├── gudea-ui/            # native window (winit + wgpu presentation only)
@@ -125,8 +128,7 @@ repository cites no benchmark numbers; run `bench` yourself to obtain them.
 ├── benchmarks/               # `gudea-bench`: live, measured stage timings
 ```
 
-Planned crates (not yet created): `gudea-downloads`,
-`gudea-sync`, `gudea-platform`. See
+Planned crates (not yet created): `gudea-sync`. See
 [documentation/roadmap.md](documentation/roadmap.md).
 
 ## Documentation

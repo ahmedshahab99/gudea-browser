@@ -10,6 +10,7 @@ rust-version.workspace = true
 gudea-css = { path = "../gudea-css" }
 gudea-dom = { path = "../gudea-dom" }
 gudea-engine = { path = "../gudea-engine" }
+gudea-font = { path = "../gudea-font" }
 gudea-html = { path = "../gudea-html" }
 gudea-javascript = { path = "../gudea-javascript" }
 gudea-layout = { path = "../gudea-layout" }
@@ -18,3 +19,5 @@ gudea-privacy = { path = "../gudea-privacy" }
 gudea-network = { path = "../gudea-network" }
 gudea-security = { path = "../gudea-security" }
 gudea-webapi = { path = "../gudea-webapi" }
+# Newer conformance families (c79 onward): std-only download state machine.
+gudea-storage = { path = "../gudea-storage" }

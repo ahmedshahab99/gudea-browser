@@ -49,8 +49,9 @@
 //! - Bytecode compiler + VM (b04/b05), GC (b09).
 //! - `yield`/generators, `await`/`async`, `for await` — **Planned**
 //!   (raising a non-catchable engine error at runtime, never faked).
-//! - Modules (`import`/`export` evaluation, `import.meta`, `import()`) —
-//!   parse-only, **Planned** at runtime.
+//! - Modules: `import`/`export` items are handled by [`crate::module`]
+//!   (linking + evaluation with live bindings) — **Implemented and tested**.
+//!   `import.meta` and dynamic `import()` remain parse-only / **Planned**.
 //! - BigInt — **Planned**. `with` — **Planned**. Direct `eval` — **Planned**.
 //! - Class fields, private names (`#x`), static blocks, computed method keys
 //!   with side effects ordering quirks — fields/private/static blocks raise
@@ -149,6 +150,9 @@ pub struct Interp {
     /// Error constructor name -> its real prototype object. Used by `catch`
     /// to materialize runtime errors with the correct `instanceof` identity.
     error_protos: HashMap<String, ObjectRef>,
+    /// While a module body runs, assignments to unbound names are
+    /// `ReferenceError` instead of creating implicit globals (strict mode).
+    module_strict: bool,
 }
 
 impl Interp {
@@ -178,6 +182,7 @@ impl Interp {
             regexp_proto,
             function_proto,
             error_protos,
+            module_strict: false,
         }
     }
 
@@ -224,6 +229,41 @@ impl Interp {
             Flow::Normal(Some(v)) => v,
             _ => Value::Undefined,
         })
+    }
+
+    /// Run an already-linked module body in its own environment. All
+    /// `import`/`export` items must have been lowered to ordinary statements
+    /// by [`crate::module`] (this evaluator deliberately stays module-agnostic).
+    pub(crate) fn run_module_stmts(
+        &mut self,
+        stmts: &[Stmt],
+        env: &EnvRef,
+    ) -> Result<Value, JsError> {
+        let mut ctx = Ctx::default();
+        let flow = self.exec_stmt_list(stmts, env, &mut ctx)?;
+        Ok(match flow {
+            Flow::Normal(Some(v)) => v,
+            _ => Value::Undefined,
+        })
+    }
+
+    /// Hoist a module body's declarations *without* executing it. Called for
+    /// every module before any body runs, so cyclic imports of hoisted
+    /// function declarations resolve instead of raising a spurious
+    /// `ReferenceError`.
+    pub(crate) fn hoist_module_stmts(
+        &mut self,
+        stmts: &[Stmt],
+        env: &EnvRef,
+    ) -> Result<(), JsError> {
+        let mut ctx = Ctx::default();
+        self.hoist(stmts, env, &mut ctx)
+    }
+
+    /// Enable/disable strict-mode assignment checks (module bodies set this
+    /// for the duration of their evaluation).
+    pub(crate) fn set_module_strict(&mut self, strict: bool) {
+        self.module_strict = strict;
     }
 
     // -- error helpers (attach line/column from the source) ----------------
@@ -1635,6 +1675,12 @@ impl Interp {
                 if !Env::set(e, name, value.clone())
                     .map_err(|err| self.wrap(JsError::new(err.kind, err.message, span)))?
                 {
+                    if self.module_strict {
+                        // Module code is always strict: no implicit globals.
+                        return Err(
+                            self.wrap(JsError::reference(format!("{name} is not defined"), span))
+                        );
+                    }
                     // Implicit global (sloppy-script behavior).
                     let top = topmost_env(e);
                     Env::declare(&top, name, value, BindingKind::Var);

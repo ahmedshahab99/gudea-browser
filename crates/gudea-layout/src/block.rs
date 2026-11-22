@@ -231,6 +231,9 @@ pub(crate) fn layout_block(
     // item margins never collapse with the container's own margins.
     let is_flex_container = matches!(b.kind, BoxKind::Flex | BoxKind::InlineFlex);
     let is_grid_container = matches!(b.kind, BoxKind::Grid | BoxKind::InlineGrid);
+    // Tables establish an independent formatting context: cell content never
+    // collapses margins with the table's own margins (see `crate::table`).
+    let is_table_container = matches!(b.kind, BoxKind::Table | BoxKind::InlineTable);
     let (
         content_bottom,
         margin_top,
@@ -238,7 +241,11 @@ pub(crate) fn layout_block(
         collapsible,
         float_bottom_left,
         float_bottom_right,
-    ) = if is_flex_container {
+    ) = if is_table_container {
+        let bottom =
+            crate::table::layout_table_children(b, &in_flow, content_width, content_top, measurer);
+        (bottom, spec_margin_top, spec_margin_bottom, false, 0.0, 0.0)
+    } else if is_flex_container {
         let bottom = crate::flex::layout_flex_children(
             b,
             &in_flow,

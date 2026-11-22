@@ -40,6 +40,13 @@
 //!   implemented (documented subset)** — see [`h2`] for explicit non-goals
 //!   (no Huffman, no dynamic HPACK table, no multiplexing, no push, no TLS
 //!   integration). HTTP/1.1 and fetch code is unchanged.
+//! * [`websocket`] — RFC 6455 client subset: first-party Base64/SHA-1, the
+//!   GET upgrade handshake and response validation, strict masked frame
+//!   codec with configurable caps, fragmentation reassembly, automatic pongs
+//!   and a close handshake over an injected `Read + Write`. **Status:
+//!   Partially implemented (documented subset)** — see [`websocket`] for
+//!   explicit non-goals (no TLS wrapper, no compression extensions, no server
+//!   role; callers supply their own CSPRNG-backed key/mask sources).
 //!
 //! ## Coverage
 //!
@@ -125,6 +132,11 @@
 //!   Huffman coding, the HPACK dynamic table, multiplexed streams, server
 //!   push, DATA bodies and TLS/ALPN integration remain **Planned** and are
 //!   documented in the module.
+//! * **WebSocket** ([`websocket`]): handshake, frame codec, masking,
+//!   fragmentation, pong replies and close handshake are implemented and
+//!   tested over in-memory streams. TLS wrapping (supply a rustls stream
+//!   externally), `permessage-deflate`/extensions and the server role remain
+//!   **Planned** and are documented in the module.
 //!
 //! ### Planned (not implemented — never faked)
 //!
@@ -135,7 +147,8 @@
 //!   directive. `Vary` variants, shared-cache directives as data (`s-maxage`,
 //!   `private`, `no-transform`, `must-understand`), opt-in heuristic freshness
 //!   and optional versioned cache persistence are implemented — see [`cache`].
-//! * **WebSocket**.
+//! * **WebSocket TLS/extension integration**. The RFC 6455 client subset in
+//!   [`websocket`] is implemented — see the partially implemented section.
 //! * **HSTS** and CORS/policy enforcement (belongs to `gudea-webapi`/policy
 //!   layers). Cache freshness/304 revalidation and cookie-jar wiring are
 //!   implemented by [`fetch::FetchSession`].
@@ -154,3 +167,4 @@ pub mod fetch;
 pub mod h2;
 pub mod http;
 pub mod https_first;
+pub mod websocket;

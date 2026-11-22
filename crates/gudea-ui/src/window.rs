@@ -9,6 +9,8 @@
 
 use std::sync::Arc;
 
+use gudea_browser::Viewport;
+
 use winit::dpi::PhysicalSize;
 use winit::event::{ElementState, Event, KeyEvent, WindowEvent};
 use winit::event_loop::{ControlFlow, EventLoop};
@@ -16,13 +18,16 @@ use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{Window, WindowBuilder};
 
 use crate::chrome::{
-    composite_chrome_above_page, omnibox_text, render_chrome, BrowserTabs, RenderedChrome,
+    compose_frame, omnibox_text, render_chrome, render_overlay, BrowserTabs, RenderedChrome,
 };
 use crate::navigation::{
     source_for_location, source_label, title_for, AddressInput, InputAction, InputKey,
 };
 use crate::options::{PageSource, UiOptions};
+use crate::palette::{Command, CommandPalette, PaletteAction, PaletteKey};
 use crate::pixels::{block_on, pad_rows, padded_row_bytes, ROW_ALIGNMENT};
+use crate::scripts::PrivacyStats;
+use crate::settings::{self, Settings};
 
 /// Fullscreen-triangle vertex shader and nearest-filtered texture sample.
 const SHADER: &str = "
@@ -57,8 +62,18 @@ fn fs(in: Out) -> @location(0) vec4f {
 /// Reads the HTML for a [`PageSource`]: welcome document, local file, or a
 /// fetched URL decoded lossily as UTF-8.
 pub fn load_source_for(source: &PageSource) -> Result<String, String> {
+    load_source_for_with_settings(source, &Settings::default())
+}
+
+/// Source loader that can generate the settings page from live settings.
+/// The plain [`load_source_for`] uses defaults for callers without a profile.
+pub fn load_source_for_with_settings(
+    source: &PageSource,
+    app_settings: &Settings,
+) -> Result<String, String> {
     match source {
         PageSource::Welcome => Ok(crate::options::welcome_html().to_string()),
+        PageSource::Settings => Ok(settings::settings_html(app_settings)),
         PageSource::File(path) => std::fs::read_to_string(path)
             .map_err(|error| format!("gudea-window: cannot read {}: {error}", path.display())),
         PageSource::Url(url) => crate::navigation::load_location(url),
@@ -68,6 +83,26 @@ pub fn load_source_for(source: &PageSource) -> Result<String, String> {
 /// Reads the page source selected by [`UiOptions`].
 pub fn load_source(options: &UiOptions) -> Result<String, String> {
     load_source_for(&options.source)
+}
+
+/// Viewport context handed to the engine's viewport-aware style API for a
+/// given window size. DPR is 1.0: the initial window is sized in physical
+/// pixels and no HiDPI scaling is applied yet (documented simplification).
+pub fn viewport_for_resize(width: u32, height: u32) -> Viewport {
+    Viewport {
+        width: width.max(1) as f32,
+        height: height.max(1) as f32,
+        device_pixel_ratio: 1.0,
+    }
+}
+
+/// Initial viewport derived from [`UiOptions`]: the width is the CSS-pixel
+/// layout width; the height is a nominal 4:3 used until the first resize.
+pub fn initial_viewport(options: &UiOptions) -> Viewport {
+    viewport_for_resize(
+        options.viewport_width,
+        (options.viewport_width * 3).max(1) / 4,
+    )
 }
 
 /// Map a winit key event to a toolkit-independent intent. Ctrl+R is kept as
@@ -87,6 +122,8 @@ fn map_code(code: KeyCode, text: Option<&str>, ctrl: bool) -> InputKey {
     if ctrl {
         match code {
             KeyCode::KeyR => return InputKey::Reload,
+            KeyCode::KeyK => return InputKey::OpenPalette,
+            KeyCode::Delete => return InputKey::ClearBrowsingData,
             KeyCode::Tab => return InputKey::NextTab,
             KeyCode::Digit1 | KeyCode::Numpad1 => return InputKey::TabNumber(1),
             KeyCode::Digit2 | KeyCode::Numpad2 => return InputKey::TabNumber(2),
@@ -97,6 +134,8 @@ fn map_code(code: KeyCode, text: Option<&str>, ctrl: bool) -> InputKey {
         KeyCode::Backspace => InputKey::Backspace,
         KeyCode::Enter | KeyCode::NumpadEnter => InputKey::Enter,
         KeyCode::Escape => InputKey::Escape,
+        KeyCode::ArrowUp => InputKey::Up,
+        KeyCode::ArrowDown => InputKey::Down,
         KeyCode::F5 => InputKey::Reload,
         KeyCode::F3 => InputKey::ToggleReader,
         _ => text_key(text),
@@ -112,8 +151,13 @@ fn text_key(text: Option<&str>) -> InputKey {
 /// Opens the window and runs the event loop until the user closes it.
 pub fn run(options: UiOptions) -> Result<(), String> {
     let source = options.source.clone();
-    let viewport_width = options.viewport_width;
-    let initial_html = load_source_for(&source)?;
+    let viewport = initial_viewport(&options);
+    let profile = settings::profile_dir();
+    let app_settings = settings::load_settings(&profile).unwrap_or_else(|error| {
+        eprintln!("{error}");
+        Settings::default()
+    });
+    let initial_html = load_source_for_with_settings(&source, &app_settings)?;
     let event_loop = EventLoop::new()
         .map_err(|error| format!("gudea-window: cannot create event loop: {error}"))?;
     let window = Arc::new(
@@ -128,7 +172,14 @@ pub fn run(options: UiOptions) -> Result<(), String> {
     );
 
     let window_id = window.id();
-    let mut app = App::new(Arc::clone(&window), source, &initial_html, viewport_width)?;
+    let mut app = App::new(
+        Arc::clone(&window),
+        source,
+        &initial_html,
+        viewport,
+        profile,
+        app_settings,
+    )?;
 
     event_loop
         .run(move |event, target| {
@@ -149,38 +200,56 @@ pub fn run(options: UiOptions) -> Result<(), String> {
                         if event.state == ElementState::Pressed =>
                     {
                         let key = map_key(&event, app.modifiers.control_key());
+                        if app.palette.is_open() {
+                            app.handle_palette_key(key);
+                            return;
+                        }
                         match app.input.process(key) {
                             InputAction::None => app.sync_chrome(),
                             InputAction::Exit => target.exit(),
                             InputAction::Reload => {
-                                if let Err(error) = app.reload_active(viewport_width) {
+                                if let Err(error) = app.reload_active() {
                                     eprintln!("{error}");
                                 }
+                                app.sync_chrome();
                             }
                             InputAction::ToggleReader => {
-                                if let Err(error) = app.toggle_reader_active(viewport_width) {
+                                if let Err(error) = app.toggle_reader_active() {
                                     eprintln!("{error}");
                                 }
                                 app.sync_chrome();
                             }
                             InputAction::Navigate(location) => {
-                                if let Err(error) = app.navigate_active(&location, viewport_width) {
+                                if let Err(error) = app.go_to_location(&location) {
                                     eprintln!("{error}");
                                 }
                                 app.sync_chrome();
                             }
                             InputAction::NextTab => {
                                 app.tabs.activate_next();
-                                if let Err(error) = app.activate_tab(viewport_width) {
+                                if let Err(error) = app.activate_tab() {
                                     eprintln!("{error}");
                                 }
                             }
                             InputAction::SelectTab(number) => {
                                 app.tabs.activate_number(number);
-                                if let Err(error) = app.activate_tab(viewport_width) {
+                                if let Err(error) = app.activate_tab() {
                                     eprintln!("{error}");
                                 }
                             }
+                            InputAction::OpenPalette => {
+                                app.palette.open();
+                                app.sync_chrome();
+                            }
+                            InputAction::ClearBrowsingData => {
+                                if let Err(error) = app.clear_and_save_settings() {
+                                    eprintln!("{error}");
+                                }
+                                app.sync_chrome();
+                            }
+                            // Arrow keys only move the palette selection; in
+                            // page mode they are deliberately ignored.
+                            InputAction::Up | InputAction::Down => {}
                         }
                     }
                     WindowEvent::RedrawRequested => app.draw(),
@@ -205,9 +274,24 @@ struct CachedPage {
 struct App {
     window: Arc<Window>,
     viewport_width: u32,
+    /// Live style viewport; re-evaluated by the engine on resize.
+    viewport: Viewport,
     tabs: BrowserTabs,
     input: AddressInput,
     modifiers: ModifiersState,
+    address_focused: bool,
+    /// Ctrl+K palette state and its engine-rasterized overlay.
+    palette: CommandPalette,
+    overlay: Option<RenderedChrome>,
+    /// Settings data and the profile directory it is persisted in.
+    settings: Settings,
+    profile: std::path::PathBuf,
+    /// Privacy Shield toggle and the rule text loaded from the profile.
+    privacy_enabled: bool,
+    privacy_rules: String,
+    privacy_stats: Option<PrivacyStats>,
+    /// Status line shown on the settings page after clearing browsing data.
+    clear_status: Option<String>,
     /// One cached render per tab; `None` until that tab is first displayed.
     pages: Vec<Option<CachedPage>>,
     /// Unmodified HTML source per tab, kept so F3 can re-render without a
@@ -233,8 +317,11 @@ impl App {
         window: Arc<Window>,
         source: PageSource,
         source_html: &str,
-        viewport_width: u32,
+        viewport: Viewport,
+        profile: std::path::PathBuf,
+        app_settings: Settings,
     ) -> Result<Self, String> {
+        let viewport_width = viewport.width.max(1.0) as u32;
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::PRIMARY,
             ..Default::default()
@@ -339,15 +426,31 @@ impl App {
             ..Default::default()
         });
 
+        // Privacy Shield rules come from the profile only. An absent file is
+        // an empty (no-op) policy — no rules are invented on the user's behalf.
+        let privacy_rules =
+            std::fs::read_to_string(profile.join("blocklist.txt")).unwrap_or_default();
+        let privacy_enabled = app_settings.privacy_mode.enabled();
+
         let tabs = BrowserTabs::new(source_label(&source), source);
         let tab_count = tabs.len();
         let pages = vec![None; tab_count];
         let mut app = App {
             window,
             viewport_width,
+            viewport,
             tabs,
             input: AddressInput::new(),
             modifiers: ModifiersState::empty(),
+            address_focused: false,
+            palette: CommandPalette::new(),
+            overlay: None,
+            settings: app_settings,
+            profile,
+            privacy_enabled,
+            privacy_rules,
+            privacy_stats: None,
+            clear_status: None,
             pages,
             originals: vec![None; tab_count],
             chrome: RenderedChrome {
@@ -367,8 +470,8 @@ impl App {
             bind_group: None,
             last_draw: None,
         };
-        app.store_source(0, source_html, viewport_width)?;
-        app.upload_chrome_and_compose(viewport_width)?;
+        app.store_source(0, source_html)?;
+        app.sync_chrome();
         Ok(app)
     }
 
@@ -380,35 +483,66 @@ impl App {
         if self.tabs.reader_active() {
             title.push_str(" [Reader]");
         }
+        if self.privacy_enabled {
+            title.push_str(" [Privacy]");
+        }
+        if self.palette.is_open() {
+            title.push_str(" [Commands]");
+        }
         self.window.set_title(&title);
     }
 
-    /// Rebuild the chrome strip and the combined GPU texture. Called on every
-    /// keystroke, navigation, reload and tab switch so the on-screen bar is
-    /// always current.
+    /// Rebuilds the overlay (when the palette is open), the chrome strip and
+    /// the combined GPU texture. Called on every keystroke, navigation,
+    /// reload, tab switch and resize so the on-screen layers stay current.
     fn sync_chrome(&mut self) {
-        let viewport_width = self.viewport_width;
-        if let Err(error) = self.upload_chrome_and_compose(viewport_width) {
+        if let Err(error) = self.upload_chrome_and_compose() {
             eprintln!("{error}");
         }
         self.update_title();
     }
 
+    /// Rerenders the palette HTML at the current width. Closing the palette
+    /// removes the overlay entirely, restoring the plain page composite.
+    fn refresh_overlay(&mut self) -> Result<(), String> {
+        self.overlay = if self.palette.is_open() {
+            let html = crate::palette::palette_html(&self.palette);
+            Some(render_overlay(&html, self.viewport_width)?)
+        } else {
+            None
+        };
+        Ok(())
+    }
+
     /// Renders the effective HTML for a tab — the reader transform when that
     /// tab has reader mode on, otherwise the untouched original source — and
-    /// caches the resulting RGBA canvas.
-    fn render_source(
-        &mut self,
-        index: usize,
-        original: &str,
-        viewport_width: u32,
-    ) -> Result<(), String> {
+    /// caches the resulting RGBA canvas. Both the no-privacy and Privacy
+    /// Shield paths use the live viewport, so `@media` is re-evaluated here.
+    fn render_source(&mut self, index: usize, original: &str) -> Result<(), String> {
         let effective = if self.tabs.reader_active_at(index) {
             crate::reader::to_reader_html(original)
         } else {
             original.to_string()
         };
-        let page = crate::scripts::render_page(&effective, viewport_width)?;
+        let viewport = self.viewport;
+        let page = if self.privacy_enabled {
+            let page_url = source_label(&self.tabs.tab(index).source);
+            let (page, stats) = crate::scripts::render_page_with_privacy_in_viewport(
+                &effective,
+                viewport,
+                &self.privacy_rules,
+                &page_url,
+            )?;
+            if index == self.tabs.active_index() {
+                self.privacy_stats = Some(stats);
+            }
+            page
+        } else {
+            if index == self.tabs.active_index() {
+                self.privacy_stats = None;
+            }
+            crate::scripts::render_page_in_viewport(&effective, viewport)?
+        };
         let width = page.canvas.width() as u32;
         let height = page.canvas.height() as u32;
         let limit = self.device.limits().max_texture_dimension_2d;
@@ -427,92 +561,133 @@ impl App {
 
     /// Remembers the unmodified source for `index` and renders it under the
     /// tab's current reader state.
-    fn store_source(
-        &mut self,
-        index: usize,
-        html: &str,
-        viewport_width: u32,
-    ) -> Result<(), String> {
+    fn store_source(&mut self, index: usize, html: &str) -> Result<(), String> {
         self.originals[index] = Some(html.to_string());
-        self.render_source(index, html, viewport_width)
+        self.render_source(index, html)
     }
 
     /// Ensures the tab at `index` has a cached page and original source,
     /// loading it from disk/network when it is shown for the first time.
-    fn ensure_page(&mut self, index: usize, viewport_width: u32) -> Result<(), String> {
+    fn ensure_page(&mut self, index: usize) -> Result<(), String> {
         if self.pages[index].is_some() && self.originals[index].is_some() {
             return Ok(());
         }
-        let html = load_source_for(&self.tabs.tab(index).source)?;
-        self.store_source(index, &html, viewport_width)
+        let html = load_source_for_with_settings(&self.tabs.tab(index).source, &self.settings)?;
+        self.tabs
+            .set_reader_active_at(index, self.settings.reader_mode_default);
+        self.store_source(index, &html)
     }
 
     /// Navigate the active tab to a typed location and remember its source.
     /// The tab's reader state is preserved; F3 toggles it independently.
-    fn navigate_active(&mut self, location: &str, viewport_width: u32) -> Result<(), String> {
+    fn navigate_active(&mut self, location: &str) -> Result<(), String> {
         let html = crate::navigation::load_location(location)?;
         let index = self.tabs.active_index();
-        self.store_source(index, &html, viewport_width)?;
+        self.tabs
+            .set_reader_active_at(index, self.settings.reader_mode_default);
+        self.store_source(index, &html)?;
         self.tabs.set_active_url(location.to_string());
         self.tabs.set_active_source(source_for_location(location));
         self.input.clear();
-        self.upload_chrome_and_compose(viewport_width)?;
+        self.address_focused = false;
         Ok(())
+    }
+
+    /// Handles built-in `about:` locations, then normal URLs/paths.
+    fn go_to_location(&mut self, location: &str) -> Result<(), String> {
+        if location.eq_ignore_ascii_case("about:welcome") {
+            self.open_builtin(PageSource::Welcome, crate::options::welcome_html())
+        } else if location.eq_ignore_ascii_case("about:settings") {
+            self.open_settings()
+        } else {
+            self.navigate_active(location)
+        }
+    }
+
+    /// Replaces the active tab's source with a built-in document.
+    fn open_builtin(&mut self, source: PageSource, html: &str) -> Result<(), String> {
+        let label = source_label(&source);
+        let index = self.tabs.active_index();
+        self.tabs
+            .set_reader_active_at(index, self.settings.reader_mode_default);
+        self.store_source(index, html)?;
+        self.tabs.set_active_url(label);
+        self.tabs.set_active_source(source);
+        self.input.clear();
+        self.address_focused = false;
+        Ok(())
+    }
+
+    /// Opens the engine-rendered settings page from the current settings data.
+    fn open_settings(&mut self) -> Result<(), String> {
+        let html = settings::settings_html_with_status(
+            &self.settings,
+            self.clear_status.as_deref().unwrap_or(""),
+        );
+        self.open_builtin(PageSource::Settings, &html)
     }
 
     /// Re-fetch/re-read the current tab's source with the engine. Any reader
     /// transformation is re-applied, and the original source is refreshed.
-    fn reload_active(&mut self, viewport_width: u32) -> Result<(), String> {
+    fn reload_active(&mut self) -> Result<(), String> {
         let index = self.tabs.active_index();
-        let html = load_source_for(self.tabs.active_source())?;
-        self.store_source(index, &html, viewport_width)?;
+        let html = load_source_for_with_settings(self.tabs.active_source(), &self.settings)?;
+        self.store_source(index, &html)?;
         self.input.clear();
-        self.upload_chrome_and_compose(viewport_width)?;
-        self.update_title();
         Ok(())
     }
 
     /// F3: flip the active tab's reader state and re-render from the cached
     /// original source. On a render failure the state is reverted so the
     /// chrome never claims a mode the canvas is not showing.
-    fn toggle_reader_active(&mut self, viewport_width: u32) -> Result<(), String> {
+    fn toggle_reader_active(&mut self) -> Result<(), String> {
         let index = self.tabs.active_index();
-        self.ensure_page(index, viewport_width)?;
+        self.ensure_page(index)?;
         let previous = self.tabs.reader_active_at(index);
         self.tabs.set_reader_active_at(index, !previous);
         let original = self.originals[index]
             .clone()
             .ok_or_else(|| "gudea-window: no source cached for reader toggle".to_string())?;
-        if let Err(error) = self.render_source(index, &original, viewport_width) {
+        if let Err(error) = self.render_source(index, &original) {
             self.tabs.set_reader_active_at(index, previous);
             return Err(error);
         }
         Ok(())
     }
 
-    /// Common work after Ctrl+Tab / Ctrl+1 / Ctrl+2.
-    fn activate_tab(&mut self, viewport_width: u32) -> Result<(), String> {
+    /// Common work after Ctrl+Tab / Ctrl+1 / Ctrl+2 and tab commands.
+    fn activate_tab(&mut self) -> Result<(), String> {
         self.input.clear();
+        self.address_focused = false;
         let index = self.tabs.active_index();
-        self.ensure_page(index, viewport_width)?;
-        self.upload_chrome_and_compose(viewport_width)?;
-        self.update_title();
+        self.ensure_page(index)?;
         Ok(())
     }
 
-    /// Rasterize the chrome from the current tab model and typed buffer, then
-    /// composite it above the active page and upload the combined texture.
-    fn upload_chrome_and_compose(&mut self, viewport_width: u32) -> Result<(), String> {
-        let typed = self.input.buffer().to_string();
-        let text = omnibox_text(&typed, &self.tabs);
-        self.chrome = render_chrome(&text, &self.tabs, viewport_width)?;
+    /// Rasterize the palette overlay and chrome from current state, composite
+    /// them above the active page, and upload the combined texture.
+    fn upload_chrome_and_compose(&mut self) -> Result<(), String> {
+        self.refresh_overlay()?;
+        let typed = self.input.buffer();
+        let mut text = omnibox_text(typed, &self.tabs);
+        if self.address_focused && typed.is_empty() {
+            text.push('_');
+        }
+        self.chrome = render_chrome(&text, &self.tabs, self.viewport_width)?;
 
         let index = self.tabs.active_index();
         let page = self.pages[index]
             .as_ref()
             .ok_or_else(|| "gudea-window: no page cached for active tab".to_string())?;
         let (pixels, page_width, page_height) = (&page.pixels, page.width, page.height);
-        let combined = composite_chrome_above_page(&self.chrome, pixels, page_width, page_height);
+        let combined = compose_frame(
+            &self.chrome,
+            self.overlay.as_ref(),
+            8,
+            pixels,
+            page_width,
+            page_height,
+        );
 
         let width = self.chrome.width;
         let height = self.chrome.height + page_height;
@@ -577,13 +752,117 @@ impl App {
         Ok(())
     }
 
+    /// Window resize: reconfigure the surface, then re-evaluate `@media`
+    /// rules for every cached tab through the engine's viewport-aware style
+    /// API (a fresh render per tab with the new viewport) and recomposite.
     fn resize(&mut self, width: u32, height: u32) {
-        if self.config.width == width && self.config.height == height {
+        if self.config.width == width
+            && self.config.height == height
+            && self.viewport_width == width
+        {
             return;
         }
         self.config.width = width;
         self.config.height = height;
         self.surface.configure(&self.device, &self.config);
+
+        let viewport = viewport_for_resize(width, height);
+        self.viewport_width = viewport.width.max(1.0) as u32;
+        self.viewport = viewport;
+
+        let active = self.tabs.active_index();
+        for index in 0..self.tabs.len() {
+            let Some(original) = self.originals[index].clone() else {
+                continue;
+            };
+            if let Err(error) = self.render_source(index, &original) {
+                eprintln!("gudea-window: reflow of tab {} failed: {error}", index + 1);
+                self.pages[index] = None;
+            }
+        }
+        if self.pages[active].is_none() {
+            if let Err(error) = self.ensure_page(active) {
+                eprintln!("{error}");
+            }
+        }
+        self.sync_chrome();
+    }
+
+    /// Routes keys while the palette is open. Printable text and Backspace
+    /// edit the filter; Up/Down move the highlight; Enter executes; Escape
+    /// (and a second Ctrl+K) closes. The address buffer is never touched.
+    fn handle_palette_key(&mut self, key: InputKey) {
+        let action = match key {
+            InputKey::Char(c) => self.palette.process(PaletteKey::Char(c)),
+            InputKey::Backspace => self.palette.process(PaletteKey::Backspace),
+            InputKey::Up => self.palette.process(PaletteKey::Up),
+            InputKey::Down => self.palette.process(PaletteKey::Down),
+            InputKey::Enter => self.palette.process(PaletteKey::Enter),
+            InputKey::Escape => self.palette.process(PaletteKey::Escape),
+            InputKey::OpenPalette => {
+                self.palette.toggle();
+                PaletteAction::Close
+            }
+            _ => PaletteAction::None,
+        };
+        if let PaletteAction::Execute(command) = action {
+            if let Err(error) = self.execute_command(command) {
+                eprintln!("{error}");
+            }
+        }
+        self.sync_chrome();
+    }
+
+    /// Executes one palette command against the live tab model and settings.
+    fn execute_command(&mut self, command: Command) -> Result<(), String> {
+        self.address_focused = false;
+        match command {
+            Command::NewTab => {
+                let index = self.tabs.add_tab("about:welcome", PageSource::Welcome);
+                self.pages.push(None);
+                self.originals.push(None);
+                self.tabs
+                    .set_reader_active_at(index, self.settings.reader_mode_default);
+                self.activate_tab()?;
+            }
+            Command::CloseTab => {
+                if let Some(removed) = self.tabs.close_active() {
+                    self.pages.remove(removed);
+                    self.originals.remove(removed);
+                    self.activate_tab()?;
+                }
+            }
+            Command::Reload => self.reload_active()?,
+            Command::ToggleReader => self.toggle_reader_active()?,
+            Command::OpenSettings => self.open_settings()?,
+            Command::FocusAddressBar => {
+                self.input.clear();
+                self.address_focused = true;
+            }
+            Command::NavigateHome => {
+                let home = self.settings.home_page_url.clone();
+                self.go_to_location(&home)?;
+            }
+            Command::TogglePrivacy => {
+                self.privacy_enabled = !self.privacy_enabled;
+                let index = self.tabs.active_index();
+                let original = self.originals[index].clone().ok_or_else(|| {
+                    "gudea-window: no source cached for privacy toggle".to_string()
+                })?;
+                self.render_source(index, &original)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Wires the settings-page "clear browsing data" action to gudea-storage
+    /// and refreshes the page so the report is visible. Settings themselves
+    /// are saved to the profile JSON here as well.
+    fn clear_and_save_settings(&mut self) -> Result<(), String> {
+        let report = settings::clear_browsing_data(&self.profile)?;
+        self.clear_status = Some(report.summary());
+        settings::save_settings(&self.profile, &self.settings)?;
+        self.open_settings()
     }
 
     fn draw(&mut self) {
@@ -665,5 +944,68 @@ mod tests {
             InputKey::Char('a')
         );
         assert_eq!(map_code(KeyCode::KeyA, None, false), InputKey::Other);
+    }
+
+    #[test]
+    fn ctrl_k_opens_the_palette_only_with_control() {
+        assert_eq!(
+            map_code(KeyCode::KeyK, Some("k"), true),
+            InputKey::OpenPalette
+        );
+        assert_eq!(
+            map_code(KeyCode::KeyK, Some("k"), false),
+            InputKey::Char('k')
+        );
+    }
+
+    #[test]
+    fn arrow_keys_map_to_palette_movement() {
+        assert_eq!(map_code(KeyCode::ArrowUp, None, false), InputKey::Up);
+        assert_eq!(map_code(KeyCode::ArrowDown, None, false), InputKey::Down);
+        assert_eq!(map_code(KeyCode::ArrowLeft, None, false), InputKey::Other);
+    }
+
+    #[test]
+    fn ctrl_delete_maps_to_clear_browsing_data() {
+        assert_eq!(
+            map_code(KeyCode::Delete, None, true),
+            InputKey::ClearBrowsingData
+        );
+        assert_eq!(map_code(KeyCode::Delete, None, false), InputKey::Other);
+    }
+
+    #[test]
+    fn resize_viewport_clamps_and_uses_dpr_one() {
+        let vp = viewport_for_resize(1024, 768);
+        assert_eq!(vp.width, 1024.0);
+        assert_eq!(vp.height, 768.0);
+        assert_eq!(vp.device_pixel_ratio, 1.0);
+        let zero = viewport_for_resize(0, 0);
+        assert_eq!(zero.width, 1.0);
+        assert_eq!(zero.height, 1.0);
+    }
+
+    #[test]
+    fn initial_viewport_uses_a_nominal_three_to_four_height() {
+        let options = UiOptions {
+            viewport_width: 800,
+            ..UiOptions::default()
+        };
+        let vp = initial_viewport(&options);
+        assert_eq!(vp.width, 800.0);
+        assert_eq!(vp.height, 600.0);
+    }
+
+    #[test]
+    fn settings_source_uses_live_settings_data() {
+        let settings = Settings {
+            home_page_url: "https://home.test/".to_string(),
+            ..Settings::default()
+        };
+        let html = load_source_for_with_settings(&PageSource::Settings, &settings).unwrap();
+        assert!(html.contains("GUDEA Settings"));
+        assert!(html.contains("https://home.test/"));
+        let fallback = load_source_for(&PageSource::Settings).unwrap();
+        assert!(fallback.contains("about:welcome"));
     }
 }

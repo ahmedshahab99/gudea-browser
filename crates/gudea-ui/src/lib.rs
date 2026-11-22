@@ -25,7 +25,18 @@
 //!   ([`reader`]): the current source is re-rendered through the extractor
 //!   before painting, and `F3` again restores the original source. Reader
 //!   state is per tab and is visible in the on-screen chrome.
-//! * GPU upload of the combined (chrome + page) RGBA buffer as one texture,
+//! * `Ctrl+K` opens a command palette ([`palette`]): an engine-generated HTML
+//!   list of commands, filtered by typed text, with Up/Down selection and
+//!   Enter to execute. It is rasterized and composited above the page using
+//!   the same compositing path as the chrome.
+//! * An engine-rendered settings page ([`settings`]) with URL, privacy mode,
+//!   reader default, font size and theme controls, saved as first-party JSON
+//!   in the profile directory. Its "clear browsing data" action is wired to
+//!   `gudea-storage`'s history and bookmark APIs (Ctrl+Delete).
+//! * On resize the live viewport is passed to the engine's viewport-aware
+//!   style API and every cached tab is re-rendered, so `@media` rules are
+//!   re-evaluated for the new size.
+//! * GPU upload of the combined (chrome + overlay + page) RGBA buffer as one texture,
 //!   nearest-filtered onto a fullscreen triangle, plus resize handling.
 //! * A pure, unit-tested CLI/options layer, tab model, chrome HTML generator,
 //!   ASCII preview helper, address-entry buffer, and RGBA padding helper.
@@ -35,8 +46,9 @@
 //!
 //! ## Honest gaps (Planned, not implemented)
 //!
-//! * Mouse click targeting in the chrome, bookmarks UI, settings, devtools,
-//!   tab thumbnails, per-tab history.
+//! * Mouse click targeting in the chrome and palette (keyboard only),
+//!   bookmarks UI, devtools, tab thumbnails, per-tab history. Form controls on
+//!   the settings page are displayed as data, not clickable DOM widgets.
 //! * Real font shaping and GPU-accelerated engine rasterization.
 //! * Sandboxing and site isolation — no isolation claims are made here.
 //! * Navigation performs a blocking fetch on the UI thread; no HSTS, cache
@@ -47,17 +59,28 @@
 pub mod chrome;
 pub mod navigation;
 pub mod options;
+pub mod palette;
 pub mod pixels;
 pub mod reader;
 pub mod scripts;
+pub mod settings;
 pub mod window;
 
 pub use chrome::{
-    ascii_preview, chrome_html, composite_chrome_above_page, escape_html, omnibox_text,
-    render_chrome, BrowserTabs, RenderedChrome, Tab,
+    ascii_preview, chrome_html, compose_frame, composite_chrome_above_page, composite_overlay_at,
+    escape_html, omnibox_text, render_chrome, render_overlay, BrowserTabs, RenderedChrome, Tab,
 };
 pub use navigation::{load_location, AddressInput, InputAction, InputKey};
 pub use options::{parse_args, usage, PageSource, UiOptions};
+pub use palette::{palette_html, Command, CommandPalette, PaletteAction, PaletteKey};
 pub use reader::{to_reader_html, Block, BlockKind, ReaderArticle};
-pub use scripts::{render_page, render_page_reporting};
-pub use window::{load_source, load_source_for, run};
+pub use scripts::{
+    render_page, render_page_in_viewport, render_page_reporting,
+    render_page_with_privacy_in_viewport, PrivacyStats,
+};
+pub use settings::{
+    clear_browsing_data, load_settings, save_settings, settings_controls, settings_html,
+    settings_path, ClearReport, ControlKind, PrivacyMode, SettingControl, Settings, SettingsError,
+    Theme,
+};
+pub use window::{initial_viewport, load_source, load_source_for, run, viewport_for_resize};
