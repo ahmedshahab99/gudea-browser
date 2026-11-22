@@ -27,15 +27,20 @@
 //! Math functions `calc()`/`min()`/`max()`/`clamp()` are evaluated into
 //! computed [`style::SizeValue`]s with unit checks and deterministic errors
 //! ([`math`]). Transition/animation **property lists** and pure cubic-bezier
-//! timing math are implemented ([`animation`]); an animation clock, change
-//! detection and interpolation are **Planned** non-goals. User/UA stylesheet
-//! origins beyond the UA display table and the display-list builder that
+//! timing math ([`animation`]) now drive real, deterministic **style
+//! interpolation** from a caller-injected clock ([`interpolation`]):
+//! [`interpolate`] blends animatable properties, [`AnimationClock`] carries
+//! time, and [`TransitionDriver`] samples from/to styles. Keyframes beyond a
+//! single from/to pair, rAF integration and compositing remain non-goals.
+//! User/UA stylesheet origins beyond the UA display table and the display-list
+//! builder that
 //! will connect style + layout to the renderer are also **Planned**.
 //! Unsupported areas are documented in each module and never faked.
 
 #![forbid(unsafe_code)]
 
 pub mod animation;
+pub mod interpolation;
 pub mod matching;
 pub mod math;
 pub mod media;
@@ -51,6 +56,10 @@ pub use animation::{
     TransitionList, TransitionSpec, MAX_ANIMATIONS, MAX_LAYERS, MAX_TRANSITIONS, NAME_LEN,
 };
 pub use gudea_css::{GridLine, TrackBreadth, TrackList};
+pub use interpolation::{
+    interpolate, interpolate_timed, is_animatable_property, lerp_color, lerp_size, AnimationClock,
+    TransitionDriver,
+};
 pub use math::{eval_math, MathAxis, MathBasis, MathError, MathExpr, MathUnit, MAX_MATH_NODES};
 pub use media::Viewport;
 pub use style::{ComputedStyle, DisplayMode, StyleEngine};

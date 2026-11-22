@@ -37,6 +37,8 @@ pub enum Permission {
     History,
     Notifications,
     Scripting,
+    /// Grants a read of the non-sensitive sync-journal projection only.
+    SyncCapability,
     Storage,
     Tabs,
     WebRequest,
@@ -55,6 +57,7 @@ pub const ALL_PERMISSIONS: &[Permission] = &[
     Permission::History,
     Permission::Notifications,
     Permission::Scripting,
+    Permission::SyncCapability,
     Permission::Storage,
     Permission::Tabs,
     Permission::WebRequest,
@@ -75,6 +78,7 @@ impl Permission {
             Permission::History => "history",
             Permission::Notifications => "notifications",
             Permission::Scripting => "scripting",
+            Permission::SyncCapability => "sync",
             Permission::Storage => "storage",
             Permission::Tabs => "tabs",
             Permission::WebRequest => "webRequest",
@@ -100,6 +104,8 @@ impl Permission {
             | Permission::Cookies
             | Permission::History
             | Permission::Storage => &[Operation::StorageRead, Operation::StorageWrite],
+            // Read-only: a sync grant never implies storage writes.
+            Permission::SyncCapability => &[Operation::StorageRead],
             Permission::ClipboardRead => &[Operation::ClipboardRead],
             Permission::ClipboardWrite => &[Operation::ClipboardWrite],
             Permission::Downloads => &[Operation::FileWrite],
@@ -1209,6 +1215,24 @@ mod tests {
             Some(Permission::ClipboardRead)
         );
         assert_eq!(Permission::from_str("ClipboardRead"), None);
+    }
+
+    #[test]
+    fn sync_permission_is_known_and_read_only() {
+        let manifest = parse(",\"permissions\":[\"sync\"]").unwrap();
+        assert_eq!(manifest.permissions, vec![Permission::SyncCapability]);
+        assert_eq!(
+            Permission::SyncCapability.operations(),
+            &[Operation::StorageRead]
+        );
+        assert_eq!(
+            Permission::from_str("sync"),
+            Some(Permission::SyncCapability)
+        );
+        assert!(ALL_PERMISSIONS.contains(&Permission::SyncCapability));
+        // Misspelled variants are not recognized.
+        assert_eq!(Permission::from_str("syncCapability"), None);
+        assert!(parse(",\"permissions\":[\"syncCapability\"]").is_err());
     }
 
     #[test]

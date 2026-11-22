@@ -62,6 +62,7 @@ pub(crate) fn find<'a>(r: &'a LayoutResult, id: NodeId) -> &'a LayoutBox {
     r.root.find_by_node(id).expect("expected a box for node")
 }
 
+mod animation_tests;
 mod block_tests;
 mod constraints_tests;
 mod flex_tests;

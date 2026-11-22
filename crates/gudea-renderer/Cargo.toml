@@ -14,3 +14,7 @@ gudea-layout = { path = "../gudea-layout" }
 # Decode-only image support. No default features: we do not need rayon or
 # the full `default-formats` set, only PNG/JPEG/GIF/WebP decoders.
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+# Deterministic zlib/DEFLATE for the PNG IDAT writer (and for inflating in
+# tests). Only the pure-Rust backend is needed: no default features means no
+# runtime backend detection, no system zlib, no zlib-rs.
+flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }

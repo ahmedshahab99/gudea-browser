@@ -21,3 +21,6 @@ gudea-security = { path = "../gudea-security" }
 gudea-webapi = { path = "../gudea-webapi" }
 # Newer conformance families (c79 onward): std-only download state machine.
 gudea-storage = { path = "../gudea-storage" }
+# Newer conformance families (c87 onward): real PNG codec, sync merge model.
+gudea-renderer = { path = "../gudea-renderer" }
+gudea-sync = { path = "../gudea-sync" }

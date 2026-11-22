@@ -9,6 +9,7 @@ pub mod font_engine_tests;
 pub mod font_tests;
 pub mod image_decode_tests;
 pub mod image_tests;
+pub mod png_decode_tests;
 pub mod raster_tests;
 
 use gudea_engine::style::{BorderColors, Color, ComputedStyle, EdgeF32};

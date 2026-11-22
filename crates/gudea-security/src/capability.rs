@@ -45,6 +45,12 @@ pub enum Operation {
     FileRead,
     /// Write a local file.
     FileWrite,
+    /// Read stored credentials (password manager). Consumers must additionally
+    /// require an `OriginScope::Exact` scope; see
+    /// [`CapabilityChecker::check_exact_origin`].
+    CredentialRead,
+    /// Write stored credentials (password manager).
+    CredentialWrite,
 }
 
 impl Operation {
@@ -60,6 +66,8 @@ impl Operation {
             Operation::ClipboardWrite => "clipboard-write",
             Operation::FileRead => "file-read",
             Operation::FileWrite => "file-write",
+            Operation::CredentialRead => "credential-read",
+            Operation::CredentialWrite => "credential-write",
         }
     }
 }
@@ -354,6 +362,43 @@ impl CapabilityChecker {
     pub fn check_request(&self, request: &IpcRequest<'_>) -> CheckResult {
         self.check(request.token_id, request.origin, request.operation)
     }
+
+    /// Stricter check for origin-secret data such as stored credentials.
+    ///
+    /// Runs the normal deny-by-default [`CapabilityChecker::check`] first
+    /// (unknown token, ungranted operation and out-of-scope origin all deny),
+    /// then additionally requires the token's scope to be
+    /// [`OriginScope::Exact`] for `origin`. A [`OriginScope::Site`] or
+    /// [`OriginScope::Any`] token that the ordinary check would allow is
+    /// **rejected** here: a grant for one origin cannot be replayed against a
+    /// sibling or unrelated origin.
+    ///
+    /// This is a policy check on plain data; it does not authenticate the IPC
+    /// sender (see the module's "Honest scope" notes).
+    pub fn check_exact_origin(
+        &self,
+        token_id: u64,
+        origin: &Origin,
+        operation: Operation,
+    ) -> CheckResult {
+        let base = self.check(token_id, origin, operation);
+        if !base.is_allowed() {
+            return base;
+        }
+        // `check` allowed, so the token exists; re-read it to inspect scope.
+        let capability = match self.capabilities.get(&token_id) {
+            Some(capability) => capability,
+            None => return CheckResult::Deny(DenyReason::UnknownToken(token_id)),
+        };
+        if !matches!(capability.scope(), OriginScope::Exact(exact) if exact == origin) {
+            return CheckResult::Deny(DenyReason::OriginOutOfScope {
+                token: token_id,
+                origin: origin.origin_key(),
+                scope: capability.scope().clone(),
+            });
+        }
+        CheckResult::Allow
+    }
 }
 
 #[cfg(test)]
@@ -566,5 +611,117 @@ mod tests {
         };
         assert_eq!(checker.check_request(&request), CheckResult::Allow);
         assert_eq!(checker.get(6).map(|c| c.label()), Some("renderer-fetch"));
+    }
+
+    #[test]
+    fn exact_origin_check_allows_matching_exact_grant() {
+        let mut checker = CapabilityChecker::new();
+        checker.grant(Capability::new(
+            20,
+            OriginScope::Exact(origin("https://vault.example")),
+            &[Operation::CredentialRead],
+        ));
+        assert_eq!(
+            checker.check_exact_origin(
+                20,
+                &origin("https://vault.example"),
+                Operation::CredentialRead
+            ),
+            CheckResult::Allow
+        );
+    }
+
+    #[test]
+    fn exact_origin_check_rejects_other_origin() {
+        let mut checker = CapabilityChecker::new();
+        checker.grant(Capability::new(
+            21,
+            OriginScope::Exact(origin("https://vault.example")),
+            &[Operation::CredentialRead],
+        ));
+        assert!(checker
+            .check_exact_origin(21, &origin("https://evil.test"), Operation::CredentialRead)
+            .is_denied());
+    }
+
+    #[test]
+    fn exact_origin_check_rejects_site_and_any_scopes() {
+        let mut checker = CapabilityChecker::new();
+        checker.grant(Capability::new(
+            22,
+            OriginScope::for_site(&origin("https://a.example.com")),
+            &[Operation::CredentialRead],
+        ));
+        checker.grant(Capability::new(
+            23,
+            OriginScope::Any,
+            &[Operation::CredentialRead],
+        ));
+        // Ordinary check allows Site/Any scopes.
+        assert!(checker
+            .check(
+                22,
+                &origin("https://b.example.com"),
+                Operation::CredentialRead
+            )
+            .is_allowed());
+        assert!(checker
+            .check(
+                23,
+                &origin("https://b.example.com"),
+                Operation::CredentialRead
+            )
+            .is_allowed());
+        // The stricter credential check does not.
+        assert!(checker
+            .check_exact_origin(
+                22,
+                &origin("https://b.example.com"),
+                Operation::CredentialRead
+            )
+            .is_denied());
+        assert!(checker
+            .check_exact_origin(
+                23,
+                &origin("https://b.example.com"),
+                Operation::CredentialRead
+            )
+            .is_denied());
+    }
+
+    #[test]
+    fn exact_origin_check_denies_unknown_token_and_missing_operation() {
+        let checker = CapabilityChecker::new();
+        assert_eq!(
+            checker.check_exact_origin(
+                24,
+                &origin("https://vault.example"),
+                Operation::CredentialRead
+            ),
+            CheckResult::Deny(DenyReason::UnknownToken(24))
+        );
+        let mut checker = CapabilityChecker::new();
+        checker.grant(Capability::new(
+            25,
+            OriginScope::Exact(origin("https://vault.example")),
+            &[Operation::CredentialWrite],
+        ));
+        assert_eq!(
+            checker.check_exact_origin(
+                25,
+                &origin("https://vault.example"),
+                Operation::CredentialRead
+            ),
+            CheckResult::Deny(DenyReason::OperationNotGranted {
+                token: 25,
+                operation: Operation::CredentialRead,
+            })
+        );
+    }
+
+    #[test]
+    fn credential_operations_have_stable_names() {
+        assert_eq!(Operation::CredentialRead.as_str(), "credential-read");
+        assert_eq!(Operation::CredentialWrite.as_str(), "credential-write");
     }
 }

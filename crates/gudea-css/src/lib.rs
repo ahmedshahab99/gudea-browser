@@ -11,16 +11,21 @@
 //!    (comments are skipped but their byte spans are kept for errors).
 //! 2. [`parser`] applies CSS error recovery and builds the [`stylesheet`]
 //!    AST: qualified rules (selector prelude + declaration block) and
-//!    at-rules (`@media`/`@supports`/`@container` blocks become nested rule
-//!    lists; `@import`/`@charset`/`@namespace` keep raw preludes;
+//!    at-rules (`@media`/`@supports`/`@container`/`@layer` blocks become
+//!    nested rule lists; `@import`/`@charset`/`@namespace` keep raw preludes;
 //!    other blocks such as `@font-face` are kept as verbatim raw text). An
 //!    `@media` prelude is additionally parsed into the structured
-//!    [`media::MediaQueryList`] AST and an `@supports` prelude into
-//!    [`supports::SupportsCondition`] (raw preludes are retained for exact
-//!    serialization).
+//!    [`media::MediaQueryList`] AST, an `@supports` prelude into
+//!    [`supports::SupportsCondition`], an `@layer` prelude into
+//!    [`layer::LayerPrelude`] and a `@container` prelude into
+//!    [`container::ContainerCondition`] (raw preludes are retained for exact
+//!    serialization). Style-rule blocks also carry structured
+//!    [`stylesheet::NestedRule`]s (CSS Nesting).
 //! 3. [`selector`] parses rule preludes into a selector AST with
 //!    combinators, attribute selectors, pseudo-classes and pseudo-elements,
-//!    and computes spec-correct [`selector::Selector::specificity`].
+//!    the nesting selector `&`, `:has()` with relative selectors, and computes
+//!    spec-correct [`selector::Selector::specificity`] plus parent-aware
+//!    [`selector::SelectorList::specificity_with_parent`].
 //! 4. [`math`] parses `calc()`/`min()`/`max()`/`clamp()` values into a
 //!    structured [`math::MathExpr`] AST attached to declarations
 //!    ([`stylesheet::Declaration::math`]); [`grid`] parses the documented
@@ -69,8 +74,15 @@
 //!   Conditions are *evaluated* by `gudea-engine`, not here.
 //! - Ident classification per CSS Syntax L3 (ASCII letters, `_`, `-`,
 //!   digits, all non-ASCII `>= U+0080`) — **Implemented and tested**.
-//! - At-rules nested in declaration blocks (CSS Nesting) are dropped with a
-//!   recorded error — **Partially implemented**.
+//! - CSS Nesting: `&` selectors, nested style rules and nested at-rules are
+//!   kept as structured AST nodes with parent-aware specificity —
+//!   **Implemented and tested**.
+//! - [`layer`]: `@layer` statement/block preludes and layer order as data
+//!   ([`stylesheet::Stylesheet::layer_order`]) — **Implemented and tested**.
+//! - [`container`]: `@container` named/unnamed prelude ASTs — **Implemented
+//!   and tested**.
+//! - [`selector`]: `:has()` with relative selectors and specificity rules —
+//!   **Implemented and tested**.
 //! - Namespace prefixes are parsed/serialized, but no namespace URI
 //!   resolution exists (`@namespace` is a raw at-rule) — **Planned**.
 //!
@@ -84,7 +96,9 @@
 //!   `gudea-engine` — **Implemented there**.
 //! - `@supports` condition *evaluation* in this crate: the prelude AST is
 //!   parsed by [`supports`] but evaluation needs the style engine —
-//!   **Implemented there**. `@container` conditions are **Planned**.
+//!   **Implemented there**. Likewise `@container` conditions are parsed by
+//!   [`container`] but **not evaluated** here. Cascade **layer priority** is
+//!   not applied either: layer order is available as data only.
 //! - Animations / transitions (`@keyframes` bodies are stored as raw
 //!   at-rule blocks only) — **Planned**.
 //! - Flex/any property *value semantics*: every declaration value is
@@ -95,12 +109,14 @@
 //! - Advanced math (trig/exponential functions, constants, type checking,
 //!   evaluation) and full CSS Values 4 math grammar — **Planned** (see
 //!   [`math`] for the supported subset).
-//! - Full Selectors L4 (`selector()`/`has()`/`nth-last-*`/`:lang()`/… ) —
+//! - Full Selectors L4 (`selector()`, `nth-last-*`, `:lang()`, …) and full
+//!   `:has()` *semantics* (subject-relative matching, forgiving arguments) —
 //!   **Planned**; the functional selector subset is listed above.
-//! - Pseudo-classes/elements outside the supported set (`:has()`,
-//!   `:nth-last-*`, `:target`, `:lang()`, `::part()`, `::slotted()`, …):
-//!   currently rejected, causing the owning rule to be dropped with a
-//!   recorded error — **Planned**.
+//! - Pseudo-classes/elements outside the supported set (`:nth-last-*`,
+//!   `:target`, `:lang()`, `::part()`, `::slotted()`, …): currently rejected,
+//!   causing the owning rule to be dropped with a recorded error —
+//!   **Planned**.
+//! - `@scope` and multi-level `&` selector substitution — **Planned**.
 //!
 //! See each module's documentation for its own detailed coverage section.
 //!
@@ -116,8 +132,10 @@
 
 #![forbid(unsafe_code)]
 
+pub mod container;
 pub mod error;
 pub mod grid;
+pub mod layer;
 pub mod math;
 pub mod media;
 pub mod parser;
@@ -127,11 +145,16 @@ pub mod supports;
 pub mod token;
 pub mod tokenizer;
 
+pub use container::{
+    parse_container_condition, parse_container_condition_from_str, ContainerCondition,
+    ContainerFeature, ContainerParseError, ContainerQuery, ContainerValue,
+};
 pub use error::ParseError;
 pub use grid::{
     parse_grid_line, parse_grid_line_tokens, parse_track_list, parse_track_list_tokens, GridLine,
     TrackBreadth, TrackList, MAX_TRACKS,
 };
+pub use layer::{parse_layer_prelude, parse_layer_prelude_from_str, LayerParseError, LayerPrelude};
 pub use math::{parse_math_expr, parse_math_expr_from_tokens, MathExpr, MathParseError};
 pub use media::{
     parse_media_query_list, parse_media_query_list_from_str, MediaCondition, MediaFeature,
@@ -140,9 +163,11 @@ pub use media::{
 pub use parser::{parse_stylesheet, ParsedStylesheet};
 pub use selector::{
     parse_selectors, AttrOp, CaseFlag, Combinator, CompoundSelector, NsPrefix, PseudoClass,
-    PseudoElement, Selector, SelectorList, SimpleSelector,
+    PseudoElement, RelativeSelector, RelativeSelectorList, Selector, SelectorList, SimpleSelector,
 };
-pub use stylesheet::{AtRule, AtRuleBlock, Declaration, QualifiedRule, Rule, Stylesheet};
+pub use stylesheet::{
+    AtRule, AtRuleBlock, Declaration, NestedRule, QualifiedRule, Rule, Stylesheet,
+};
 pub use supports::{
     parse_supports_condition, parse_supports_condition_from_str, SupportsCondition, SupportsDecl,
     SupportsParseError,

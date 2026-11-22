@@ -29,6 +29,12 @@
 //!   list of commands, filtered by typed text, with Up/Down selection and
 //!   Enter to execute. It is rasterized and composited above the page using
 //!   the same compositing path as the chrome.
+//! * `F12` toggles an engine-rendered DevTools overlay ([`devtools_ui`]) built
+//!   from cached `gudea_devtools` data: DOM tree, computed styles of the
+//!   selected node, display-list counts and a synthetic benchmark fixture.
+//!   Tab cycles panels, Up/Down selects a node, Escape/F12 closes. Precedence
+//!   is DevTools > command palette > address bar; the two overlays are
+//!   mutually exclusive. Opening DevTools never re-runs page scripts.
 //! * An engine-rendered settings page ([`settings`]) with URL, privacy mode,
 //!   reader default, font size and theme controls, saved as first-party JSON
 //!   in the profile directory. Its "clear browsing data" action is wired to
@@ -46,9 +52,10 @@
 //!
 //! ## Honest gaps (Planned, not implemented)
 //!
-//! * Mouse click targeting in the chrome and palette (keyboard only),
-//!   bookmarks UI, devtools, tab thumbnails, per-tab history. Form controls on
+//! * Mouse click targeting in the chrome, palette and DevTools (keyboard
+//!   only), bookmarks UI, tab thumbnails, per-tab history. Form controls on
 //!   the settings page are displayed as data, not clickable DOM widgets.
+//!   DevTools has no live protocol, mouse inspection or JS console.
 //! * Real font shaping and GPU-accelerated engine rasterization.
 //! * Sandboxing and site isolation — no isolation claims are made here.
 //! * Navigation performs a blocking fetch on the UI thread; no HSTS, cache
@@ -57,6 +64,7 @@
 #![forbid(unsafe_code)]
 
 pub mod chrome;
+pub mod devtools_ui;
 pub mod navigation;
 pub mod options;
 pub mod palette;
@@ -70,6 +78,7 @@ pub use chrome::{
     ascii_preview, chrome_html, compose_frame, composite_chrome_above_page, composite_overlay_at,
     escape_html, omnibox_text, render_chrome, render_overlay, BrowserTabs, RenderedChrome, Tab,
 };
+pub use devtools_ui::{route_key, KeyRoute, OverlayFocus};
 pub use navigation::{load_location, AddressInput, InputAction, InputKey};
 pub use options::{parse_args, usage, PageSource, UiOptions};
 pub use palette::{palette_html, Command, CommandPalette, PaletteAction, PaletteKey};

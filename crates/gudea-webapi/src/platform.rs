@@ -1069,7 +1069,10 @@ fn make_blob(host: &HostRef, args: &[Value]) -> Result<Value, JsError> {
 // structuredClone
 // ---------------------------------------------------------------------------
 
-fn clone_value(value: &Value, seen: &mut HashMap<usize, Value>) -> Result<Value, JsError> {
+pub(crate) fn clone_value(
+    value: &Value,
+    seen: &mut HashMap<usize, Value>,
+) -> Result<Value, JsError> {
     let obj = match value {
         Value::Object(o) => o.clone(),
         _ => return Ok(value.clone()),

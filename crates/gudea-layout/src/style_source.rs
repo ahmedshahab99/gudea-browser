@@ -47,6 +47,9 @@ pub trait StyleSource {
 pub struct StyleMap {
     map: HashMap<NodeId, ComputedStyle>,
     extras: HashMap<NodeId, LayoutExtras>,
+    /// Base styles saved when an animated override is applied, so it can be
+    /// restored afterwards. Only populated by [`Self::apply_animated_override`].
+    animation_base: HashMap<NodeId, ComputedStyle>,
 }
 
 impl StyleMap {
@@ -55,6 +58,7 @@ impl StyleMap {
         StyleMap {
             map: HashMap::new(),
             extras: HashMap::new(),
+            animation_base: HashMap::new(),
         }
     }
 
@@ -78,6 +82,46 @@ impl StyleMap {
     /// Returns the registered layout extension inputs of `id`, if any.
     pub fn get_extras(&self, id: NodeId) -> Option<&LayoutExtras> {
         self.extras.get(&id)
+    }
+
+    /// Overrides the registered style of `id` with an **already interpolated**
+    /// style, without changing the [`StyleSource`] / layout API: subsequent
+    /// [`crate::layout_document`] calls simply observe the animated value.
+    ///
+    /// The previously registered style (or [`ComputedStyle::default`] when
+    /// none was registered) is saved the first time this is called for `id`,
+    /// so [`Self::clear_animated_override`] can restore it. Applying a second
+    /// override for the same node does not overwrite the saved base.
+    ///
+    /// Returns the style that was in the table before this call (identical to
+    /// [`Self::insert`]'s return value).
+    pub fn apply_animated_override(
+        &mut self,
+        id: NodeId,
+        animated: ComputedStyle,
+    ) -> Option<ComputedStyle> {
+        self.animation_base
+            .entry(id)
+            .or_insert_with(|| self.map.get(&id).copied().unwrap_or_default());
+        self.map.insert(id, animated)
+    }
+
+    /// Removes an animated override installed by
+    /// [`Self::apply_animated_override`], restoring the saved base style.
+    /// Returns `true` when an override was present.
+    pub fn clear_animated_override(&mut self, id: NodeId) -> bool {
+        match self.animation_base.remove(&id) {
+            Some(base) => {
+                self.map.insert(id, base);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// `true` when `id` currently has an animated override installed.
+    pub fn has_animated_override(&self, id: NodeId) -> bool {
+        self.animation_base.contains_key(&id)
     }
 
     /// The number of registered elements.

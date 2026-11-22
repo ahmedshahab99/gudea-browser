@@ -11,20 +11,24 @@
 //!   cares. [`encode_ppm`] produces the file bytes, [`write_ppm`] writes
 //!   them.
 //! * **PNG** — RGBA (colour type 6, 8-bit), written by hand: signature,
-//!   `IHDR`, one `IDAT` with a zlib stream using **stored** (uncompressed)
-//!   deflate blocks, `IEND`. The zlib trailer is a hand-written Adler-32
-//!   and every chunk CRC is a hand-written CRC-32 (IEEE, reflected
-//!   `0xEDB88320`). Stored deflate is fully standards-compliant — every
-//!   PNG decoder accepts these files — it is just not compressed. Real
-//!   compression (fixed/dynamic Huffman) is **Planned**.
+//!   `IHDR`, one `IDAT` zlib stream, `IEND`. Every chunk CRC is a
+//!   hand-written CRC-32 (IEEE, reflected `0xEDB88320`). Filter type 0
+//!   (None) is used for every scanline. [`encode_png_compressed`] uses the
+//!   approved `flate2` crate at a fixed, deterministic compression level;
+//!   the default [`encode_png`] tries that path and falls back to
+//!   [`encode_png_stored`] (a std-only zlib stream of uncompressed DEFLATE
+//!   blocks) if compression fails. Stored output is fully standards-compliant
+//!   — every PNG decoder accepts it — it is just larger.
 //!
 //! **Implemented and tested** (see `src/tests/`): PPM encode/write, PNG
-//! encode/write with verified chunk CRCs and a test-side re-parse of the
-//! stored-deflate IDAT payload, `render_to_file` dispatch by extension
-//! (`ppm`/`pnm` → PPM, `png` → PNG, anything else → `InvalidInput`), format
-//! sniffing + decoding of PNG/JPEG/GIF/WebP bytes to straight RGBA8,
-//! and the deterministic broken-image placeholder generator.
-//! **Planned**: compression, filtering heuristics (filter 0 only), colour
+//! encode/write (compressed with a stored fallback) with verified chunk CRCs
+//! and a test-side **real decoder** (chunk walk + CRC check + zlib inflate +
+//! unfilter) that asserts round-trip pixel equality against the source
+//! canvas, `render_to_file` dispatch by extension (`ppm`/`pnm` → PPM,
+//! `png` → PNG, anything else → `InvalidInput`), format sniffing + decoding
+//! of PNG/JPEG/GIF/WebP bytes to straight RGBA8, and the deterministic
+//! broken-image placeholder generator.
+//! **Planned**: filtering heuristics (filter 0 only today), colour
 //! management, animated GIF/WebP (first frame only is decoded today).
 
 use std::fs::File;
@@ -201,37 +205,92 @@ pub fn write_ppm(canvas: &Canvas, path: &Path) -> io::Result<()> {
     write_bytes(path, &encode_ppm(canvas))
 }
 
-/// The PNG file bytes for `canvas` (see module docs for the exact
-/// encoding). Zero-sized canvases are rejected (PNG requires non-zero
-/// dimensions).
-pub fn encode_png(canvas: &Canvas) -> io::Result<Vec<u8>> {
-    let (w, h) = (canvas.width(), canvas.height());
-    if w == 0 || h == 0 {
+/// Fixed, deterministic zlib compression level for PNG IDAT. A constant
+/// level (rather than an input-dependent heuristic) keeps output
+/// reproducible, and the `flate2` dependency is built with only its pure-Rust
+/// backend so no runtime backend selection is involved.
+const PNG_ZLIB_LEVEL: u32 = 9;
+
+/// Rejects canvases PNG cannot represent (zero-sized dimensions).
+fn validate_png_canvas(canvas: &Canvas) -> io::Result<()> {
+    if canvas.width() == 0 || canvas.height() == 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "gudea-renderer: PNG requires non-zero dimensions",
         ));
     }
-    let mut out = Vec::new();
-    out.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+    Ok(())
+}
 
-    // IHDR: width, height, bit depth 8, colour type 6 (RGBA),
-    // compression 0, filter 0, interlace 0.
+/// Signature + IHDR: width, height, bit depth 8, colour type 6 (RGBA),
+/// compression 0, filter 0, interlace 0.
+fn png_header(out: &mut Vec<u8>, canvas: &Canvas) {
+    out.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
     let mut ihdr = Vec::with_capacity(13);
-    ihdr.extend_from_slice(&(w as u32).to_be_bytes());
-    ihdr.extend_from_slice(&(h as u32).to_be_bytes());
+    ihdr.extend_from_slice(&(canvas.width() as u32).to_be_bytes());
+    ihdr.extend_from_slice(&(canvas.height() as u32).to_be_bytes());
     ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
     out.extend_from_slice(&png_chunk(b"IHDR", &ihdr));
+}
 
-    // Raw scanlines: filter byte 0 + RGBA row, then zlib stored deflate.
-    let mut raw = Vec::with_capacity(h * (1 + w * 4));
+/// Raw scanlines shared by both encoders: filter byte 0 (None) followed by
+/// each straight-RGBA row, row-major.
+fn png_raw_scanlines(canvas: &Canvas) -> Vec<u8> {
+    let w = canvas.width();
+    let mut raw = Vec::with_capacity(canvas.height() * (1 + w * 4));
     for row in canvas.pixels().chunks_exact(w * 4) {
         raw.push(0);
         raw.extend_from_slice(row);
     }
-    out.extend_from_slice(&png_chunk(b"IDAT", &zlib_store(&raw)));
+    raw
+}
+
+/// Appends the IDAT chunk and the IEND chunk (both CRCs hand-written).
+fn png_finish(out: &mut Vec<u8>, idat: &[u8]) {
+    out.extend_from_slice(&png_chunk(b"IDAT", idat));
     out.extend_from_slice(&png_chunk(b"IEND", &[]));
+}
+
+/// The PNG file bytes for `canvas` using real zlib/DEFLATE compression from
+/// the approved `flate2` crate at a fixed, deterministic level. Every
+/// scanline uses filter type 0 (None). Returns an `io::Error` if compression
+/// fails; most callers should prefer [`encode_png`], which falls back to
+/// [`encode_png_stored`] on any error.
+pub fn encode_png_compressed(canvas: &Canvas) -> io::Result<Vec<u8>> {
+    validate_png_canvas(canvas)?;
+    let raw = png_raw_scanlines(canvas);
+    let mut out = Vec::new();
+    png_header(&mut out, canvas);
+
+    // Flate2's ZlibEncoder emits a complete RFC 1950 stream (header +
+    // DEFLATE payload + Adler-32 trailer) — exactly what PNG IDAT requires.
+    let mut encoder =
+        flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::new(PNG_ZLIB_LEVEL));
+    encoder.write_all(&raw)?;
+    let idat = encoder.finish()?;
+    png_finish(&mut out, &idat);
     Ok(out)
+}
+
+/// The PNG file bytes for `canvas` using a std-only zlib stream of
+/// **stored** (uncompressed) DEFLATE blocks. Always valid, never compressed.
+/// Kept as the dependency-free fallback for [`encode_png`] and for callers
+/// that need trivially decodable, byte-stable output.
+pub fn encode_png_stored(canvas: &Canvas) -> io::Result<Vec<u8>> {
+    validate_png_canvas(canvas)?;
+    let raw = png_raw_scanlines(canvas);
+    let mut out = Vec::new();
+    png_header(&mut out, canvas);
+    png_finish(&mut out, &zlib_store(&raw));
+    Ok(out)
+}
+
+/// The PNG file bytes for `canvas` (see module docs for the exact
+/// encoding). Zero-sized canvases are rejected (PNG requires non-zero
+/// dimensions). Compression is attempted first at a fixed deterministic
+/// level; if it fails for any reason, the stored-DEFLATE path is used.
+pub fn encode_png(canvas: &Canvas) -> io::Result<Vec<u8>> {
+    encode_png_compressed(canvas).or_else(|_| encode_png_stored(canvas))
 }
 
 /// Writes `canvas` as a PNG file.

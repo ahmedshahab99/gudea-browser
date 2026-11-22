@@ -837,6 +837,54 @@ mod tests {
     }
 
     #[test]
+    fn devtools_html_is_renderable_by_the_engine() {
+        let data = gudea_devtools::data_from_source(
+            "<html><body><p>overlay content</p></body></html>",
+            gudea_browser::Viewport {
+                width: 480.0,
+                height: 360.0,
+                device_pixel_ratio: 1.0,
+            },
+            Some(gudea_devtools::BUNDLED_BENCHMARK_JSON),
+            &gudea_devtools::SnapshotOptions::default(),
+        )
+        .expect("devtools data builds");
+        let html = gudea_devtools::overlay_html(&data, &gudea_devtools::DevToolsState::new());
+        let page = gudea_browser::render_html_source(&html, 480).expect("devtools HTML renders");
+        assert!(page.elements > 0);
+        assert_eq!(page.canvas.width(), 480);
+    }
+
+    #[test]
+    fn devtools_overlay_composites_above_the_page() {
+        let data = gudea_devtools::data_from_source(
+            "<html><body><p>overlay content</p></body></html>",
+            gudea_browser::Viewport {
+                width: 480.0,
+                height: 360.0,
+                device_pixel_ratio: 1.0,
+            },
+            None,
+            &gudea_devtools::SnapshotOptions::default(),
+        )
+        .expect("devtools data builds");
+        let html = gudea_devtools::overlay_html(&data, &gudea_devtools::DevToolsState::new());
+        let overlay = render_overlay(&html, 480).expect("overlay renders");
+        let chrome = render_chrome("https://example.test/", &tabs(), 480).expect("chrome renders");
+        let page = vec![255u8; 4 * 480 * 12];
+        let with_overlay = compose_frame(&chrome, Some(&overlay), 8, &page, 480, 12);
+        let without_overlay = compose_frame(&chrome, None, 8, &page, 480, 12);
+        assert_eq!(with_overlay.len(), without_overlay.len());
+        assert_ne!(
+            with_overlay, without_overlay,
+            "the overlay must change pixels"
+        );
+        // The rows above the overlay are byte-for-byte the base frame.
+        let band_start = (chrome.height as usize + 8) * 4 * 480;
+        assert_eq!(&with_overlay[..band_start], &without_overlay[..band_start]);
+    }
+
+    #[test]
     fn compose_frame_with_overlay_changes_only_the_overlay_band() {
         let chrome = RenderedChrome {
             pixels: vec![30u8; 4 * 2 * 1],

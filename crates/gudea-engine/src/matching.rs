@@ -183,6 +183,9 @@ fn match_simple(doc: &Document, id: NodeId, sel: &SimpleSelector) -> bool {
             },
         },
         SimpleSelector::PseudoClass(p) => match_pseudo_class(doc, id, p),
+        // `&` is a parse-only nesting marker: expansion against a parent
+        // selector happens in the CSS layer, so bare matching has no context.
+        SimpleSelector::Nesting => false,
         // Pseudo-elements never match a real element (documented).
         SimpleSelector::PseudoElement(_) => false,
     }
@@ -303,6 +306,9 @@ fn match_pseudo_class(doc: &Document, id: NodeId, p: &PseudoClass) -> bool {
                 None => false,
             }
         }
+        // `:has()` is parsed into an AST but full subject-relative matching
+        // is Planned; a bare match must not claim conformance.
+        PseudoClass::Has(_) => false,
         // Dynamic pseudo-classes: GUDEA has no interaction/element state
         // tracking; without state these never match (documented, Planned).
         PseudoClass::Hover

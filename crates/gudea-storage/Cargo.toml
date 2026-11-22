@@ -1,6 +1,6 @@
 [package]
 name = "gudea-storage"
-description = "GUDEA Storage — durable profile storage: history, bookmarks, downloads, and a crash-safe key-value engine, std-only."
+description = "GUDEA Storage — durable profile storage: history, bookmarks, downloads, an encrypted credential store, and a crash-safe key-value engine (std + two approved RustCrypto crates)."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,3 +8,8 @@ rust-version.workspace = true
 
 [dependencies]
 gudea-security = { path = "../gudea-security" }
+# Approved infrastructure per documentation/dependencies.md §3 (Cryptography).
+# RustCrypto AEAD + hash. Default features are OFF: `getrandom` is disabled so
+# the store has no hidden RNG — every record nonce is supplied by the caller.
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc"] }
+sha2 = { version = "0.10", default-features = false, features = ["std"] }

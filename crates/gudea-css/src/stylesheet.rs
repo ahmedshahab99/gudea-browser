@@ -15,11 +15,20 @@
 //!   AST — **Implemented and tested**.
 //! - `to_css()` serialization with parse→serialize→parse→serialize fixed
 //!   point — **Implemented and tested**.
-//! - Nested rule lists in `@media` / `@supports` / `@container` blocks —
+//! - Nested rule lists in `@media` / `@supports` / `@container` / `@layer`
+//!   blocks — **Implemented and tested**.
+//! - CSS Nesting: declaration blocks carry a structured [`NestedRule`] list
+//!   alongside declarations; `&` selectors are kept in the selector AST and
+//!   their specificity is computed by
+//!   [`crate::selector::SelectorList::specificity_with_parent`] —
 //!   **Implemented and tested**.
 //! - Structured [`MediaQueryList`] on `@media` at-rules and
 //!   [`crate::supports::SupportsCondition`] on `@supports` at-rules (raw
 //!   prelude retained for serialization) — **Implemented and tested**.
+//! - Structured [`crate::layer::LayerPrelude`] on `@layer` rules and
+//!   [`crate::container::ContainerCondition`] on `@container` rules, plus
+//!   [`Stylesheet::layer_order`] deriving layer order from source order —
+//!   **Implemented and tested**.
 //! - Structured [`crate::math::MathExpr`] on declarations whose value starts
 //!   with `calc()`/`min()`/`max()`/`clamp()` (raw value retained for
 //!   serialization) — **Implemented and tested**.
@@ -42,7 +51,14 @@
 //!   are stored as raw text only; [`crate::grid`] and [`crate::math`] parse
 //!   documented subsets into additive structured helpers only.
 //! - Selector matching against a DOM — **Planned**.
+//! - Cascade layer priority, container query evaluation, full `:has()`
+//!   semantics and `@scope` — **Planned** (prelude ASTs are parsed here, not
+//!   evaluated).
 
+use std::collections::HashSet;
+
+use crate::container::ContainerCondition;
+use crate::layer::LayerPrelude;
 use crate::media::MediaQueryList;
 use crate::selector::SelectorList;
 use crate::supports::SupportsCondition;
@@ -64,14 +80,26 @@ pub enum Rule {
     At(AtRule),
 }
 
-/// A qualified rule (`selector { declarations }`).
+/// A qualified rule (`selector { declarations and nested rules }`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct QualifiedRule {
-    /// Parsed selector list.
+    /// Parsed selector list. May contain `&` ([`crate::selector::SimpleSelector::Nesting`]).
     pub selector_list: SelectorList,
     /// Declarations of the block, in source order (invalid ones dropped
     /// during parsing and recorded as errors).
     pub declarations: Vec<Declaration>,
+    /// Rules nested inside this style rule (CSS Nesting), in source order.
+    /// These are kept structurally — declarations are never mixed into them.
+    pub nested_rules: Vec<NestedRule>,
+}
+
+/// A rule nested inside a style rule's declaration block.
+#[derive(Debug, Clone, PartialEq)]
+pub enum NestedRule {
+    /// A nested style rule (e.g. `&:hover { … }` or `.child { … }`).
+    Style(QualifiedRule),
+    /// A nested at-rule (e.g. `@media … { … }`, `@layer …;`).
+    At(AtRule),
 }
 
 /// An at-rule (`@name prelude;` or `@name prelude { block }`).
@@ -94,6 +122,14 @@ pub struct AtRule {
     /// never treated as "always true". Serialization always uses `prelude`,
     /// so adding this field does not affect the fixed point.
     pub supports: Option<SupportsCondition>,
+    /// Structured [`LayerPrelude`], present only for `@layer` rules whose
+    /// prelude parsed successfully. Serialization always uses `prelude`.
+    pub layer: Option<LayerPrelude>,
+    /// Structured [`ContainerCondition`], present only for `@container` rules
+    /// whose prelude parsed successfully. `None` on a malformed prelude (a
+    /// parse error is recorded) must never be treated as "matches all".
+    /// Serialization always uses `prelude`.
+    pub container: Option<ContainerCondition>,
     /// The block, if any.
     pub block: AtRuleBlock,
 }
@@ -103,7 +139,8 @@ pub struct AtRule {
 pub enum AtRuleBlock {
     /// No block (the at-rule ended with `;` or EOF).
     None,
-    /// A nested rule list — used for `@media`, `@supports`, `@container`.
+    /// A nested rule list — used for `@media`, `@supports`, `@container`,
+    /// `@layer`.
     Rules(Vec<Rule>),
     /// Verbatim raw source text of the block, including the braces
     /// (used for at-rules whose bodies are not rule lists, e.g. `@font-face`).
@@ -150,6 +187,64 @@ impl Stylesheet {
         }
         out
     }
+
+    /// Layer names in cascade order: the order of first appearance in the
+    /// stylesheet, walking top-level rules and every nested rule (in style
+    /// rules and at-rule blocks) in source order. Anonymous `@layer { … }`
+    /// blocks have no name and are omitted.
+    ///
+    /// This records layer order as data derived from the parsed AST; it does
+    /// not apply any cascade priority.
+    pub fn layer_order(&self) -> Vec<String> {
+        let mut order = Vec::new();
+        let mut seen = HashSet::new();
+        collect_layer_rules(&self.rules, &mut order, &mut seen);
+        order
+    }
+}
+
+fn push_layer_name(
+    prelude: &Option<LayerPrelude>,
+    order: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+) {
+    let names: &[String] = match prelude {
+        Some(LayerPrelude::Statement(names)) => names,
+        Some(LayerPrelude::Block(Some(name))) => std::slice::from_ref(name),
+        Some(LayerPrelude::Block(None)) | None => return,
+    };
+    for name in names {
+        if seen.insert(name.clone()) {
+            order.push(name.clone());
+        }
+    }
+}
+
+fn collect_layer_at(at: &AtRule, order: &mut Vec<String>, seen: &mut HashSet<String>) {
+    if at.name.eq_ignore_ascii_case("layer") {
+        push_layer_name(&at.layer, order, seen);
+    }
+    if let AtRuleBlock::Rules(rules) = &at.block {
+        collect_layer_rules(rules, order, seen);
+    }
+}
+
+fn collect_layer_nested(rules: &[NestedRule], order: &mut Vec<String>, seen: &mut HashSet<String>) {
+    for rule in rules {
+        match rule {
+            NestedRule::At(at) => collect_layer_at(at, order, seen),
+            NestedRule::Style(style) => collect_layer_nested(&style.nested_rules, order, seen),
+        }
+    }
+}
+
+fn collect_layer_rules(rules: &[Rule], order: &mut Vec<String>, seen: &mut HashSet<String>) {
+    for rule in rules {
+        match rule {
+            Rule::At(at) => collect_layer_at(at, order, seen),
+            Rule::Qualified(style) => collect_layer_nested(&style.nested_rules, order, seen),
+        }
+    }
 }
 
 impl Rule {
@@ -163,19 +258,42 @@ impl Rule {
 }
 
 impl QualifiedRule {
-    /// Serialize `selectors { decl; decl }`.
+    /// Serialize `selectors { decl; decl nested-rule… }`.
+    ///
+    /// A `;` is emitted after the declarations when nested rules follow, so
+    /// the output always re-parses to the same AST (fixed point).
     pub fn to_css(&self) -> String {
         let mut s = self.selector_list.to_css();
         s.push_str(" {");
-        if self.declarations.is_empty() {
+        if self.declarations.is_empty() && self.nested_rules.is_empty() {
             s.push_str(" }");
-        } else {
-            let decls: Vec<String> = self.declarations.iter().map(|d| d.to_css()).collect();
-            s.push(' ');
-            s.push_str(&decls.join("; "));
-            s.push_str(" }");
+            return s;
         }
+        let decls: Vec<String> = self.declarations.iter().map(|d| d.to_css()).collect();
+        let mut body = decls.join("; ");
+        for (i, rule) in self.nested_rules.iter().enumerate() {
+            if i == 0 && !decls.is_empty() {
+                // A declaration must be terminated before a nested rule.
+                body.push_str("; ");
+            } else if i > 0 {
+                body.push(' ');
+            }
+            body.push_str(&rule.to_css());
+        }
+        s.push(' ');
+        s.push_str(&body);
+        s.push_str(" }");
         s
+    }
+}
+
+impl NestedRule {
+    /// Serialize this nested rule.
+    pub fn to_css(&self) -> String {
+        match self {
+            NestedRule::Style(rule) => rule.to_css(),
+            NestedRule::At(rule) => rule.to_css(),
+        }
     }
 }
 
@@ -258,5 +376,38 @@ mod tests {
             is_custom_property: true,
         };
         assert_eq!(c.to_css(), "--x: a/*keep*/b");
+    }
+
+    #[test]
+    fn nested_rule_serialization_shape() {
+        let rule = QualifiedRule {
+            selector_list: crate::selector::parse_selectors("a").unwrap(),
+            declarations: vec![Declaration {
+                name: "color".into(),
+                value_raw: "red".into(),
+                value: vec![],
+                math: None,
+                important: false,
+                is_custom_property: false,
+            }],
+            nested_rules: vec![NestedRule::Style(QualifiedRule {
+                selector_list: crate::selector::parse_selectors("& .child").unwrap(),
+                declarations: vec![],
+                nested_rules: vec![],
+            })],
+        };
+        assert_eq!(rule.to_css(), "a { color: red; & .child { } }");
+    }
+
+    #[test]
+    fn layer_order_is_source_order_of_first_appearance() {
+        let parsed = crate::parser::parse_stylesheet(
+            "@layer a, b; @layer theme { } @layer a; @layer { } @layer c;",
+        );
+        assert!(parsed.errors.is_empty());
+        assert_eq!(
+            parsed.stylesheet.layer_order(),
+            vec!["a", "b", "theme", "c"]
+        );
     }
 }

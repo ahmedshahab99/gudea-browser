@@ -1,0 +1,9 @@
+[package]
+name = "gudea-sync"
+description = "GUDEA Sync — deterministic, std-only change journal, last-writer-wins reconciliation, and an injected-transport sync engine. No network, no crypto, no unsafe."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]

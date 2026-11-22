@@ -22,15 +22,21 @@
 //!   with `,` — **Implemented and tested**.
 //! - Pseudo-classes `:root :first-child :last-child :only-child
 //!   :first-of-type :last-of-type :empty :hover :focus :active :visited
-//!   :link :enabled :disabled :checked :not() :is() :where()
+//!   :link :enabled :disabled :checked :not() :is() :where() :has()
 //!   :nth-child(an+b [of S]) :nth-of-type(an+b)` — **Implemented and tested**.
+//! - `:has()` with a relative-selector list (`> .child`, `+ .sib`, `.desc`,
+//!   comma lists) and specificity = most specific argument —
+//!   **Implemented and tested**.
 //! - Pseudo-elements `::before ::after ::placeholder ::selection ::marker`,
 //!   plus legacy single-colon `:before`-style forms normalized to `::` —
 //!   **Implemented and tested**.
 //! - `Specificity` per spec: ids/classes+attrs+pseudo-classes/type+
-//!   pseudo-elements, `:where()` = 0, `:is()`/`:not()` = most specific
+//!   pseudo-elements, `:where()` = 0, `:is()`/`:not()`/`:has()` = most specific
 //!   argument, `:nth-child(... of S)` adds the most specific selector in
 //!   `S` — **Implemented and tested**.
+//! - Nesting selector `&` (parsed as [`SimpleSelector::Nesting`]) with
+//!   parent-aware specificity via [`SelectorList::specificity_with_parent`] —
+//!   **Implemented and tested**.
 //! - An+B microsyntax incl. tokenization quirks (`2n-3` is one dimension
 //!   token with unit `n-3`), `odd`/`even`, and the `of S` clause —
 //!   **Implemented and tested**.
@@ -40,11 +46,17 @@
 //! NOT in this milestone (documented, not faked):
 //! - Selector matching against a DOM tree — **Planned** (future
 //!   `gudea-engine` style layer).
-//! - `:has()`, `:where()`-style complex nesting in all positions,
-//!   `:nth-last-child`/`:nth-last-of-type`, `:target`, `:lang()`,
-//!   `:dir()`, `::part()`, `::slotted()`, column combinator `||` —
-//!   **Planned** (unknown selectors currently cause the rule to be dropped
-//!   with a recorded error, never silently accepted).
+//! - Full `:has()` *semantics* (subject-relative matching) and forgiving
+//!   argument parsing: the argument list is parsed strictly here (an invalid
+//!   relative selector rejects the owning rule) — **Planned**.
+//! - `:nth-last-child`/`:nth-last-of-type`, `:target`, `:lang()`, `:dir()`,
+//!   `::part()`, `::slotted()`, column combinator `||` — **Planned** (unknown
+//!   selectors currently cause the rule to be dropped with a recorded error,
+//!   never silently accepted).
+//! - Expanding `&` into a full cartesian product of parent/child selectors and
+//!   multi-level nesting specificity: the structured nested AST and a
+//!   one-level parent-aware specificity calculation are provided instead —
+//!   **Planned**.
 //! - Namespaces are parsed and serialized but no namespace URI resolution
 //!   exists (`@namespace` is stored as a raw at-rule) — **Planned**.
 
@@ -58,6 +70,23 @@ use crate::token::{serialize_ident, serialize_string, SpannedToken, Token};
 /// A comma-separated list of complex selectors.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SelectorList(pub Vec<Selector>);
+
+/// A relative selector, as used inside `:has()`.
+///
+/// The optional leading combinator is relative to the element carrying
+/// `:has()`: `> .child` selects a direct child, `+ .sib` the next sibling,
+/// `~ .sib` a later sibling, and no combinator (`.desc`) a descendant.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RelativeSelector {
+    /// Optional leading combinator. `None` means an implicit descendant.
+    pub leading_combinator: Option<Combinator>,
+    /// The complex selector following the optional leading combinator.
+    pub selector: Selector,
+}
+
+/// A comma-separated list of [`RelativeSelector`]s (the `:has()` argument).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RelativeSelectorList(pub Vec<RelativeSelector>);
 
 /// A complex selector: a compound selector followed by
 /// (combinator, compound selector) pairs.
@@ -102,6 +131,9 @@ pub enum SimpleSelector {
     Id(String),
     /// `.class`.
     Class(String),
+    /// `&` — the nesting selector (CSS Nesting). Its specificity is supplied
+    /// by the enclosing rule via [`SelectorList::specificity_with_parent`].
+    Nesting,
     /// `[attr ...]`.
     Attribute(AttributeSelector),
     /// `:pseudo-class(...)`.
@@ -203,6 +235,8 @@ pub enum PseudoClass {
     Is(SelectorList),
     /// `:where(S)`.
     Where(SelectorList),
+    /// `:has(RS)` — a comma-separated list of relative selectors.
+    Has(RelativeSelectorList),
     /// `:nth-child(an+b [of S])`.
     NthChild {
         /// Multiplier `a` of `n`.
@@ -255,12 +289,28 @@ fn max_spec(a: (u32, u32, u32), b: (u32, u32, u32)) -> (u32, u32, u32) {
 impl SelectorList {
     /// Specificity of the list: the most specific selector in it.
     ///
-    /// For `:is()`/`:not()` argument lists this is exactly the spec rule;
-    /// for rule-level use the cascade compares each selector individually.
+    /// For `:is()`/`:not()`/`:has()` argument lists this is exactly the spec
+    /// rule; for rule-level use the cascade compares each selector
+    /// individually. A bare `&` has no enclosing selector here and therefore
+    /// contributes zero; use [`SelectorList::specificity_with_parent`] when
+    /// the enclosing rule is known.
     pub fn specificity(&self) -> (u32, u32, u32) {
-        self.0
-            .iter()
-            .fold((0, 0, 0), |acc, s| max_spec(acc, s.specificity()))
+        self.specificity_with_parent_spec((0, 0, 0))
+    }
+
+    /// Specificity of the list when `&` selectors stand for `parent`.
+    ///
+    /// Each `&` contributes the parent list's specificity. This is the
+    /// one-level nesting calculation used by the structured nested-rule AST
+    /// (no full selector substitution is performed).
+    pub fn specificity_with_parent(&self, parent: &SelectorList) -> (u32, u32, u32) {
+        self.specificity_with_parent_spec(parent.specificity())
+    }
+
+    fn specificity_with_parent_spec(&self, parent: (u32, u32, u32)) -> (u32, u32, u32) {
+        self.0.iter().fold((0, 0, 0), |acc, s| {
+            max_spec(acc, s.specificity_with_parent(parent))
+        })
     }
 
     /// Iterate over the selectors in the list.
@@ -269,16 +319,30 @@ impl SelectorList {
     }
 }
 
+impl RelativeSelectorList {
+    /// Specificity of a `:has()` argument list: the most specific relative
+    /// selector. Leading combinators do not contribute specificity.
+    pub fn specificity(&self) -> (u32, u32, u32) {
+        self.0
+            .iter()
+            .fold((0, 0, 0), |acc, r| max_spec(acc, r.selector.specificity()))
+    }
+}
+
 impl Selector {
     /// Specificity as `(ids, classes/attrs/pseudo-classes, types/pseudo-elements)`.
     pub fn specificity(&self) -> (u32, u32, u32) {
+        self.specificity_with_parent((0, 0, 0))
+    }
+
+    fn specificity_with_parent(&self, parent: (u32, u32, u32)) -> (u32, u32, u32) {
         let mut s = (0, 0, 0);
         for simple in &self.first.0 {
-            s = add_spec(s, simple.specificity());
+            s = add_spec(s, simple.specificity_with_parent(parent));
         }
         for (_, compound) in &self.rest {
             for simple in &compound.0 {
-                s = add_spec(s, simple.specificity());
+                s = add_spec(s, simple.specificity_with_parent(parent));
             }
         }
         s
@@ -286,25 +350,43 @@ impl Selector {
 }
 
 impl SimpleSelector {
-    /// Specificity of this simple selector.
+    /// Specificity of this simple selector (a bare `&` contributes zero).
     pub fn specificity(&self) -> (u32, u32, u32) {
         match self {
             SimpleSelector::Universal(_) => (0, 0, 0),
             SimpleSelector::Type { .. } => (0, 0, 1),
             SimpleSelector::Id(_) => (1, 0, 0),
             SimpleSelector::Class(_) | SimpleSelector::Attribute(_) => (0, 1, 0),
+            SimpleSelector::Nesting => (0, 0, 0),
             SimpleSelector::PseudoClass(p) => p.specificity(),
             SimpleSelector::PseudoElement(_) => (0, 0, 1),
+        }
+    }
+
+    fn specificity_with_parent(&self, parent: (u32, u32, u32)) -> (u32, u32, u32) {
+        if matches!(self, SimpleSelector::Nesting) {
+            parent
+        } else {
+            self.specificity()
         }
     }
 }
 
 impl PseudoClass {
     fn specificity(&self) -> (u32, u32, u32) {
+        self.specificity_with_parent((0, 0, 0))
+    }
+
+    fn specificity_with_parent(&self, parent: (u32, u32, u32)) -> (u32, u32, u32) {
         match self {
             PseudoClass::Where(_) => (0, 0, 0),
-            PseudoClass::Not(list) | PseudoClass::Is(list) => list.specificity(),
-            PseudoClass::NthChild { of: Some(list), .. } => add_spec((0, 1, 0), list.specificity()),
+            PseudoClass::Not(list) | PseudoClass::Is(list) => {
+                list.specificity_with_parent_spec(parent)
+            }
+            PseudoClass::Has(list) => list.specificity(),
+            PseudoClass::NthChild { of: Some(list), .. } => {
+                add_spec((0, 1, 0), list.specificity_with_parent_spec(parent))
+            }
             _ => (0, 1, 0),
         }
     }
@@ -356,6 +438,30 @@ impl SelectorList {
     }
 }
 
+impl RelativeSelectorList {
+    /// Serialize as a comma-separated list of relative selectors.
+    pub fn to_css(&self) -> String {
+        self.0
+            .iter()
+            .map(|s| s.to_css())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+impl RelativeSelector {
+    /// Serialize the optional leading combinator followed by the selector.
+    pub fn to_css(&self) -> String {
+        let leading = match self.leading_combinator {
+            Some(Combinator::Child) => "> ",
+            Some(Combinator::NextSibling) => "+ ",
+            Some(Combinator::LaterSibling) => "~ ",
+            Some(Combinator::Descendant) | None => "",
+        };
+        format!("{}{}", leading, self.selector.to_css())
+    }
+}
+
 impl Selector {
     /// Serialize this complex selector.
     pub fn to_css(&self) -> String {
@@ -389,6 +495,7 @@ impl SimpleSelector {
             }
             SimpleSelector::Id(name) => format!("#{}", serialize_ident(name)),
             SimpleSelector::Class(name) => format!(".{}", serialize_ident(name)),
+            SimpleSelector::Nesting => "&".to_string(),
             SimpleSelector::Attribute(a) => a.to_css(),
             SimpleSelector::PseudoClass(p) => format!(":{}", p.to_css()),
             SimpleSelector::PseudoElement(p) => format!("::{}", p.to_css()),
@@ -446,6 +553,7 @@ impl PseudoClass {
             PseudoClass::Not(l) => format!("not({})", l.to_css()),
             PseudoClass::Is(l) => format!("is({})", l.to_css()),
             PseudoClass::Where(l) => format!("where({})", l.to_css()),
+            PseudoClass::Has(l) => format!("has({})", l.to_css()),
             PseudoClass::NthChild { a, b, of } => match of {
                 Some(l) => format!("nth-child({} of {})", anb_to_css(*a, *b), l.to_css()),
                 None => format!("nth-child({})", anb_to_css(*a, *b)),
@@ -490,6 +598,7 @@ impl<'a> SelectorParser<'a> {
             | Some(Token::Colon)
             | Some(Token::Delim('*'))
             | Some(Token::Delim('.'))
+            | Some(Token::Delim('&'))
             | Some(Token::Delim('|')) => true,
             _ => false,
         }
@@ -605,6 +714,10 @@ impl<'a> SelectorParser<'a> {
                         }
                         _ => return Err(self.err("expected class name after '.'")),
                     }
+                }
+                Token::Delim('&') => {
+                    self.pos += 1;
+                    simples.push(SimpleSelector::Nesting);
                 }
                 Token::LBracket => {
                     let attr = self.parse_attribute()?;
@@ -803,6 +916,7 @@ impl<'a> SelectorParser<'a> {
                     "not" => PseudoClass::Not(self.parse_nested_list()?),
                     "is" => PseudoClass::Is(self.parse_nested_list()?),
                     "where" => PseudoClass::Where(self.parse_nested_list()?),
+                    "has" => PseudoClass::Has(self.parse_relative_nested_list()?),
                     "nth-child" => {
                         let (a, b) = self.parse_an_plus_b()?;
                         let save = self.pos;
@@ -854,6 +968,48 @@ impl<'a> SelectorParser<'a> {
         let list = self.parse_list()?;
         self.expect_rparen()?;
         Ok(list)
+    }
+
+    /// Parse the relative-selector list of `:has()`, consuming the closing
+    /// `)`. Each item may start with a `>`, `+` or `~` combinator that is
+    /// relative to the element carrying `:has()`.
+    fn parse_relative_nested_list(&mut self) -> Result<RelativeSelectorList, ParseError> {
+        let mut items = Vec::new();
+        loop {
+            self.skip_ws();
+            let leading_combinator = match self.peek() {
+                Some(Token::Delim('>')) => {
+                    self.pos += 1;
+                    Some(Combinator::Child)
+                }
+                Some(Token::Delim('+')) => {
+                    self.pos += 1;
+                    Some(Combinator::NextSibling)
+                }
+                Some(Token::Delim('~')) => {
+                    self.pos += 1;
+                    Some(Combinator::LaterSibling)
+                }
+                _ => None,
+            };
+            self.skip_ws();
+            let selector = self.parse_complex()?;
+            items.push(RelativeSelector {
+                leading_combinator,
+                selector,
+            });
+            self.skip_ws();
+            if matches!(self.peek(), Some(Token::Comma)) {
+                self.pos += 1;
+                continue;
+            }
+            break;
+        }
+        if items.is_empty() {
+            return Err(self.err("empty :has() argument"));
+        }
+        self.expect_rparen()?;
+        Ok(RelativeSelectorList(items))
     }
 
     /// Parse the `<an+b>` microsyntax.
@@ -1311,5 +1467,119 @@ mod tests {
         assert_eq!(sel(":root").to_css(), ":root");
         assert_eq!(sel(":nth-child(2n+1)").to_css(), ":nth-child(2n+1)");
         assert_eq!(sel(":nth-child(2n-3)").to_css(), ":nth-child(2n-3)");
+    }
+
+    // ---- nesting selector (`&`) -----------------------------------------
+
+    #[test]
+    fn nesting_selector_parses_in_all_forms() {
+        assert_eq!(sel("&").0[0].first.0, vec![SimpleSelector::Nesting]);
+        assert_eq!(
+            sel("&.active").0[0].first.0,
+            vec![
+                SimpleSelector::Nesting,
+                SimpleSelector::Class("active".into())
+            ]
+        );
+        assert_eq!(
+            sel("& .child").0[0].rest,
+            vec![(Combinator::Descendant, sel(".child").0[0].first.clone())]
+        );
+        assert_eq!(
+            sel(".parent &").0[0].rest,
+            vec![(Combinator::Descendant, sel("&").0[0].first.clone())]
+        );
+    }
+
+    #[test]
+    fn nesting_selector_serialization_fixed_point() {
+        for src in ["&", "&.active", "& .child", ".parent &", "& > a, & + b"] {
+            let first = sel(src);
+            let rendered = first.to_css();
+            assert_eq!(sel(&rendered), first, "AST changed for {:?}", src);
+            assert_eq!(sel(&rendered).to_css(), rendered);
+        }
+    }
+
+    #[test]
+    fn nesting_specificity_uses_parent() {
+        let parent = sel(".parent");
+        assert_eq!(sel("&").specificity_with_parent(&parent), (0, 1, 0));
+        assert_eq!(sel("& .child").specificity_with_parent(&parent), (0, 2, 0));
+        let id_parent = sel("#root");
+        assert_eq!(sel("& > a").specificity_with_parent(&id_parent), (1, 0, 1));
+        assert_eq!(sel("& &").specificity_with_parent(&parent), (0, 2, 0));
+        // A bare `&` has no known parent and contributes nothing.
+        assert_eq!(sel("&").specificity(), (0, 0, 0));
+    }
+
+    // ---- `:has()` -------------------------------------------------------
+
+    #[test]
+    fn has_parses_relative_selector_list() {
+        let list = match &sel(":has(> .child, .desc)").0[0].first.0[0] {
+            SimpleSelector::PseudoClass(PseudoClass::Has(list)) => list.clone(),
+            other => panic!("expected :has, got {:?}", other),
+        };
+        assert_eq!(list.0.len(), 2);
+        assert_eq!(list.0[0].leading_combinator, Some(Combinator::Child));
+        assert_eq!(list.0[1].leading_combinator, None);
+        assert_eq!(list.0[0].to_css(), "> .child");
+        assert_eq!(list.0[1].to_css(), ".desc");
+    }
+
+    #[test]
+    fn has_all_leading_combinators() {
+        let list = match &sel(":has(> a, + b, ~ c, d)").0[0].first.0[0] {
+            SimpleSelector::PseudoClass(PseudoClass::Has(list)) => list.clone(),
+            other => panic!("expected :has, got {:?}", other),
+        };
+        let leading: Vec<_> = list.0.iter().map(|r| r.leading_combinator).collect();
+        assert_eq!(
+            leading,
+            vec![
+                Some(Combinator::Child),
+                Some(Combinator::NextSibling),
+                Some(Combinator::LaterSibling),
+                None,
+            ]
+        );
+    }
+
+    #[test]
+    fn has_serialization_fixed_point() {
+        for src in [
+            ":has(.child)",
+            ":has(> .child)",
+            ":has(> .a, + .b, ~ .c, .d)",
+            "a:has(> img) .b",
+            ":has(.a > .b + .c)",
+            ":has(& > .x)",
+        ] {
+            let first = sel(src);
+            let rendered = first.to_css();
+            assert_eq!(sel(&rendered), first, "AST changed for {:?}", src);
+            assert_eq!(sel(&rendered).to_css(), rendered);
+        }
+    }
+
+    #[test]
+    fn has_specificity_is_most_specific_argument() {
+        assert_eq!(sel(":has(.a)").0[0].specificity(), (0, 1, 0));
+        assert_eq!(sel(":has(> #id, .a)").0[0].specificity(), (1, 0, 0));
+        assert_eq!(sel("a:has(.b)").0[0].specificity(), (0, 1, 1));
+        // A leading combinator adds no specificity.
+        assert_eq!(sel(":has(> .a)").0[0].specificity(), (0, 1, 0));
+        assert_eq!(
+            sel(":has(> .a)").0[0].specificity(),
+            sel(":has(.a)").0[0].specificity()
+        );
+    }
+
+    #[test]
+    fn malformed_has_is_rejected() {
+        for src in [":has()", ":has(>)", ":has(> )", ":has(.a,)", ":has(> > .a)"] {
+            sel_err(src);
+        }
     }
 }

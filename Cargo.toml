@@ -21,6 +21,7 @@ members = [
     "crates/gudea-tabs",
     "crates/gudea-security",
     "crates/gudea-platform",
+    "crates/gudea-sync",
     "crates/gudea-font",
     "crates/gudea-downloads",
     "crates/gudea-extensions",

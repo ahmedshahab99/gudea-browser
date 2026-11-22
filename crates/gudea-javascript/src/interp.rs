@@ -63,8 +63,9 @@
 //!   The `Error` family has real prototypes (`instanceof` works),
 //!   `Function.prototype.call`/`apply` work for JS and native functions,
 //!   and [`crate::json`] supplies `JSON.parse`/`JSON.stringify`.
-//!   `Promise`/`Map`/`Set`/`globalThis`, boxed wrappers and full property
-//!   attributes — **Planned**.
+//!   `Map`/`Set`/`globalThis`, boxed wrappers and full property attributes —
+//!   **Planned**. [`crate::promise`] supplies `Promise` and the host-driven
+//!   microtask queue.
 //! - Property attributes (writable/enumerable/configurable), symbols,
 //!   proxies, proper tail calls — **Planned**.
 //!
@@ -327,6 +328,7 @@ fn install_builtins(global: &EnvRef, source: &str) -> HashMap<String, ObjectRef>
     crate::builtins::install_function_global(global, source);
     crate::builtins::install(global, source);
     crate::json::install(global, source);
+    crate::promise::install(global, source);
     error_protos
 }
 

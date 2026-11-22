@@ -19,7 +19,9 @@
 //!   paths. Unknown fields are preserved but never grant authority.
 //! * [`registry`] — [`ExtensionRegistry`] with deterministic [`ExtensionId`]s,
 //!   capability grants from `gudea_security`, per-origin checks, and an audit
-//!   log of every decision.
+//!   log of every decision. It also mints a dedicated read-only `sync`
+//!   capability and exposes only the non-sensitive journal projection;
+//!   payload bytes and device ids never leave `gudea-sync`.
 //! * [`matcher`] — [`ContentScriptMatcher`]: URL → (extension, file list)
 //!   decisions, with no script execution.
 //!
@@ -84,5 +86,5 @@ pub use manifest::{
 pub use matcher::{ContentScriptMatcher, MatchResult, ScriptMatch};
 pub use registry::{
     AuditAction, AuditEntry, Decision, DenyCause, ExtensionId, ExtensionRegistry,
-    InstalledExtension, RegistryError,
+    InstalledExtension, RegistryError, SyncAccessError,
 };

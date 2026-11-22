@@ -10,6 +10,10 @@
 use std::sync::Arc;
 
 use gudea_browser::Viewport;
+use gudea_devtools::{
+    data_from_source, overlay_html, DevToolsData, DevToolsKey, DevToolsState, SnapshotOptions,
+    BUNDLED_BENCHMARK_JSON,
+};
 
 use winit::dpi::PhysicalSize;
 use winit::event::{ElementState, Event, KeyEvent, WindowEvent};
@@ -20,6 +24,7 @@ use winit::window::{Window, WindowBuilder};
 use crate::chrome::{
     compose_frame, omnibox_text, render_chrome, render_overlay, BrowserTabs, RenderedChrome,
 };
+use crate::devtools_ui::{route_key, KeyRoute, OverlayFocus};
 use crate::navigation::{
     source_for_location, source_label, title_for, AddressInput, InputAction, InputKey,
 };
@@ -134,10 +139,12 @@ fn map_code(code: KeyCode, text: Option<&str>, ctrl: bool) -> InputKey {
         KeyCode::Backspace => InputKey::Backspace,
         KeyCode::Enter | KeyCode::NumpadEnter => InputKey::Enter,
         KeyCode::Escape => InputKey::Escape,
+        KeyCode::Tab => InputKey::Tab,
         KeyCode::ArrowUp => InputKey::Up,
         KeyCode::ArrowDown => InputKey::Down,
         KeyCode::F5 => InputKey::Reload,
         KeyCode::F3 => InputKey::ToggleReader,
+        KeyCode::F12 => InputKey::ToggleDevTools,
         _ => text_key(text),
     }
 }
@@ -200,56 +207,21 @@ pub fn run(options: UiOptions) -> Result<(), String> {
                         if event.state == ElementState::Pressed =>
                     {
                         let key = map_key(&event, app.modifiers.control_key());
-                        if app.palette.is_open() {
-                            app.handle_palette_key(key);
-                            return;
-                        }
-                        match app.input.process(key) {
-                            InputAction::None => app.sync_chrome(),
-                            InputAction::Exit => target.exit(),
-                            InputAction::Reload => {
-                                if let Err(error) = app.reload_active() {
-                                    eprintln!("{error}");
-                                }
-                                app.sync_chrome();
-                            }
-                            InputAction::ToggleReader => {
-                                if let Err(error) = app.toggle_reader_active() {
-                                    eprintln!("{error}");
-                                }
-                                app.sync_chrome();
-                            }
-                            InputAction::Navigate(location) => {
-                                if let Err(error) = app.go_to_location(&location) {
-                                    eprintln!("{error}");
-                                }
-                                app.sync_chrome();
-                            }
-                            InputAction::NextTab => {
-                                app.tabs.activate_next();
-                                if let Err(error) = app.activate_tab() {
-                                    eprintln!("{error}");
+                        // Precedence is evaluated before any state is touched:
+                        // DevTools > command palette > address bar. The two
+                        // overlays are mutually exclusive.
+                        let focus = app.overlay_focus();
+                        match route_key(focus, key) {
+                            KeyRoute::DevTools(key) => app.handle_devtools_key(key),
+                            KeyRoute::Palette(key) => app.handle_palette_key(key),
+                            KeyRoute::Address(key) => {
+                                let action = app.input.process(key);
+                                if app.apply_address_action(action) {
+                                    target.exit();
                                 }
                             }
-                            InputAction::SelectTab(number) => {
-                                app.tabs.activate_number(number);
-                                if let Err(error) = app.activate_tab() {
-                                    eprintln!("{error}");
-                                }
-                            }
-                            InputAction::OpenPalette => {
-                                app.palette.open();
-                                app.sync_chrome();
-                            }
-                            InputAction::ClearBrowsingData => {
-                                if let Err(error) = app.clear_and_save_settings() {
-                                    eprintln!("{error}");
-                                }
-                                app.sync_chrome();
-                            }
-                            // Arrow keys only move the palette selection; in
-                            // page mode they are deliberately ignored.
-                            InputAction::Up | InputAction::Down => {}
+                            KeyRoute::OpenDevTools => app.toggle_devtools(),
+                            KeyRoute::OpenPalette => app.open_palette(),
                         }
                     }
                     WindowEvent::RedrawRequested => app.draw(),
@@ -283,6 +255,12 @@ struct App {
     /// Ctrl+K palette state and its engine-rasterized overlay.
     palette: CommandPalette,
     overlay: Option<RenderedChrome>,
+    /// F12 DevTools state, one independent copy per tab. Panel selection and
+    /// node selection never leak between tabs.
+    devtools: Vec<DevToolsState>,
+    /// Per-tab cached DevTools data. Built once per source/viewport from the
+    /// cached original HTML; opening the overlay never re-runs page scripts.
+    devtools_data: Vec<Option<DevToolsData>>,
     /// Settings data and the profile directory it is persisted in.
     settings: Settings,
     profile: std::path::PathBuf,
@@ -445,6 +423,8 @@ impl App {
             address_focused: false,
             palette: CommandPalette::new(),
             overlay: None,
+            devtools: vec![DevToolsState::new(); tab_count],
+            devtools_data: vec![None; tab_count],
             settings: app_settings,
             profile,
             privacy_enabled,
@@ -489,6 +469,9 @@ impl App {
         if self.palette.is_open() {
             title.push_str(" [Commands]");
         }
+        if self.devtools[self.tabs.active_index()].is_open() {
+            title.push_str(" [DevTools]");
+        }
         self.window.set_title(&title);
     }
 
@@ -502,16 +485,164 @@ impl App {
         self.update_title();
     }
 
-    /// Rerenders the palette HTML at the current width. Closing the palette
-    /// removes the overlay entirely, restoring the plain page composite.
+    /// Rerenders the active overlay HTML at the current width. DevTools and
+    /// the palette share this single overlay slot because they are mutually
+    /// exclusive; closing both restores the plain page composite.
     fn refresh_overlay(&mut self) -> Result<(), String> {
-        self.overlay = if self.palette.is_open() {
+        let index = self.tabs.active_index();
+        let devtools_html = if self.devtools[index].is_open() {
+            self.ensure_devtools_data(index)?;
+            let state = &self.devtools[index];
+            let data = self.devtools_data[index].as_ref();
+            data.map(|data| overlay_html(data, state))
+        } else {
+            None
+        };
+        self.overlay = if let Some(html) = devtools_html {
+            Some(render_overlay(&html, self.viewport_width)?)
+        } else if self.palette.is_open() {
             let html = crate::palette::palette_html(&self.palette);
             Some(render_overlay(&html, self.viewport_width)?)
         } else {
             None
         };
         Ok(())
+    }
+
+    /// Which keyboard consumer owns input right now.
+    fn overlay_focus(&self) -> OverlayFocus {
+        let index = self.tabs.active_index();
+        if self.devtools[index].is_open() {
+            OverlayFocus::DevTools
+        } else if self.palette.is_open() {
+            OverlayFocus::Palette
+        } else {
+            OverlayFocus::Page
+        }
+    }
+
+    /// Builds (once) the DevTools data for a tab from its cached original
+    /// source. The script-free parse/layout pass is documented in
+    /// `gudea_devtools::data_from_source`; no page script is evaluated here.
+    fn ensure_devtools_data(&mut self, index: usize) -> Result<(), String> {
+        if self.devtools_data[index].is_some() {
+            return Ok(());
+        }
+        let original = self.originals[index]
+            .clone()
+            .ok_or_else(|| "gudea-window: no cached source for DevTools".to_string())?;
+        let data = data_from_source(
+            &original,
+            self.viewport,
+            Some(BUNDLED_BENCHMARK_JSON),
+            &SnapshotOptions::default(),
+        )?;
+        self.devtools[index].set_node_count(data.node_count());
+        self.devtools_data[index] = Some(data);
+        Ok(())
+    }
+
+    /// F12: open or close the DevTools overlay for the active tab. Opening
+    /// closes the command palette first, enforcing the documented precedence.
+    fn toggle_devtools(&mut self) {
+        let index = self.tabs.active_index();
+        if self.devtools[index].is_open() {
+            self.devtools[index].close();
+            self.sync_chrome();
+            return;
+        }
+        self.palette.close();
+        if let Err(error) = self.ensure_devtools_data(index) {
+            eprintln!("{error}");
+            return;
+        }
+        let selected = self.devtools_data[index]
+            .as_ref()
+            .map_or(0, |data| data.default_selection());
+        let count = self.devtools[index].node_count();
+        self.devtools[index].open_with(count, selected);
+        self.sync_chrome();
+    }
+
+    /// Ctrl+K from any focus: close DevTools if open, then open the palette.
+    fn open_palette(&mut self) {
+        let index = self.tabs.active_index();
+        if self.devtools[index].is_open() {
+            self.devtools[index].close();
+        }
+        self.palette.open();
+        self.sync_chrome();
+    }
+
+    /// Routes a key while DevTools owns input. Tab/Up/Down/Escape/F12 go to
+    /// the pure state machine; every other key is deliberately swallowed.
+    fn handle_devtools_key(&mut self, key: InputKey) {
+        let devtools_key = match key {
+            InputKey::ToggleDevTools => DevToolsKey::Toggle,
+            InputKey::Escape => DevToolsKey::Escape,
+            InputKey::Tab => DevToolsKey::Tab,
+            InputKey::Up => DevToolsKey::Up,
+            InputKey::Down => DevToolsKey::Down,
+            _ => DevToolsKey::Other,
+        };
+        let index = self.tabs.active_index();
+        let _ = self.devtools[index].process(devtools_key);
+        self.sync_chrome();
+    }
+
+    /// Applies one address-bar/page action. Returns `true` when the window
+    /// should exit (Escape), so the caller can stop the event loop.
+    fn apply_address_action(&mut self, action: InputAction) -> bool {
+        match action {
+            InputAction::None => self.sync_chrome(),
+            InputAction::Exit => return true,
+            InputAction::Reload => {
+                if let Err(error) = self.reload_active() {
+                    eprintln!("{error}");
+                }
+                self.sync_chrome();
+            }
+            InputAction::ToggleReader => {
+                if let Err(error) = self.toggle_reader_active() {
+                    eprintln!("{error}");
+                }
+                self.sync_chrome();
+            }
+            InputAction::Navigate(location) => {
+                if let Err(error) = self.go_to_location(&location) {
+                    eprintln!("{error}");
+                }
+                self.sync_chrome();
+            }
+            InputAction::NextTab => {
+                self.tabs.activate_next();
+                if let Err(error) = self.activate_tab() {
+                    eprintln!("{error}");
+                }
+                self.sync_chrome();
+            }
+            InputAction::SelectTab(number) => {
+                self.tabs.activate_number(number);
+                if let Err(error) = self.activate_tab() {
+                    eprintln!("{error}");
+                }
+                self.sync_chrome();
+            }
+            InputAction::OpenPalette => self.open_palette(),
+            InputAction::ClearBrowsingData => {
+                if let Err(error) = self.clear_and_save_settings() {
+                    eprintln!("{error}");
+                }
+                self.sync_chrome();
+            }
+            // Arrow keys only move the palette selection; in page mode they
+            // are deliberately ignored. Panel cycling is handled by DevTools.
+            InputAction::Up
+            | InputAction::Down
+            | InputAction::NextPanel
+            | InputAction::ToggleDevTools => {}
+        }
+        false
     }
 
     /// Renders the effective HTML for a tab — the reader transform when that
@@ -563,6 +694,10 @@ impl App {
     /// tab's current reader state.
     fn store_source(&mut self, index: usize, html: &str) -> Result<(), String> {
         self.originals[index] = Some(html.to_string());
+        // A new document invalidates the cached DevTools data and all panel
+        // state for this tab, so nothing carries over to the next page.
+        self.devtools_data[index] = None;
+        self.devtools[index].reset();
         self.render_source(index, html)
     }
 
@@ -779,6 +914,10 @@ impl App {
                 eprintln!("gudea-window: reflow of tab {} failed: {error}", index + 1);
                 self.pages[index] = None;
             }
+            // Cached media-query-dependent DevTools data must be rebuilt for
+            // the new viewport. Closing avoids showing a stale overlay.
+            self.devtools_data[index] = None;
+            self.devtools[index].reset();
         }
         if self.pages[active].is_none() {
             if let Err(error) = self.ensure_page(active) {
@@ -821,6 +960,8 @@ impl App {
                 let index = self.tabs.add_tab("about:welcome", PageSource::Welcome);
                 self.pages.push(None);
                 self.originals.push(None);
+                self.devtools.push(DevToolsState::new());
+                self.devtools_data.push(None);
                 self.tabs
                     .set_reader_active_at(index, self.settings.reader_mode_default);
                 self.activate_tab()?;
@@ -829,6 +970,8 @@ impl App {
                 if let Some(removed) = self.tabs.close_active() {
                     self.pages.remove(removed);
                     self.originals.remove(removed);
+                    self.devtools.remove(removed);
+                    self.devtools_data.remove(removed);
                     self.activate_tab()?;
                 }
             }
@@ -963,6 +1106,21 @@ mod tests {
         assert_eq!(map_code(KeyCode::ArrowUp, None, false), InputKey::Up);
         assert_eq!(map_code(KeyCode::ArrowDown, None, false), InputKey::Down);
         assert_eq!(map_code(KeyCode::ArrowLeft, None, false), InputKey::Other);
+    }
+
+    #[test]
+    fn f12_maps_to_the_devtools_toggle_intent() {
+        assert_eq!(
+            map_code(KeyCode::F12, None, false),
+            InputKey::ToggleDevTools
+        );
+        assert_eq!(map_code(KeyCode::F12, None, true), InputKey::ToggleDevTools);
+    }
+
+    #[test]
+    fn plain_tab_maps_to_next_panel_but_ctrl_tab_still_switches_tabs() {
+        assert_eq!(map_code(KeyCode::Tab, None, false), InputKey::Tab);
+        assert_eq!(map_code(KeyCode::Tab, None, true), InputKey::NextTab);
     }
 
     #[test]

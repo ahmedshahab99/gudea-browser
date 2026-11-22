@@ -74,9 +74,11 @@
 //!   `animation-*`, `transition`/`animation` shorthands) parsed into fixed,
 //!   `Copy` structured lists ([`TransitionList`], [`AnimationList`]) and
 //!   pure cubic-bezier timing math ([`crate::animation`]) — **Implemented and
-//!   tested**. There is deliberately **no animation clock, change detection,
-//!   interpolation or frame rendering** — those are **Planned** non-goals.
-//!   Style invalidation caching — **Planned**.
+//!   tested**. Deterministic interpolation of animated styles from an
+//!   injected clock ([`crate::interpolation`], [`crate::interpolate`],
+//!   [`crate::TransitionDriver`]) is **Implemented and tested**; change
+//!   detection, rAF integration, compositing, frame rendering and keyframes
+//!   beyond from/to remain non-goals. Style invalidation caching — **Planned**.
 
 use gudea_css::{GridLine, Stylesheet, TrackList};
 use gudea_dom::{Document, NodeId};
@@ -392,6 +394,10 @@ pub struct ComputedStyle {
     pub overflow_y: OverflowMode,
     pub color: Color,
     pub background_color: Color,
+    /// CSS `opacity` (`0.0`–`1.0`, initial `1`). Additive extension of the
+    /// frozen contract; consumed by animated-style interpolation. Layout and
+    /// painting do not otherwise use it in this milestone.
+    pub opacity: f32,
     // --- Flexbox (additive extension of the frozen contract) ---
     /// `flex-direction` (initial `row`).
     pub flex_direction: FlexDirection,
@@ -426,13 +432,15 @@ pub struct ComputedStyle {
     pub grid_row_start: GridLine,
     /// `grid-row-end` (initial `auto`).
     pub grid_row_end: GridLine,
-    // --- Transitions / animations (additive extension; data model only) ---
+    // --- Transitions / animations (additive extension) ---
     ///
-    /// Computed `transition-*` layers. **No clock or interpolation exists** —
-    /// see [`crate::animation`].
+    /// Computed `transition-*` layers. The timing data model lives in
+    /// [`crate::animation`]; an interpolated style is produced by
+    /// [`crate::interpolate`] / [`crate::TransitionDriver`].
     pub transitions: TransitionList,
-    /// Computed `animation-*` layers. **No clock or interpolation exists** —
-    /// see [`crate::animation`].
+    /// Computed `animation-*` layers. The timing data model lives in
+    /// [`crate::animation`]; interpolation is driven from from/to styles
+    /// (no keyframe source is modeled — see [`crate::interpolation`]).
     pub animations: AnimationList,
 }
 
@@ -483,6 +491,7 @@ impl Default for ComputedStyle {
             overflow_y: OverflowMode::Visible,
             color: Color::BLACK,
             background_color: Color::TRANSPARENT,
+            opacity: 1.0,
             flex_direction: FlexDirection::Row,
             flex_wrap: FlexWrap::NoWrap,
             justify_content: JustifyContent::FlexStart,

@@ -21,7 +21,10 @@
 //!   sources, nonces, hashes and `'unsafe-inline'`. Violations are returned as
 //!   data ([`csp::Violation`]).
 //! * [`capability`] — typed IPC capability tokens with origin scopes and
-//!   operation sets, plus a deny-by-default checker and one-way attenuation.
+//!   operation sets, plus a deny-by-default checker, one-way attenuation, and
+//!   a stricter exact-origin check for origin-secret data (credential reads
+//!   and writes use `CredentialRead` / `CredentialWrite` with
+//!   [`capability::CapabilityChecker::check_exact_origin`]).
 //! * [`site_isolation`] — site instances, process keys as data, browsing
 //!   context groups, a site-isolation decision table, and capability
 //!   carry-over checks. **No process is spawned or isolated.**
@@ -44,7 +47,8 @@
 //!   nonce/hash/inline matching, host/scheme/wildcard/port matching, and
 //!   structured violations.
 //! * Capability grant/revoke/check, exact and site scopes, deny-by-default
-//!   semantics with typed deny reasons, and subset-only attenuation.
+//!   semantics with typed deny reasons, subset-only attenuation, and the
+//!   exact-origin-only check used by password-manager capability gating.
 //! * Site-isolation decision table (cross-site, sensitive scheme, opaque and
 //!   same-site-origin rules), browsing context groups, deterministic process
 //!   **keys as strings**, and capability-transfer checks integrated with the

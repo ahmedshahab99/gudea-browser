@@ -38,8 +38,12 @@
 //!
 //! # Scope / honest limitations
 //!
-//! * No HSTS state, no HTTP/2 or HTTP/3, no proxy/CONNECT support, no custom
-//!   resolver, no cookie persistence and no cookie encryption.
+//! * No HSTS state, no HTTP/2 or HTTP/3, no proxy/CONNECT support, no cookie
+//!   persistence and no cookie encryption. A first-party
+//!   [`crate::dns::Resolver`] can be attached as an optional resolver hook
+//!   ([`FetchSession::with_resolver`]); with no hook the OS resolver via
+//!   `ToSocketAddrs` is used, exactly as before. The hook is not a DNS wire
+//!   protocol implementation.
 //! * `Vary` selects among stored variants using the request headers of each
 //!   hop ([`crate::cache::vary`]); `Vary: *` responses are never reused.
 //!   Shared-cache directives are parsed as data but this session remains a
@@ -56,7 +60,7 @@
 //!   connect/handshake failure; loopback is exempt.
 
 use std::io::{self, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
 
@@ -549,6 +553,16 @@ impl SessionClock {
 /// headers; the default transport uses TCP/rustls.
 pub type FetchTransport = dyn FnMut(&ParsedUrl, &Request) -> Result<Response, FetchError> + 'static;
 
+/// An optional first-party resolver hook for [`FetchSession`].
+///
+/// When attached, the network path asks the hook for IP addresses instead of
+/// calling `ToSocketAddrs`. It is never consulted when an injected
+/// [`FetchTransport`] is present, so hook tests need no sockets.
+///
+/// [`crate::dns::Resolver::into_fetch_hook`] adapts the first-party resolver
+/// facade into this type.
+pub type ResolveHook = dyn FnMut(&str) -> Result<Vec<IpAddr>, FetchError> + 'static;
+
 /// A stateful navigation session: a private HTTP cache plus an RFC 6265
 /// cookie jar, shared by all fetches made through this instance.
 ///
@@ -563,7 +577,9 @@ pub type FetchTransport = dyn FnMut(&ParsedUrl, &Request) -> Result<Response, Fe
 /// * an optional Privacy Shield [`RuleSet`], consulted before *every*
 ///   network hop (initial URL and redirects), plus the page host used for
 ///   third-party/domain rule options and a log of all decisions;
-/// * an optional [`CacheStore`] for explicit cache persistence.
+/// * an optional [`CacheStore`] for explicit cache persistence;
+/// * an optional [`ResolveHook`] that replaces OS name resolution on the
+///   network path (default: none, so behaviour is unchanged).
 pub struct FetchSession {
     cache: HttpCache,
     cookies: CookieJar,
@@ -571,6 +587,7 @@ pub struct FetchSession {
     clock: SessionClock,
     redirect_limit: usize,
     transport: Option<Box<FetchTransport>>,
+    resolver: Option<Box<ResolveHook>>,
     privacy: Option<RuleSet>,
     page_host: Option<String>,
     privacy_decisions: Vec<PrivacyDecision>,
@@ -587,6 +604,7 @@ impl std::fmt::Debug for FetchSession {
             .field("clock", &self.clock)
             .field("redirect_limit", &self.redirect_limit)
             .field("transport", &self.transport.as_ref().map(|_| "<injected>"))
+            .field("resolver", &self.resolver.as_ref().map(|_| "<injected>"))
             .field(
                 "privacy_rules",
                 &self.privacy.as_ref().map_or(0, RuleSet::len),
@@ -621,6 +639,7 @@ impl FetchSession {
             clock: SessionClock::System,
             redirect_limit: DEFAULT_REDIRECT_LIMIT,
             transport: None,
+            resolver: None,
             privacy: None,
             page_host: None,
             privacy_decisions: Vec::new(),
@@ -677,6 +696,50 @@ impl FetchSession {
     {
         self.transport = Some(Box::new(transport));
         self
+    }
+
+    // -----------------------------------------------------------------------
+    // Optional resolver hook
+    // -----------------------------------------------------------------------
+
+    /// Attach a first-party resolver hook. By default the session uses the OS
+    /// resolver (`ToSocketAddrs`); attaching a hook replaces that step on the
+    /// network transport path only. Cache hits and injected transports never
+    /// call the hook.
+    ///
+    /// [`crate::dns::Resolver::into_fetch_hook`] produces a suitable hook.
+    pub fn with_resolver<F>(mut self, resolver: F) -> Self
+    where
+        F: FnMut(&str) -> Result<Vec<IpAddr>, FetchError> + 'static,
+    {
+        self.resolver = Some(Box::new(resolver));
+        self
+    }
+
+    /// Replace this session's resolver hook.
+    pub fn set_resolver<F>(&mut self, resolver: F) -> &mut Self
+    where
+        F: FnMut(&str) -> Result<Vec<IpAddr>, FetchError> + 'static,
+    {
+        self.resolver = Some(Box::new(resolver));
+        self
+    }
+
+    /// Remove the resolver hook, restoring OS name resolution.
+    pub fn clear_resolver(&mut self) -> &mut Self {
+        self.resolver = None;
+        self
+    }
+
+    /// Whether a resolver hook is attached.
+    pub fn has_resolver(&self) -> bool {
+        self.resolver.is_some()
+    }
+
+    /// Resolve `host` through the attached hook, if any. `None` means no hook
+    /// is attached (the default path uses OS resolution).
+    pub fn resolve_host(&mut self, host: &str) -> Option<Result<Vec<IpAddr>, FetchError>> {
+        self.resolver.as_mut().map(|hook| hook(host))
     }
 
     /// The session's HTTP cache.
@@ -1022,7 +1085,13 @@ impl FetchSession {
     fn send(&mut self, url: &ParsedUrl, request: &Request) -> Result<Response, FetchError> {
         match self.transport.as_mut() {
             Some(transport) => transport(url, request),
-            None => send_request(url, request),
+            None => {
+                let resolved = match self.resolver.as_mut() {
+                    Some(hook) => Some(hook(&url.host)?),
+                    None => None,
+                };
+                send_request(url, request, resolved.as_deref())
+            }
         }
     }
 
@@ -1101,14 +1170,18 @@ pub fn fetch_url_in_session(
     session.fetch(url)
 }
 
-fn send_request(url: &ParsedUrl, request: &Request) -> Result<Response, FetchError> {
+fn send_request(
+    url: &ParsedUrl,
+    request: &Request,
+    resolved: Option<&[IpAddr]>,
+) -> Result<Response, FetchError> {
     let wire = request
         .to_bytes()
         .map_err(|e| FetchError::Http(e.to_string()))?;
     if url.scheme == "https" {
         let name = server_name(&url.host)?;
         let config = tls_config()?;
-        let socket = connect_tcp(url)?;
+        let socket = connect_tcp(url, resolved)?;
         let mut tls = StreamOwned::new(
             ClientConnection::new(config, name).map_err(|e| FetchError::Tls(e.to_string()))?,
             socket,
@@ -1116,14 +1189,20 @@ fn send_request(url: &ParsedUrl, request: &Request) -> Result<Response, FetchErr
         tls.write_all(&wire)?;
         read_response_from(&mut tls)
     } else {
-        let mut socket = connect_tcp(url)?;
+        let mut socket = connect_tcp(url, resolved)?;
         socket.write_all(&wire)?;
         read_response_from(&mut socket)
     }
 }
 
-fn connect_tcp(url: &ParsedUrl) -> Result<TcpStream, FetchError> {
-    let addrs: Vec<_> = (url.host.as_str(), url.port).to_socket_addrs()?.collect();
+fn connect_tcp(url: &ParsedUrl, resolved: Option<&[IpAddr]>) -> Result<TcpStream, FetchError> {
+    let addrs: Vec<SocketAddr> = match resolved {
+        Some(addresses) => addresses
+            .iter()
+            .map(|address| SocketAddr::new(*address, url.port))
+            .collect(),
+        None => (url.host.as_str(), url.port).to_socket_addrs()?.collect(),
+    };
     let mut last_error = None;
     for addr in addrs {
         match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {

@@ -120,6 +120,7 @@ repository cites no benchmark numbers; run `bench` yourself to obtain them.
     ├── gudea-platform/      # OS detection, sandbox plans (data only, no enforcement)
     ├── gudea-font/          # system font discovery, shaping and glyph masks
     ├── gudea-downloads/     # download state machine and resume bookkeeping
+    ├── gudea-sync/          # change journal, LWW reconciliation (data only)
     ├── gudea-extensions/    # permissioned extension manifest/registry model
     ├── gudea-devtools/      # DOM/style/layout/display-list inspectors + dashboards
     ├── gudea-ui/            # native window (winit + wgpu presentation only)
@@ -128,7 +129,7 @@ repository cites no benchmark numbers; run `bench` yourself to obtain them.
 ├── benchmarks/               # `gudea-bench`: live, measured stage timings
 ```
 
-Planned crates (not yet created): `gudea-sync`. See
+All planned crates from the original roadmap have now been created; remaining work is depth and conformance, not new crate scaffolding. See
 [documentation/roadmap.md](documentation/roadmap.md).
 
 ## Documentation

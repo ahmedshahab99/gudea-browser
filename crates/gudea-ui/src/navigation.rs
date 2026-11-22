@@ -32,6 +32,10 @@ pub enum InputKey {
     Down,
     /// Ctrl+Delete: run the settings "clear browsing data" action.
     ClearBrowsingData,
+    /// Tab without Ctrl: cycle DevTools panels (only routed when DevTools is open).
+    Tab,
+    /// F12: toggle the DevTools overlay.
+    ToggleDevTools,
     Other,
 }
 
@@ -56,6 +60,10 @@ pub enum InputAction {
     Down,
     /// Clear profile history/bookmarks (Ctrl+Delete).
     ClearBrowsingData,
+    /// Tab: cycle DevTools panels (handled by the overlay, not the address bar).
+    NextPanel,
+    /// F12: toggle the DevTools overlay.
+    ToggleDevTools,
 }
 
 /// The typed address buffer. Printable characters append, Backspace pops one
@@ -124,6 +132,8 @@ impl AddressInput {
             InputKey::Up => InputAction::Up,
             InputKey::Down => InputAction::Down,
             InputKey::ClearBrowsingData => InputAction::ClearBrowsingData,
+            InputKey::Tab => InputAction::NextPanel,
+            InputKey::ToggleDevTools => InputAction::ToggleDevTools,
             InputKey::Other => InputAction::None,
         }
     }
@@ -374,6 +384,18 @@ mod tests {
             source_for_location("https://a.test"),
             PageSource::Url("https://a.test".to_string())
         );
+    }
+
+    #[test]
+    fn devtools_keys_map_to_actions_without_touching_the_url_buffer() {
+        let mut input = AddressInput::new();
+        input.push_char('a');
+        assert_eq!(input.process(InputKey::Tab), InputAction::NextPanel);
+        assert_eq!(
+            input.process(InputKey::ToggleDevTools),
+            InputAction::ToggleDevTools
+        );
+        assert_eq!(input.buffer(), "a");
     }
 
     #[test]

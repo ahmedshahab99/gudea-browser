@@ -38,10 +38,10 @@
 //! - RegExp exotic objects with a first-party matcher (see [`crate::regexp`])
 //!   are **Implemented and tested**; RegExp literals and the `RegExp`
 //!   constructor produce them. `JSON` is implemented in [`crate::json`];
-//!   the remaining builtin prototypes (`Promise`/`Map`/`Set`, ...) are still
-//!   **Planned**.
+//!   the remaining builtin prototypes (`Map`/`Set`, ...) are still **Planned**;
+//!   `Promise` lives in [`crate::promise`].
 //! - **Planned** (never faked): BigInt, Symbol, full builtin prototypes
-//!   (`Object`/`Array`/`String`/`Number`/`Math`/`Promise`/`Map`/`Set`),
+//!   (`Object`/`Array`/`String`/`Number`/`Math`/`Map`/`Set`),
 //!   property attributes (writable/enumerable/configurable), Proxy, typed
 //!   arrays. A deterministic builtin subset lives in
 //!   [`crate::builtins`] and is resolved *by name* in

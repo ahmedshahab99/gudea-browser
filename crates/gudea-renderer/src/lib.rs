@@ -17,9 +17,10 @@
 //!    [`raster::Canvas`] with straight-alpha src-over blending, a clip stack
 //!    and group-opacity layers (offscreen compositing, so overlapping
 //!    content inside one layer is not double-blended).
-//! 3. [`image`] writes the canvas to disk: PPM (P6) minimum and PNG with a
-//!    hand-written stored-deflate zlib stream (CRC32 + Adler32, std only),
-//!    plus [`image::render_to_file`] for the future CLI.
+//! 3. [`image`] writes the canvas to disk: PPM (P6) minimum and PNG (RGBA,
+//!    filter 0) with deterministic zlib compression via `flate2` and a
+//!    std-only stored-deflate fallback (hand-written CRC32 + Adler32), plus
+//!    [`image::render_to_file`] for the future CLI.
 //!
 //! ## Coordinate system
 //!
@@ -81,9 +82,10 @@
 //! * Image decoding ([`image`]): format sniffing + PNG/JPEG/GIF/WebP decode
 //!   to straight RGBA8 via the approved `image` crate (decode-only features),
 //!   shared behind an `Arc`, plus a deterministic broken-image placeholder.
-//! * Image output ([`image`]): PPM (P6), PNG (RGBA, stored-deflate zlib
-//!   written by hand: CRC32 + Adler32), `render_to_file` dispatch by file
-//!   extension.
+//! * Image output ([`image`]): PPM (P6), PNG (RGBA, filter 0; deterministic
+//!   `flate2` compression with a std-only stored-deflate fallback, CRC32 +
+//!   Adler32), `render_to_file` dispatch by file extension, and a test-side
+//!   real PNG decoder that verifies round-trip pixel equality.
 //!
 //! **Partially implemented**:
 //! * `border-style` is unmodeled (the frozen style contract has no

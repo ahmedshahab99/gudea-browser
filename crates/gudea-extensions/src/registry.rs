@@ -19,8 +19,17 @@ use gudea_security::capability::{
     Capability, CapabilityChecker, CheckResult, DenyReason, Operation, OriginScope,
 };
 use gudea_security::origin::Origin;
+use gudea_sync::journal::{ChangeJournal, JournalEntryView};
 
 use crate::manifest::{Manifest, Permission};
+
+/// Namespace for the dedicated, read-only capability token granted for sync
+/// journal reads. It is disjoint from extension ids used for host access.
+const SYNC_CAPABILITY_ID_BASE: u64 = 1_000_000;
+
+/// Fixed internal origin used only for the sync-journal capability check.
+/// It is never a host permission and never reaches a network.
+const SYNC_JOURNAL_ORIGIN: &str = "https://sync.gudea.internal";
 
 /// Stable, monotonically assigned extension id (`ext-1`, `ext-2`, …).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -58,6 +67,8 @@ pub enum DenyCause {
         extension: ExtensionId,
         reason: DenyReason,
     },
+    /// The extension was not granted the `sync` permission.
+    SyncCapabilityNotGranted(ExtensionId),
 }
 
 impl fmt::Display for DenyCause {
@@ -71,6 +82,9 @@ impl fmt::Display for DenyCause {
             }
             DenyCause::CapabilityDenied { extension, reason } => {
                 write!(f, "{} capability check failed: {}", extension, reason)
+            }
+            DenyCause::SyncCapabilityNotGranted(extension) => {
+                write!(f, "{} was not granted the sync capability", extension)
             }
         }
     }
@@ -122,6 +136,46 @@ impl fmt::Display for RegistryError {
 
 impl std::error::Error for RegistryError {}
 
+/// Why a sync-journal read was refused. Deny is the default for every failure.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SyncAccessError {
+    UnknownExtension(ExtensionId),
+    Disabled(ExtensionId),
+    /// The `sync` permission was not granted at install time.
+    MissingSyncCapability(ExtensionId),
+    /// The existing capability checker refused the read.
+    CapabilityDenied(DenyReason),
+}
+
+impl SyncAccessError {
+    fn decision(&self, id: ExtensionId) -> Decision {
+        Decision::Deny(match self {
+            SyncAccessError::UnknownExtension(_) => DenyCause::UnknownExtension(id),
+            SyncAccessError::Disabled(_) => DenyCause::Disabled(id),
+            SyncAccessError::MissingSyncCapability(_) => DenyCause::SyncCapabilityNotGranted(id),
+            SyncAccessError::CapabilityDenied(reason) => DenyCause::CapabilityDenied {
+                extension: id,
+                reason: reason.clone(),
+            },
+        })
+    }
+}
+
+impl fmt::Display for SyncAccessError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SyncAccessError::UnknownExtension(id) => write!(f, "unknown extension {}", id),
+            SyncAccessError::Disabled(id) => write!(f, "extension {} is disabled", id),
+            SyncAccessError::MissingSyncCapability(id) => {
+                write!(f, "{} lacks the sync capability", id)
+            }
+            SyncAccessError::CapabilityDenied(reason) => write!(f, "capability denied: {}", reason),
+        }
+    }
+}
+
+impl std::error::Error for SyncAccessError {}
+
 /// What an audit entry records.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AuditAction {
@@ -139,6 +193,12 @@ pub enum AuditAction {
         operation: Operation,
         decision: Decision,
     },
+    /// A sync-journal read attempt, allowed or denied, with the number of
+    /// non-sensitive entries returned (always zero on denial).
+    SyncJournalAccess {
+        decision: Decision,
+        records: usize,
+    },
 }
 
 /// One append-only audit record with a stable sequence number.
@@ -154,9 +214,14 @@ impl AuditEntry {
         matches!(self.action, AuditAction::AccessCheck { .. })
     }
 
+    pub fn is_sync_journal_access(&self) -> bool {
+        matches!(self.action, AuditAction::SyncJournalAccess { .. })
+    }
+
     pub fn decision(&self) -> Option<&Decision> {
         match &self.action {
-            AuditAction::AccessCheck { decision, .. } => Some(decision),
+            AuditAction::AccessCheck { decision, .. }
+            | AuditAction::SyncJournalAccess { decision, .. } => Some(decision),
             _ => None,
         }
     }
@@ -171,6 +236,9 @@ pub struct InstalledExtension {
     pub granted_permissions: BTreeSet<Permission>,
     pub capability_id: u64,
     pub capability_scope: OriginScope,
+    /// Dedicated read-only capability token for the sync journal, present only
+    /// when the `sync` permission was granted.
+    pub sync_capability_id: Option<u64>,
 }
 
 impl InstalledExtension {
@@ -184,6 +252,10 @@ impl InstalledExtension {
 
     pub fn grants(&self, permission: Permission) -> bool {
         self.granted_permissions.contains(&permission)
+    }
+
+    pub fn grants_sync(&self) -> bool {
+        self.grants(Permission::SyncCapability)
     }
 }
 
@@ -218,6 +290,21 @@ impl ExtensionRegistry {
             format!("extension {} ({})", id, manifest.name),
         );
         self.capabilities.grant(token);
+        // The sync grant is a separate, read-only token so that a generic
+        // `storage` permission can never read the sync journal, and revoking
+        // one grant cannot affect the other.
+        let sync_capability_id = if permissions.contains(&Permission::SyncCapability) {
+            let sync_id = SYNC_CAPABILITY_ID_BASE + id.as_u64();
+            self.capabilities.grant(Capability::with_label(
+                sync_id,
+                OriginScope::Any,
+                &[Operation::StorageRead],
+                format!("extension {} sync-journal read", id),
+            ));
+            Some(sync_id)
+        } else {
+            None
+        };
         self.extensions.insert(
             id,
             InstalledExtension {
@@ -227,6 +314,7 @@ impl ExtensionRegistry {
                 granted_permissions: permissions,
                 capability_id: id.as_u64(),
                 capability_scope: scope,
+                sync_capability_id,
             },
         );
         let installed = &self.extensions[&id];
@@ -251,6 +339,9 @@ impl ExtensionRegistry {
             .remove(&id)
             .ok_or(RegistryError::UnknownExtension(id))?;
         self.capabilities.revoke(id.as_u64());
+        if let Some(sync_id) = extension.sync_capability_id {
+            self.capabilities.revoke(sync_id);
+        }
         self.record(
             Some(id),
             AuditAction::Uninstalled {
@@ -332,6 +423,76 @@ impl ExtensionRegistry {
         decision
     }
 
+    /// Whether this extension holds the dedicated read-only sync-journal grant.
+    pub fn grants_sync(&self, id: ExtensionId) -> bool {
+        self.extensions
+            .get(&id)
+            .map(|extension| extension.sync_capability_id.is_some())
+            .unwrap_or(false)
+    }
+
+    /// Reads the non-sensitive sync-journal projection for an authorized
+    /// extension.
+    ///
+    /// Deny by default. All three must hold: the extension exists and is
+    /// enabled; it was installed with the `sync` permission (which mints a
+    /// dedicated read-only capability token); and the existing
+    /// `CapabilityChecker` allows the `StorageRead` operation at the fixed
+    /// internal sync origin. A plain `storage` permission is **not** enough.
+    /// Every attempt, allowed or denied, is appended to the audit log as
+    /// `AuditAction::SyncJournalAccess`. Only [`JournalEntryView`]s are
+    /// returned — payload bytes and device ids are never exposed.
+    pub fn read_sync_journal(
+        &mut self,
+        id: ExtensionId,
+        journal: &ChangeJournal,
+    ) -> Result<Vec<JournalEntryView>, SyncAccessError> {
+        let result = self.check_sync_capability(id);
+        let (records, decision) = match &result {
+            Ok(()) => {
+                let origin = Origin::parse(SYNC_JOURNAL_ORIGIN)
+                    .expect("fixed internal sync origin must be valid");
+                let token = self.extensions[&id]
+                    .sync_capability_id
+                    .expect("presence checked above");
+                match self
+                    .capabilities
+                    .check(token, &origin, Operation::StorageRead)
+                {
+                    CheckResult::Allow => (journal.public_view(), Decision::Allow),
+                    CheckResult::Deny(reason) => (
+                        Vec::new(),
+                        SyncAccessError::CapabilityDenied(reason.clone()).decision(id),
+                    ),
+                }
+            }
+            Err(error) => (Vec::new(), error.decision(id)),
+        };
+        let records_count = records.len();
+        self.record(
+            Some(id),
+            AuditAction::SyncJournalAccess {
+                decision,
+                records: records_count,
+            },
+        );
+        result.map(|()| records)
+    }
+
+    fn check_sync_capability(&self, id: ExtensionId) -> Result<(), SyncAccessError> {
+        let extension = self
+            .extensions
+            .get(&id)
+            .ok_or(SyncAccessError::UnknownExtension(id))?;
+        if !extension.enabled {
+            return Err(SyncAccessError::Disabled(id));
+        }
+        if extension.sync_capability_id.is_none() {
+            return Err(SyncAccessError::MissingSyncCapability(id));
+        }
+        Ok(())
+    }
+
     fn decide(&self, id: ExtensionId, url: &str, operation: Operation) -> Decision {
         let extension = match self.extensions.get(&id) {
             Some(extension) => extension,
@@ -411,6 +572,7 @@ fn derive_scope(manifest: &Manifest) -> OriginScope {
 mod tests {
     use super::*;
     use crate::manifest::ManifestError;
+    use gudea_sync::journal::ManualClock;
 
     fn manifest(tail: &str) -> Manifest {
         let text = format!(
@@ -660,5 +822,156 @@ mod tests {
         assert!(matches!(bad, Err(ManifestError { .. })));
         let registry = ExtensionRegistry::new();
         assert!(registry.is_empty());
+    }
+
+    fn sample_journal() -> ChangeJournal {
+        let mut journal = ChangeJournal::new("device-secret", Box::new(ManualClock::new(123)));
+        journal
+            .record_at("secrets", "token", b"top-secret".to_vec(), 55)
+            .unwrap();
+        journal
+    }
+
+    fn sync_registry() -> (ExtensionRegistry, ExtensionId) {
+        let mut registry = ExtensionRegistry::new();
+        let id = registry.install(manifest(",\"permissions\":[\"sync\"]"));
+        (registry, id)
+    }
+
+    #[test]
+    fn sync_journal_read_is_denied_by_default() {
+        let mut registry = ExtensionRegistry::new();
+        let id = registry.install(manifest(""));
+        registry.enable(id).unwrap();
+        assert!(!registry.grants_sync(id));
+        assert_eq!(
+            registry.read_sync_journal(id, &sample_journal()),
+            Err(SyncAccessError::MissingSyncCapability(id))
+        );
+    }
+
+    #[test]
+    fn storage_permission_alone_does_not_grant_sync_read() {
+        let mut registry = ExtensionRegistry::new();
+        let id = registry.install(manifest(",\"permissions\":[\"storage\"]"));
+        registry.enable(id).unwrap();
+        assert!(registry.get(id).unwrap().grants(Permission::Storage));
+        assert!(!registry.grants_sync(id));
+        assert_eq!(
+            registry.read_sync_journal(id, &sample_journal()),
+            Err(SyncAccessError::MissingSyncCapability(id))
+        );
+    }
+
+    #[test]
+    fn sync_journal_read_allowed_when_permission_granted() {
+        let (mut registry, id) = sync_registry();
+        registry.enable(id).unwrap();
+        assert!(registry.grants_sync(id));
+        let view = registry.read_sync_journal(id, &sample_journal()).unwrap();
+        assert_eq!(view.len(), 1);
+        assert_eq!(view[0].id, 1);
+        assert_eq!(view[0].collection, "secrets");
+        assert_eq!(view[0].key, "token");
+        assert_eq!(view[0].timestamp, 55);
+        let rendered = format!("{:?}", view);
+        assert!(!rendered.contains("top-secret"));
+        assert!(!rendered.contains("device-secret"));
+    }
+
+    #[test]
+    fn sync_journal_read_denied_while_disabled() {
+        let (mut registry, id) = sync_registry();
+        assert_eq!(
+            registry.read_sync_journal(id, &sample_journal()),
+            Err(SyncAccessError::Disabled(id))
+        );
+    }
+
+    #[test]
+    fn unknown_extension_sync_read_is_denied() {
+        let mut registry = ExtensionRegistry::new();
+        let ghost = ExtensionId::from_u64(77);
+        assert_eq!(
+            registry.read_sync_journal(ghost, &sample_journal()),
+            Err(SyncAccessError::UnknownExtension(ghost))
+        );
+    }
+
+    #[test]
+    fn uninstall_revokes_the_sync_capability_token() {
+        let (mut registry, id) = sync_registry();
+        let sync_id = SYNC_CAPABILITY_ID_BASE + id.as_u64();
+        assert!(registry.capability_checker().get(sync_id).is_some());
+        registry.uninstall(id).unwrap();
+        assert!(registry.capability_checker().get(sync_id).is_none());
+        assert!(registry.capability_checker().is_empty());
+    }
+
+    #[test]
+    fn sync_capability_is_read_only() {
+        let (registry, id) = sync_registry();
+        let extension = registry.get(id).unwrap();
+        let operations = extension.granted_operations();
+        assert_eq!(operations.len(), 1);
+        assert!(operations.contains(&Operation::StorageRead));
+        assert!(!operations.contains(&Operation::StorageWrite));
+    }
+
+    #[test]
+    fn audit_records_every_sync_attempt() {
+        let (mut registry, id) = sync_registry();
+        assert!(registry.read_sync_journal(id, &sample_journal()).is_err());
+        registry.enable(id).unwrap();
+        assert!(registry.read_sync_journal(id, &sample_journal()).is_ok());
+        let sync_entries: Vec<&AuditEntry> = registry
+            .audit_log()
+            .iter()
+            .filter(|entry| entry.is_sync_journal_access())
+            .collect();
+        assert_eq!(sync_entries.len(), 2);
+        assert_eq!(
+            sync_entries
+                .iter()
+                .map(|entry| entry.sequence)
+                .collect::<Vec<_>>(),
+            vec![2, 4]
+        );
+        assert!(sync_entries[0].decision().unwrap().is_denied());
+        assert!(sync_entries[1].decision().unwrap().is_allowed());
+        match &sync_entries[1].action {
+            AuditAction::SyncJournalAccess { decision, records } => {
+                assert_eq!(*decision, Decision::Allow);
+                assert_eq!(*records, 1);
+            }
+            _ => panic!("expected sync journal audit action"),
+        }
+    }
+
+    #[test]
+    fn denied_sync_read_records_zero_entries_in_audit() {
+        let mut registry = ExtensionRegistry::new();
+        let id = registry.install(manifest(""));
+        registry.enable(id).unwrap();
+        assert!(registry.read_sync_journal(id, &sample_journal()).is_err());
+        let last = registry.audit_log().last().unwrap();
+        assert!(last.is_sync_journal_access());
+        match &last.action {
+            AuditAction::SyncJournalAccess { records, .. } => assert_eq!(*records, 0),
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn unknown_fields_cannot_grant_sync_access() {
+        let manifest = manifest(",\"sync\":true,\"sync_permissions\":[\"sync\"]");
+        assert!(manifest.has_unknown_field("sync"));
+        let mut registry = ExtensionRegistry::new();
+        let id = registry.install(manifest);
+        registry.enable(id).unwrap();
+        assert_eq!(
+            registry.read_sync_journal(id, &sample_journal()),
+            Err(SyncAccessError::MissingSyncCapability(id))
+        );
     }
 }

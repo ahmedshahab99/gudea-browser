@@ -7,6 +7,26 @@ number appears here without a live measurement behind it; see
 feature matrix and [documentation/benchmarks.md](documentation/benchmarks.md)
 for how measurements are produced.
 
+## Wave 14 (10 parallel squads)
+
+- Animation interpolation/easing with injected clock and animated layout
+  overrides; compressed PNG via `flate2` with stored fallback and an
+  independent decoder round-trip test.
+- CSS nesting/`&`, `:has()` AST, `@layer`/`@container` parsing (no evaluation).
+- Promise + host-driven FIFO microtask queue in the JS engine.
+- Threadless Web Workers with structured-clone messaging and pumped scheduling.
+- DNS hosts/cache/resolver facade with injected time and no DNS packets.
+- Credential store with ChaCha20-Poly1305 at rest and exact-origin capability
+  gating; no OS keychain.
+- F12 DevTools overlay with DOM/style/display-list/benchmark panels.
+- `gudea-sync` change journal with LWW/conflict reconciliation (encryption is
+  a trait only; no data leaves the process).
+- Conformance c87–c94; all wave-14 scenarios machine-verified.
+
+Verification: 3370 tests passed, 0 failed; conformance 94 files / 373
+scenarios / 371 verified / 1 allowlisted / 0 failing / 1 pending (dynamic
+`import()` non-goal); `cargo deny check` and `cargo audit` clean.
+
 ## Wave 13 (10 parallel squads + integration fixes)
 
 - Real font stack: system font discovery, rustybuzz shaping, skrifa outline

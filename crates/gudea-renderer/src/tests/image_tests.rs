@@ -1,13 +1,16 @@
 //! Image output tests: checksum vectors, PPM bytes, PNG chunk structure
 //! and a test-side re-parse of the stored-deflate IDAT payload (no decoder
-//! needed — the encoding is verified byte by byte).
+//! needed — the encoding is verified byte by byte). The independent decoder
+//! and round-trip tests live in `png_decode_tests`.
 
 use std::path::PathBuf;
 
 use gudea_engine::style::Color;
 
 use crate::display_list::DisplayCommand;
-use crate::image::{self, adler32, crc32, encode_png, encode_ppm, render_to_file};
+use crate::image::{
+    self, adler32, crc32, encode_png, encode_png_stored, encode_ppm, render_to_file,
+};
 use crate::raster::Canvas;
 use gudea_layout::Rect;
 
@@ -66,7 +69,7 @@ fn png_structure_and_stored_deflate_round_trip() {
     canvas.set_pixel(1, 0, rgba(0, 255, 0, 128));
     canvas.set_pixel(0, 1, rgb(0, 0, 255));
     canvas.set_pixel(1, 1, rgb(255, 255, 255));
-    let png = encode_png(&canvas).expect("encode png");
+    let png = encode_png_stored(&canvas).expect("encode stored png");
 
     // Signature.
     assert_eq!(&png[..8], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);

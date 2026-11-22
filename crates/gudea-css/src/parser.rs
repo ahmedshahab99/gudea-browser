@@ -14,13 +14,17 @@
 //! - Qualified rules (selector prelude + declaration block) —
 //!   **Implemented and tested**.
 //! - At-rules with prelude and optional block; `@media` / `@supports` /
-//!   `@container` blocks stored as nested rule lists; `@import` /
+//!   `@container` / `@layer` blocks stored as nested rule lists; `@import` /
 //!   `@charset` / `@namespace` stored with raw preludes —
 //!   **Implemented and tested**.
-//! - `@media` preludes parsed into [`crate::media::MediaQueryList`] and
-//!   `@supports` preludes into [`crate::supports::SupportsCondition`], with
-//!   recorded errors and recovery on malformed preludes —
-//!   **Implemented and tested**.
+//! - CSS Nesting: at-rules and style rules inside a declaration block are
+//!   kept as structured [`crate::stylesheet::NestedRule`]s instead of being
+//!   dropped — **Implemented and tested**.
+//! - `@media` preludes parsed into [`crate::media::MediaQueryList`],
+//!   `@supports` preludes into [`crate::supports::SupportsCondition`],
+//!   `@layer` preludes into [`crate::layer::LayerPrelude`] and `@container`
+//!   preludes into [`crate::container::ContainerCondition`], with recorded
+//!   errors and recovery on malformed preludes — **Implemented and tested**.
 //! - Declaration values starting with a math function parsed into
 //!   [`crate::math::MathExpr`] (additive; raw value still serialized) —
 //!   **Implemented and tested**.
@@ -35,24 +39,29 @@
 //! - Verbatim raw-text preservation of declaration values, at-rule
 //!   preludes and non-rule-list at-rule blocks (e.g. `@font-face`) —
 //!   **Implemented and tested**.
-//! - At-rules nested inside declaration blocks (CSS Nesting) are consumed
-//!   and **dropped with a recorded error** — **Partially implemented**
-//!   (they are not supported in this milestone and are never faked).
+//! - Nested style rules and at-rules inside declaration blocks are parsed
+//!   into a structured nested-rule list — **Implemented and tested**.
 //!
 //! NOT in this milestone (documented, not faked):
 //! - Selector matching, cascade, computed values, inheritance — **Planned**.
-//! - Media/supports condition evaluation (ASTs are parsed here, evaluated in
-//!   `gudea-engine`) and container condition parsing/evaluation — **Planned**.
+//! - Media/supports/container condition evaluation and cascade layer
+//!   priority (prelude ASTs and layer order are parsed here, not evaluated)
+//!   — **Planned**.
+//! - `@scope` — **Planned**.
 //! - `@keyframes` / animation semantics (`@keyframes` bodies are stored as
 //!   raw at-rule blocks only) — **Planned**.
 //! - Property value semantics of any kind (flex/grid/…) — values are
 //!   **Parsed as declarations only**.
 
+use crate::container::parse_container_condition;
 use crate::error::ParseError;
+use crate::layer::parse_layer_prelude;
 use crate::math::parse_math_expr_from_tokens;
 use crate::media::parse_media_query_list;
 use crate::selector::parse_selector_list_from_tokens;
-use crate::stylesheet::{AtRule, AtRuleBlock, Declaration, QualifiedRule, Rule, Stylesheet};
+use crate::stylesheet::{
+    AtRule, AtRuleBlock, Declaration, NestedRule, QualifiedRule, Rule, Stylesheet,
+};
 use crate::supports::parse_supports_condition;
 use crate::token::{SpannedToken, Token};
 use crate::tokenizer::Tokenizer;
@@ -181,10 +190,11 @@ impl<'a> Parser<'a> {
             }
         };
         let interior_end = close.unwrap_or(self.tokens.len());
-        let declarations = self.parse_declaration_list(open + 1, interior_end);
+        let (declarations, nested_rules) = self.parse_style_block(open + 1, interior_end);
         Some(QualifiedRule {
             selector_list,
             declarations,
+            nested_rules,
         })
     }
 
@@ -213,7 +223,7 @@ impl<'a> Parser<'a> {
                 Some(Token::LBrace) => {
                     prelude_end = self.pos;
                     let lower = name.to_ascii_lowercase();
-                    if matches!(lower.as_str(), "media" | "supports" | "container") {
+                    if matches!(lower.as_str(), "media" | "supports" | "container" | "layer") {
                         self.pos += 1; // consume `{`
                         let rules = self.parse_rule_list(false);
                         block = AtRuleBlock::Rules(rules);
@@ -261,22 +271,58 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
+        // `@layer` preludes are parsed differently for the statement form
+        // (`@layer a, b;`) and the block form (`@layer theme { … }`). The
+        // block kind was determined above, so pass it through here.
+        let layer = if name.eq_ignore_ascii_case("layer") {
+            let is_statement = matches!(block, AtRuleBlock::None);
+            match parse_layer_prelude(&self.tokens[prelude_start..prelude_end], is_statement) {
+                Ok(prelude) => Some(prelude),
+                Err(e) => {
+                    self.err(e.position, format!("invalid @layer prelude: {}", e.message));
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        // `@container` preludes are parsed into a structured condition AST;
+        // the raw prelude above is still used for exact serialization.
+        let container = if name.eq_ignore_ascii_case("container") {
+            match parse_container_condition(&self.tokens[prelude_start..prelude_end]) {
+                Ok(condition) => Some(condition),
+                Err(e) => {
+                    self.err(
+                        e.position,
+                        format!("invalid @container prelude: {}", e.message),
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
         Some(AtRule {
             name,
             prelude,
             media,
             supports,
+            layer,
+            container,
             block,
         })
     }
 
     // ---- declarations ------------------------------------------------
 
-    /// Parse the declarations of a block from the interior token range
-    /// `[start, end)`.
-    fn parse_declaration_list(&mut self, start: usize, end: usize) -> Vec<Declaration> {
-        // Parse in a sub-parser over just the interior tokens so that the
-        // block terminator cannot be confused with value content.
+    /// Parse the interior of a style block into declarations and nested
+    /// rules. Parsing happens in a sub-parser over just the interior tokens
+    /// so the block terminator cannot be confused with value content.
+    fn parse_style_block(
+        &mut self,
+        start: usize,
+        end: usize,
+    ) -> (Vec<Declaration>, Vec<NestedRule>) {
         let interior: Vec<SpannedToken> = self.tokens[start..end].to_vec();
         let mut sub = Parser {
             input: self.input,
@@ -284,7 +330,8 @@ impl<'a> Parser<'a> {
             pos: 0,
             errors: Vec::new(),
         };
-        let mut out = Vec::new();
+        let mut declarations = Vec::new();
+        let mut nested = Vec::new();
         loop {
             sub.skip_ws();
             match sub.peek() {
@@ -293,15 +340,21 @@ impl<'a> Parser<'a> {
                     sub.pos += 1;
                 }
                 Some(Token::AtKeyword(_)) => {
-                    sub.err_here(
-                        "at-rules inside declaration blocks are not supported in this \
-                         milestone; the at-rule is dropped",
-                    );
-                    let _ = sub.parse_at_rule();
+                    if let Some(at) = sub.parse_at_rule() {
+                        nested.push(NestedRule::At(at));
+                    }
                 }
                 _ => {
-                    if let Some(d) = sub.parse_declaration() {
-                        out.push(d);
+                    // A top-level `{` before a `;` means this is a nested
+                    // style rule; otherwise it is a declaration. The
+                    // serializer always emits `;` after a declaration that
+                    // precedes a nested rule, so accepted input round-trips.
+                    if sub.looks_like_nested_rule() {
+                        if let Some(rule) = sub.parse_qualified_rule(true) {
+                            nested.push(NestedRule::Style(rule));
+                        }
+                    } else if let Some(decl) = sub.parse_declaration() {
+                        declarations.push(decl);
                     }
                     if matches!(sub.peek(), Some(Token::Semicolon)) {
                         sub.pos += 1;
@@ -310,7 +363,42 @@ impl<'a> Parser<'a> {
             }
         }
         self.errors.append(&mut sub.errors);
-        out
+        (declarations, nested)
+    }
+
+    /// True when the next component values run into a `{` before a `;`,
+    /// which identifies a nested style rule rather than a declaration.
+    /// Balanced blocks inside a declaration value are skipped as one
+    /// component value, so custom properties such as `--x: {a: b};` are not
+    /// mistaken for rules.
+    fn looks_like_nested_rule(&self) -> bool {
+        // A custom property value may legally contain a balanced `{…}` block
+        // (e.g. `--x: {a: b};`), so it is always a declaration. Whitespace
+        // between the name and `:` is permitted, so skip it in the lookahead.
+        if let Some(Token::Ident(name)) = self.peek() {
+            if name.starts_with("--") {
+                let mut j = self.pos + 1;
+                while matches!(
+                    self.tokens.get(j).map(|t| &t.token),
+                    Some(Token::Whitespace)
+                ) {
+                    j += 1;
+                }
+                if matches!(self.tokens.get(j).map(|t| &t.token), Some(Token::Colon)) {
+                    return false;
+                }
+            }
+        }
+        let mut i = self.pos;
+        while i < self.tokens.len() {
+            match &self.tokens[i].token {
+                Token::Semicolon => return false,
+                Token::LBrace => return true,
+                Token::Whitespace => i += 1,
+                _ => i = skip_component(&self.tokens, i),
+            }
+        }
+        false
     }
 
     fn parse_declaration(&mut self) -> Option<Declaration> {
@@ -487,6 +575,36 @@ impl<'a> Parser<'a> {
         }
         self.input[self.tokens[from].start..self.tokens[to - 1].end].to_string()
     }
+}
+
+/// Advance `i` past one component value starting at `tokens[i]`.
+///
+/// Balanced blocks (`{…}`, `[…]`, `(…)` and functions) are consumed as a
+/// single component value; everything else is one token.
+fn skip_component(tokens: &[SpannedToken], i: usize) -> usize {
+    let is_open = matches!(
+        tokens[i].token,
+        Token::LBrace | Token::LBracket | Token::LParen | Token::Function(_)
+    );
+    if !is_open {
+        return i + 1;
+    }
+    let mut depth = 1usize;
+    let mut j = i + 1;
+    while j < tokens.len() {
+        match tokens[j].token {
+            Token::LBrace | Token::LBracket | Token::LParen | Token::Function(_) => depth += 1,
+            Token::RBrace | Token::RBracket | Token::RParen => {
+                depth -= 1;
+                if depth == 0 {
+                    return j + 1;
+                }
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    tokens.len()
 }
 
 /// True when a function name is one of the four supported math functions.
@@ -683,13 +801,46 @@ mod tests {
     }
 
     #[test]
-    fn at_rule_in_declaration_block_dropped_with_error() {
+    fn at_rule_in_declaration_block_becomes_nested_rule() {
         let r = parse("a { color: red; @media x { } margin: 0 }");
-        assert!(!r.errors.is_empty());
+        assert!(
+            r.errors.is_empty(),
+            "nesting should not record errors: {:?}",
+            r.errors
+        );
         match &r.stylesheet.rules[0] {
             Rule::Qualified(q) => {
                 let names: Vec<&str> = q.declarations.iter().map(|d| d.name.as_str()).collect();
                 assert_eq!(names, vec!["color", "margin"]);
+                assert_eq!(q.nested_rules.len(), 1);
+                match &q.nested_rules[0] {
+                    NestedRule::At(at) => assert_eq!(at.name, "media"),
+                    other => panic!("expected nested at-rule, got {:?}", other),
+                }
+            }
+            _ => panic!(),
+        }
+    }
+
+    #[test]
+    fn nested_style_rule_in_declaration_block() {
+        let r = parse("a { color: red; & .child { color: blue } }");
+        assert!(
+            r.errors.is_empty(),
+            "nesting should not record errors: {:?}",
+            r.errors
+        );
+        match &r.stylesheet.rules[0] {
+            Rule::Qualified(q) => {
+                assert_eq!(q.declarations.len(), 1);
+                assert_eq!(q.nested_rules.len(), 1);
+                match &q.nested_rules[0] {
+                    NestedRule::Style(inner) => {
+                        assert_eq!(inner.selector_list.to_css(), "& .child");
+                        assert_eq!(inner.declarations[0].value_raw, "blue");
+                    }
+                    other => panic!("expected nested style rule, got {:?}", other),
+                }
             }
             _ => panic!(),
         }

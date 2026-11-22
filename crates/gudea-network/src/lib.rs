@@ -47,6 +47,12 @@
 //!   Partially implemented (documented subset)** — see [`websocket`] for
 //!   explicit non-goals (no TLS wrapper, no compression extensions, no server
 //!   role; callers supply their own CSPRNG-backed key/mask sources).
+//! * [`dns`] — first-party resolver *facade*: a hosts-file parser, a TTL cache
+//!   with injected `SystemTime` and deterministic LRU eviction, and a resolver
+//!   combining hosts → cache → `ToSocketAddrs` with typed errors, timeout
+//!   metadata as data and a CNAME chain from a supplied table. **Status:
+//!   Implemented and tested** for the facade (no DNS wire protocol — see the
+//!   module for explicit non-goals).
 //!
 //! ## Coverage
 //!
@@ -108,6 +114,13 @@
 //!   with the matched rule and URL; [`fetch::FetchSession::check_privacy`]
 //!   and [`fetch::FetchSession::privacy_decisions`] expose verdicts as data.
 //!   Deterministic injected-transport tests prove no socket is touched.
+//! * Resolver facade ([`dns`]): hosts-file strings with IPv4/IPv6, comments,
+//!   aliases, case-insensitive lookups and canonical names; positive/negative
+//!   TTL entries with an injected clock; capacity-bounded LRU eviction that is
+//!   deterministic even with a pinned clock; hosts → cache → injected system
+//!   lookup precedence with typed errors. No test reads the OS hosts file,
+//!   the wall clock or the network. [`fetch::FetchSession`] accepts an optional
+//!   resolver hook; the default path is unchanged.
 //!
 //! ### Documented simplifications (honest scope)
 //!
@@ -141,8 +154,11 @@
 //! ### Planned (not implemented — never faked)
 //!
 //! * **HTTP/3 (QUIC)**.
-//! * **DNS resolution** (custom resolver; today name resolution uses the
-//!   operating system via `std::net::ToSocketAddrs`).
+//! * **DNS wire protocols** (DNS-over-UDP/TCP, DNS-over-TLS/HTTPS, EDNS(0),
+//!   DNSSEC, real CNAME lookup). The [`dns`] facade is implemented and tested:
+//!   it parses hosts files, caches answers and delegates the final lookup to
+//!   `std::net::ToSocketAddrs` (or an injected test double), but sends no DNS
+//!   packets and reads no CNAME records from the network.
 //! * **Proxy support** (CONNECT tunnels, `Proxy-*`) and the `public` cache
 //!   directive. `Vary` variants, shared-cache directives as data (`s-maxage`,
 //!   `private`, `no-transform`, `must-understand`), opt-in heuristic freshness
@@ -163,6 +179,7 @@
 pub mod cache;
 pub mod connection;
 pub mod cookies;
+pub mod dns;
 pub mod fetch;
 pub mod h2;
 pub mod http;

@@ -2,9 +2,12 @@
 //!
 //! GUDEA's storage subsystem: a crash-safe on-disk key-value engine and the
 //! profile stores built on it (history, bookmarks, downloads), plus a
-//! memory-only engine for Private Browsing / Privacy Capsules. Everything is
-//! **first-party Rust using `std` only** — no third-party dependencies and no
-//! `unsafe` code (enforced with `#![forbid(unsafe_code)]`).
+//! memory-only engine for Private Browsing / Privacy Capsules, plus an
+//! encrypted password-manager store ([`credentials`]). Storage logic is
+//! **first-party Rust with `#![forbid(unsafe_code)]`**; the only third-party
+//! crates are the two approved RustCrypto infrastructure dependencies used by
+//! [`credentials`] (`chacha20poly1305`, `sha2`; see `documentation/dependencies.md`
+//! §3). All other modules remain `std`-only.
 //!
 //! See `documentation/status.md` for the authoritative workspace status;
 //! labels below follow its vocabulary (*Implemented and tested* /
@@ -47,6 +50,13 @@
 //!   byte quota, versioned persistence of `local`, memory-only `session`.
 //!   **Status: Implemented and tested.** (The browser-side JavaScript binding
 //!   is **Planned** and not part of this crate.)
+//! * [`credentials`] — password-manager store with real ChaCha20-Poly1305
+//!   authenticated encryption at rest, caller-supplied 32-byte key and
+//!   per-record nonce, AAD binding origin+username, typed tamper rejection,
+//!   deny-by-default origin-exact capability gating, and key providers
+//!   ([`credentials::InMemoryKey`] for tests, [`credentials::FileKey`] for a
+//!   32-byte file with strict Unix permissions). **Status: Implemented and
+//!   tested.** **No OS keychain is used** (integration is **Planned**).
 //!
 //! ## Coverage
 //!
@@ -87,8 +97,11 @@
 //!   explicit).
 //! * Concurrent access from multiple threads/processes (today: one owner at
 //!   a time; no file locking).
-//! * Encryption / tamper detection at rest (the checksum detects torn
-//!   writes and corruption, not malice).
+//! * **OS keychain / credential vault integration for [`credentials`]** —
+//!   today keys come from a caller-supplied buffer or a raw 32-byte file
+//!   ([`credentials::FileKey`]); no OS keystore is contacted. This is
+//!   **Planned**, not implemented.
+//! * Secure memory wiping / auto-lock for [`credentials`] keys and plaintext.
 //! * Full Unicode case folding for search (today: `to_lowercase`).
 //! * Resume of interrupted downloads.
 //! * Privacy Capsule wiring: this crate provides the memory engine and the
@@ -115,6 +128,7 @@
 pub mod bookmarks;
 pub mod checksum;
 pub mod codec;
+pub mod credentials;
 pub mod download_records;
 pub mod downloads;
 pub mod history;
@@ -124,6 +138,10 @@ pub mod versioned;
 pub mod webstorage;
 
 pub use bookmarks::{Bookmarks, Node, NodeKind};
+pub use credentials::{
+    Credential, CredentialError, CredentialStore, FileKey, InMemoryKey, KeyProvider,
+    KeyProviderError, CREDENTIAL_FORMAT_VERSION, KEY_LEN, NONCE_LEN, TAG_LEN,
+};
 pub use download_records::{
     decode_record, encode_record, DownloadPhase, DownloadRecordError, DownloadRecords,
     VersionedDownloadRecord, DOWNLOAD_RECORD_VERSION,

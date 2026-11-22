@@ -149,7 +149,7 @@ fn selector_ast_shape() {
 
 #[test]
 fn unknown_selectors_drop_the_rule() {
-    let r = parse_stylesheet("a { color: red }\nb:has(c) { color: blue }\n");
+    let r = parse_stylesheet("a { color: red }\nb:nth-last-child(c) { color: blue }\n");
     assert_eq!(r.stylesheet.rules.len(), 1);
     assert!(!r.errors.is_empty());
 }

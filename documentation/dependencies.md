@@ -64,6 +64,18 @@ crates from §3. Nothing from the absolute deny list (§4) is present.
 from 1.74 to 1.88. Only the first frame of animated images is used; no
 colour-management or gamma-correct blending is claimed.
 
+### Adoption record: compression and credential encryption
+
+| Crate | Version | Role / justification |
+| --- | --- | --- |
+| `flate2 1.1.11` | pure-Rust `rust_backend` only | PNG zlib/DEFLATE compression; the original hand-written stored-DEFLATE writer remains as a fallback and is still tested |
+| `chacha20poly1305 0.11.0` | `alloc` only, `getrandom` OFF | Authenticated encryption for the credential store; key and nonce are supplied by the caller (no hidden RNG) |
+| `sha2 0.10.9` | `std` | AAD derivation binding origin+username to each encrypted credential |
+
+None of these are browser engines or web-content parsers. `gudea-sync` uses no
+crypto dependency: its `Encryptor` is a trait with an explicitly insecure
+plaintext test implementation, and no data leaves the process.
+
 ### Adoption record: font parsing and shaping
 
 | Crate | Version | Justification |

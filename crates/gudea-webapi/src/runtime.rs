@@ -251,6 +251,10 @@ pub(crate) struct Host {
     /// One cached `URLSearchParams` JS object per `URL` token, so repeated
     /// `url.searchParams` reads are reference-identical (as in the DOM).
     pub(crate) search_params_values: RefCell<HashMap<u64, Value>>,
+    /// The `window` object installed in this host, so host globals added after
+    /// construction (for example the Web Worker `Worker` constructor) can be
+    /// mirrored onto it (see [`Runtime::install_host_value`]).
+    window_value: RefCell<Value>,
 }
 
 pub(crate) type HostRef = Rc<Host>;
@@ -285,6 +289,7 @@ impl Host {
             param_states: RefCell::new(HashMap::new()),
             blob_states: RefCell::new(HashMap::new()),
             search_params_values: RefCell::new(HashMap::new()),
+            window_value: RefCell::new(Value::Undefined),
         })
     }
 
@@ -1768,6 +1773,7 @@ fn document_value(host: &HostRef) -> HostGlobals {
         set_data(&mut guard, "structuredClone", structured_clone.clone());
         set_data(&mut guard, "window", Value::Object(window.clone()));
     }
+    *host.window_value.borrow_mut() = Value::Object(window.clone());
 
     {
         let mut guard = obj.borrow_mut();
@@ -2020,6 +2026,27 @@ impl Runtime {
     pub fn serialized_document(&self) -> String {
         let doc = self.host.doc.borrow();
         doc.serialize(doc.root())
+    }
+
+    /// Install (or replace) one host binding after construction, mirroring it
+    /// onto `window`. Used by embedding modules such as the deterministic Web
+    /// Worker model to inject their constructors/scheduler into a Runtime.
+    pub(crate) fn install_host_value(&mut self, name: &str, value: Value) {
+        self.interp.install_host(name, value.clone());
+        let window = self.host.window_value.borrow().clone();
+        if let Value::Object(o) = window {
+            set_data(&mut o.borrow_mut(), name, value);
+        }
+    }
+
+    /// Read a global binding from this runtime's environment. Returns `None`
+    /// for an unbound name or a binding in the temporal dead zone. This is how
+    /// the worker model observes the `onmessage = fn` assignment made by a
+    /// worker script.
+    pub(crate) fn global_binding(&self, name: &str) -> Option<Value> {
+        gudea_javascript::env::Env::try_get(&self.interp.global_env(), name)
+            .ok()
+            .flatten()
     }
 
     /// Parse and evaluate a classic script in this runtime's interpreter.

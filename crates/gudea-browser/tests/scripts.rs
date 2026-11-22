@@ -195,7 +195,10 @@ fn script_changes_text_and_attributes_in_the_rendered_png_and_dom() {
     let out = dir.join("scripted.png");
     gudea_renderer::write_png(&page.canvas, &out).expect("write png");
     let bytes = fs::read(&out).expect("read png");
-    assert!(bytes.len() > 1024);
+    // PNG now uses compressed DEFLATE by default, so a small file is valid;
+    // verify the signature and parsed dimensions instead of a byte-count floor.
+    assert!(bytes.starts_with(&[137, b'P', b'N', b'G', 13, 10, 26, 10]));
+    assert!(bytes.len() > 64, "PNG needs at least signature+IHDR+IEND");
     let (width, height) = png_dimensions(&bytes);
     assert_eq!(width, 640);
     assert_eq!(height, page.canvas.height() as u32);

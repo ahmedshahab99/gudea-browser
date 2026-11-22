@@ -1,6 +1,7 @@
 //! Integration tests for the documented functional-selector subset:
-//! `:is()`, `:where()`, `:not()`, `:nth-child(an+b)` and `:nth-of-type()`
-//! using the existing selector AST, specificity rules and serialization.
+//! `:is()`, `:where()`, `:not()`, `:has()`, `:nth-child(an+b)` and
+//! `:nth-of-type()` using the existing selector AST, specificity rules and
+//! serialization.
 
 use gudea_css::{parse_selectors, parse_stylesheet, PseudoClass, Rule, SimpleSelector};
 
@@ -159,7 +160,6 @@ fn functional_selectors_in_compounds_and_combinators() {
 #[test]
 fn unsupported_functional_selectors_are_rejected() {
     for src in [
-        ":has(.a)",
         ":nth-last-child(2)",
         ":nth-last-of-type(2)",
         ":lang(en)",
@@ -218,8 +218,9 @@ fn functional_pseudo_classes_are_not_pseudo_elements() {
 
 #[test]
 fn malformed_functional_selectors_drop_the_rule() {
-    let parsed =
-        parse_stylesheet("a { color: red }\nb:has(c) { color: blue }\n:is() { color: green }");
+    let parsed = parse_stylesheet(
+        "a { color: red }\nb:nth-last-child(c) { color: blue }\n:is() { color: green }",
+    );
     assert_eq!(parsed.stylesheet.rules.len(), 1);
     assert!(!parsed.errors.is_empty());
     match &parsed.stylesheet.rules[0] {

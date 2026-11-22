@@ -1,18 +1,21 @@
 //! # gudea-devtools
 //!
-//! Data model for a future GUDEA DevTools panel. Every inspector is a real,
-//! read-only view over an engine object; no value is fabricated and nothing is
-//! re-parsed or re-measured here.
+//! Data model and keyboard-toggled overlay for GUDEA DevTools. Every inspector
+//! is a real, read-only view over an engine object; no value is fabricated.
 //!
 //! * [`dom_inspector`] — bounded, serializable DOM tree views.
 //! * [`style_inspector`] — key/value rows over a computed style.
 //! * [`layout_inspector`] — bounded walk of a layout box tree.
 //! * [`display_list_inspector`] — counts/details of display commands.
 //! * [`performance`] — std-only reader for `gudea-bench --json` output.
+//! * [`overlay`] — pure key state machine and standalone overlay HTML.
 //!
-//! This crate is std-only and `#![forbid(unsafe_code)]`. It is a **data model
-//! only**: there is no UI panel, no live debugging protocol and no heap
-//! profiler (all explicitly out of scope).
+//! This crate is std-only and `#![forbid(unsafe_code)]`. It provides the
+//! DevTools **data model plus an engine-rendered overlay**: [`overlay`]
+//! generates a compact standalone HTML document and owns the keyboard state
+//! machine. There is no live debugging protocol, no mouse inspection and no
+//! heap profiler (all explicitly out of scope). The bundled benchmark report
+//! is a clearly labelled synthetic UI fixture, not a performance claim.
 
 #![forbid(unsafe_code)]
 
@@ -21,8 +24,15 @@ mod format;
 pub mod display_list_inspector;
 pub mod dom_inspector;
 pub mod layout_inspector;
+pub mod overlay;
 pub mod performance;
 pub mod style_inspector;
+
+pub use overlay::{
+    bundled_benchmark_json, data_from_source, default_node_index, escape_html, flatten_dom,
+    overlay_html, DevToolsAction, DevToolsData, DevToolsKey, DevToolsPanel, DevToolsState,
+    FlatNode, BUNDLED_BENCHMARK_JSON,
+};
 
 use gudea_benchmarks::json::Json;
 use gudea_dom::Document;

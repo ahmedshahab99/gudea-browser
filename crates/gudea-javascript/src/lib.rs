@@ -105,9 +105,16 @@
 //!   **reference cycles leak memory** until the GC milestone (e.g. a
 //!   closure capturing an environment that holds the closure). This is
 //!   stated plainly in [`value`] and [`env`]; no GC is claimed anywhere.
-//! - **Generators/`yield`, async/`await`, `for await`, Promises** —
-//!   **Planned** (parse-only today; evaluating them raises a non-catchable
-//!   engine error — never faked).
+//! - **Promises + microtask queue** ([`promise`]) — **Implemented and tested**:
+//!   `Promise` with `resolve`/`reject`/`all`/`race`/`allSettled`/`any`, the
+//!   `then`/`catch`/`finally` prototype methods, thenable assimilation,
+//!   once-only settle, self-resolution `TypeError`, and a **host-driven** FIFO
+//!   microtask queue ([`queue_microtask`], [`drain_microtasks`]) that is never
+//!   drained implicitly by [`eval_program`]. Non-goals: `async`/`await` syntax,
+//!   real I/O/timers, unhandled-rejection reporting.
+//! - **Generators/`yield`, async/`await`, `for await`** — **Planned**
+//!   (parse-only today; evaluating them raises a non-catchable engine error —
+//!   never faked).
 //! - **Module evaluation/resolution/loading** — **Implemented and tested**
 //!   ([`module`]): host-driven linking/evaluation with live bindings,
 //!   re-export forwarding, deterministic cycle detection, module scope
@@ -129,10 +136,10 @@
 //!   [`json`] supplies first-party `JSON.parse`/`JSON.stringify` (full JSON
 //!   grammar with unicode escapes/surrogate pairs, duplicate keys last-wins,
 //!   replacer function/array, indentation, and a typed `RangeError` for
-//!   cycles). The rest (`Map`/`Set`/`Promise`/`globalThis`, boxed
+//!   cycles). The rest (`Map`/`Set`/`globalThis`, boxed
 //!   `new Number(...)`, `Math.random`, `toJSON`, full property attributes) is
 //!   **Planned**. BigInt — **Planned** (literals error at runtime). `with` and
-//!   direct `eval` — **Planned**.
+//!   direct `eval` — **Planned**. `Promise` is implemented in [`promise`].
 //! - **RegExp** ([`regexp`], this milestone): a first-party backtracking
 //!   matcher. Regex literals and the `RegExp` constructor produce first-class
 //!   objects with `test`/`exec`, `source`/`flags`, flag accessors and mutable
@@ -173,6 +180,7 @@ pub mod interp;
 pub mod json;
 pub mod module;
 pub mod parser;
+pub mod promise;
 pub mod regexp;
 pub mod span;
 pub mod token;
@@ -185,6 +193,7 @@ pub use crate::module::{
     eval_module, eval_module_with_hosts, eval_modules, ModuleGraph, ModuleNamespace,
 };
 pub use crate::parser::{parse_module, parse_script};
+pub use crate::promise::{clear_microtasks, drain_microtasks, queue_microtask};
 pub use crate::span::Span;
 pub use crate::value::Value;
 

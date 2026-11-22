@@ -61,6 +61,13 @@
 //!   `TextEncoder` / `TextDecoder` (with `fatal` and `ignoreBOM`), a `Blob`
 //!   data model and `structuredClone` (deep copy with cycle support). See
 //!   [`platform`] in the source for the exact divergences.
+//! - **Deterministic Web Workers data model** ([`workers`]): a `Worker`
+//!   constructor injected into a [`Runtime`] by a [`WorkerScheduler`],
+//!   `postMessage` structured-cloning across the boundary, FIFO pumping via
+//!   [`WorkerScheduler::pump_worker`], worker-side `postMessage`/`self`/
+//!   `onmessage`/`close`/separate `console`, owner-side `terminate()` and a
+//!   `terminated` data flag, registered script specifiers, and bounded queues
+//!   and script steps.
 //!
 //! ## Non-goals (honest limitations)
 //!
@@ -102,6 +109,17 @@
 //!   event object, matching the DOM.
 //! - Reference cycles between host objects and listener closures are not
 //!   collected (the engine's GC milestone is Planned).
+//! - **Web Workers:** no OS threads, no real concurrency, no event loop, no
+//!   wall-clock or automatic scheduling — workers only run when the embedder
+//!   calls `pump_worker`. There are no module workers (`type: "module"`), no
+//!   `importScripts`, no `MessagePort`/`MessageChannel`, no transferables or
+//!   shared memory, and no `ErrorEvent`. The worker script is re-evaluated in a
+//!   fresh Runtime on each pump, so top-level JS state does not persist; the
+//!   "script step" bound is a *static* AST-statement count (plus one step per
+//!   message) and cannot preempt a tight loop inside a single handler because
+//!   the interpreter exposes no mid-execution interruption API. Worker code
+//!   runs in a fresh webapi `Runtime`, so the ordinary host globals exist there
+//!   too; only the worker globals listed in [`workers`] are worker-specific.
 //! - **Platform APIs:** no relative-URL base resolution, no WHATWG path/IDNA
 //!   normalization, no `Uint8Array`/typed arrays (`encode()` returns a plain
 //!   Array), no streams, no `File`/`FileReader`, no Promises/async. In
@@ -115,7 +133,11 @@
 
 mod platform;
 mod runtime;
+pub mod workers;
 
 pub use runtime::{
     Runtime, StorageHandle, WebApiError, DEFAULT_DOCUMENT_URL, DEFAULT_STORAGE_QUOTA,
+};
+pub use workers::{
+    PumpResult, WorkerError, WorkerLimits, WorkerScheduler, DEFAULT_MAX_QUEUE, DEFAULT_MAX_STEPS,
 };

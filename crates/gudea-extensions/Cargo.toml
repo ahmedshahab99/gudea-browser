@@ -8,3 +8,4 @@ rust-version.workspace = true
 
 [dependencies]
 gudea-security = { path = "../gudea-security" }
+gudea-sync = { path = "../gudea-sync" }

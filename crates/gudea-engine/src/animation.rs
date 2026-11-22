@@ -1,6 +1,6 @@
 //! Data model and pure timing math for CSS transitions/animations.
 //!
-//! # Scope (data model only — no clock, no interpolation)
+//! # Scope (data model + timing math)
 //!
 //! This module stores the *specified/computed* transition and animation
 //! property lists in [`crate::style::ComputedStyle`]. It parses
@@ -9,13 +9,12 @@
 //! `animation-timing-function`, `animation-delay`, and the `transition` /
 //! `animation` shorthands into fixed-capacity, `Copy` structured values.
 //!
-//! There is **no animation clock, no style change detection, no property
-//! interpolation and no rendering of animated frames** in this milestone.
-//! Those are explicitly out of scope (non-goals). What *is* provided is the
-//! real timing math: [`TransitionSpec::progress_at`] and
+//! The real timing math lives here: [`TransitionSpec::progress_at`] and
 //! [`AnimationSpec::progress_at`] deterministically map elapsed time to an
-//! eased progress value in `0..=1`, so future animation work has honest
-//! numbers to interpolate with.
+//! eased progress value in `0..=1`. That progress now drives actual style
+//! interpolation in [`crate::interpolation`] (clock, [`crate::interpolate`],
+//! [`crate::TransitionDriver`]). Style-change detection, rAF integration, a
+//! compositor and keyframes beyond a single from/to pair remain non-goals.
 //!
 //! # Supported timing functions
 //!

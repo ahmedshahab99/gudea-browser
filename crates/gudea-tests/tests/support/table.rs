@@ -12,14 +12,23 @@
 #![forbid(unsafe_code)]
 
 use gudea_css::media::parse_media_query_list_from_str;
-use gudea_css::{parse_stylesheet, AtRuleBlock, Rule as CssRule};
+use gudea_css::{
+    parse_layer_prelude_from_str, parse_selectors, parse_stylesheet, AtRuleBlock, LayerPrelude,
+    Rule as CssRule, SelectorList, SimpleSelector,
+};
 use std::collections::HashMap;
+use std::net::IpAddr;
+use std::time::{Duration, SystemTime};
 
 use gudea_dom::{Document, FormData, NodeData};
+use gudea_engine::animation::{CssName, TimingFunction, TransitionSpec};
+use gudea_engine::interpolation::{
+    interpolate, is_animatable_property, AnimationClock, TransitionDriver,
+};
 use gudea_engine::media::matches_media_query_list;
 use gudea_engine::style::StyleEngine;
 use gudea_engine::style::{
-    AlignItems, ComputedStyle, DisplayMode, FlexDirection, FlexWrap, Float, JustifyContent,
+    AlignItems, Color, ComputedStyle, DisplayMode, FlexDirection, FlexWrap, Float, JustifyContent,
     SizeValue,
 };
 use gudea_engine::Viewport;
@@ -27,10 +36,17 @@ use gudea_font::{generic_preferences, FontBook};
 use gudea_html::parse as parse_html;
 use gudea_javascript::ast::{ExportDecl, Ident, ImportSpecifier, ModuleName, Stmt};
 use gudea_javascript::module::ModuleGraph;
-use gudea_javascript::{eval_program, parse_module, ProgramKind};
+use gudea_javascript::value::Value;
+use gudea_javascript::{
+    clear_microtasks, drain_microtasks, eval_program, parse_module, ProgramKind,
+};
 use gudea_layout::{layout_document, FixedWidthMeasurer, StyleMap, TextMeasurer};
 use gudea_network::cache::store::StoredResponse;
 use gudea_network::cache::{current_age, freshness_lifetime, lookup, parse_cache_control};
+use gudea_network::dns::{
+    DnsCache, DnsCacheStatus, HostsFile, NegativeReason, ResolveError, ResolveSource, Resolver,
+    SystemResolveError,
+};
 use gudea_network::fetch::{choose_initial_url, is_redirect, next_redirect, parse_url};
 use gudea_network::http::Response;
 use gudea_network::https_first::{self, Attempt, HttpsFirstMode};
@@ -39,6 +55,8 @@ use gudea_network::websocket::{
     FixedMask, Frame, MaskPolicy, OpCode,
 };
 use gudea_privacy::{Request, ResourceType, RuleSet};
+use gudea_renderer::image::{decode_image, encode_png_compressed, encode_png_stored};
+use gudea_renderer::Canvas;
 use gudea_security::capability::{
     Capability, CapabilityChecker, CheckResult, DenyReason, Operation, OriginScope,
 };
@@ -50,6 +68,8 @@ use gudea_security::origin::{registrable_domain, same_origin, same_site, site_ke
 use gudea_security::{OpaqueReason, SiteInstance, SiteIsolationPolicy};
 use gudea_storage::downloads::Downloads;
 use gudea_storage::webstorage::{StorageArea, WebStorage};
+use gudea_sync::{reconcile, ChangeRecord, ConflictPolicy};
+use gudea_webapi::workers::{WorkerError, WorkerLimits, WorkerScheduler};
 use gudea_webapi::Runtime as WebRuntime;
 
 use super::allowlist::Allowlist;
@@ -95,6 +115,22 @@ pub enum ScenarioKind {
     SiteIsolation,
     /// Text measurement and font-size/weight decisions.
     TextFont,
+    /// Animation easing / style interpolation (c87).
+    Animation,
+    /// PNG encode → decode round-trip and compression (c88).
+    Png,
+    /// CSS `@layer` / nesting AST decisions (c89).
+    CssLayer,
+    /// Promise/microtask FIFO ordering (c90).
+    Microtask,
+    /// Worker message scheduling (c91).
+    Worker,
+    /// DNS hosts-file / cache decisions (c92).
+    Dns,
+    /// Credential capability decisions (c93).
+    Credential,
+    /// Sync merge outcomes (c94).
+    SyncMerge,
 }
 
 impl ScenarioKind {
@@ -126,6 +162,18 @@ impl ScenarioKind {
                 Some(ScenarioKind::SiteIsolation)
             }
             "text-font" | "text-font-selection" | "text-measure" => Some(ScenarioKind::TextFont),
+            "animation" | "animation-easing" | "interpolation" => Some(ScenarioKind::Animation),
+            "png" | "png-compression" | "png-roundtrip" => Some(ScenarioKind::Png),
+            "css-layer" | "layer" | "css-nesting" | "css-layer-nesting" => {
+                Some(ScenarioKind::CssLayer)
+            }
+            "microtask" | "promise" | "promise-microtask" => Some(ScenarioKind::Microtask),
+            "worker" | "worker-message" | "worker-scheduling" => Some(ScenarioKind::Worker),
+            "dns" | "dns-hosts" | "dns-cache" => Some(ScenarioKind::Dns),
+            "credential" | "credential-capability" | "credentials" => {
+                Some(ScenarioKind::Credential)
+            }
+            "sync" | "sync-merge" | "merge" => Some(ScenarioKind::SyncMerge),
             _ => None,
         }
     }
@@ -151,6 +199,14 @@ impl ScenarioKind {
             ScenarioKind::Download => "download",
             ScenarioKind::SiteIsolation => "site-isolation",
             ScenarioKind::TextFont => "text-font",
+            ScenarioKind::Animation => "animation",
+            ScenarioKind::Png => "png",
+            ScenarioKind::CssLayer => "css-layer",
+            ScenarioKind::Microtask => "microtask",
+            ScenarioKind::Worker => "worker",
+            ScenarioKind::Dns => "dns",
+            ScenarioKind::Credential => "credential",
+            ScenarioKind::SyncMerge => "sync-merge",
         }
     }
 }
@@ -589,6 +645,27 @@ fn verify_scenario(s: &TableScenario) -> ScenarioOutcome {
             "computed-font" => check_computed_font(row, &mut out),
             "generic-family" => check_generic_family(row, &mut out),
             "empty-book-fallback" => check_empty_book_fallback(row, &mut out),
+            // c87-c94: this wave's real engine APIs.
+            "easing" => check_easing(row, &mut out),
+            "progress" => check_progress(row, &mut out),
+            "interpolate" => check_interpolate(row, &mut out),
+            "animatable" => check_animatable(row, &mut out),
+            "clock" => check_clock(row, &mut out),
+            "driver" => check_driver(row, &mut out),
+            "png-roundtrip" => check_png_roundtrip(row, &mut out),
+            "png-compression" => check_png_compression(row, &mut out),
+            "layer-prelude" => check_layer_prelude(row, &mut out),
+            "layer-order" => check_layer_order(row, &mut out),
+            "nesting" => check_nesting(row, &mut out),
+            "microtask-order" => check_microtask_order(row, &mut out),
+            "worker-flow" => check_worker_flow(row, &mut out),
+            "worker-limit" => check_worker_limit(row, &mut out),
+            "hosts-lookup" => check_hosts_lookup(row, &mut out),
+            "dns-cache" => check_dns_cache(row, &mut out),
+            "dns-resolve" => check_dns_resolve(row, &mut out),
+            "credential-check" => check_credential_check(row, &mut out),
+            "credential-attenuate" => check_credential_attenuate(row, &mut out),
+            "merge-outcome" => check_merge_outcome(row, &mut out),
             other => {
                 out.checks += 1;
                 out.failures.push(format!(
@@ -1639,6 +1716,8 @@ fn parse_operation(s: &str) -> Option<Operation> {
         "clipboard-write" => Some(Operation::ClipboardWrite),
         "file-read" => Some(Operation::FileRead),
         "file-write" => Some(Operation::FileWrite),
+        "credential-read" => Some(Operation::CredentialRead),
+        "credential-write" => Some(Operation::CredentialWrite),
         _ => None,
     }
 }
@@ -2630,6 +2709,1032 @@ pub fn isolate_decision_digest(input: &str) -> Result<String, String> {
 
 fn check_isolate_decision(row: &Row, out: &mut ScenarioOutcome) {
     match isolate_decision_digest(row.input.trim()) {
+        Ok(got) => assert_row(row, out, got),
+        Err(e) => row_fail(row, out, e),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// c87-c94 — this wave's real engine APIs. Every digest below calls a public
+// engine function with values supplied by the scenario. No result is mocked,
+// no expected value is inferred from the engine, and malformed input is an
+// explicit error rather than a guessed answer.
+// ---------------------------------------------------------------------------
+
+/// Stable shortest representation of an f32. Integers print without a decimal
+/// so expectations stay readable (0 → "0", 0.5 → "0.5").
+fn format_f32(v: f32) -> String {
+    if v.fract() == 0.0 {
+        format!("{}", v as i64)
+    } else {
+        format!("{v}")
+    }
+}
+
+fn parse_timing(s: &str) -> Result<TimingFunction, String> {
+    TimingFunction::parse(s.trim()).ok_or_else(|| format!("unknown timing function {s:?}"))
+}
+
+fn parse_f32_field(s: &str, field: &str) -> Result<f32, String> {
+    s.trim()
+        .parse::<f32>()
+        .map_err(|e| format!("bad {field}: {e}"))
+}
+
+/// `timing;t` → `TimingFunction::ease(t)` (c87).
+pub fn easing_digest(input: &str) -> Result<String, String> {
+    let spec: Vec<&str> = input.split(';').map(str::trim).collect();
+    if spec.len() != 2 {
+        return Err("easing input needs timing;t".to_string());
+    }
+    let tf = parse_timing(spec[0])?;
+    let t = parse_f32_field(spec[1], "t")?;
+    Ok(format_f32(tf.ease(t)))
+}
+
+fn check_easing(row: &Row, out: &mut ScenarioOutcome) {
+    match easing_digest(row.input.trim()) {
+        Ok(got) => assert_row(row, out, got),
+        Err(e) => row_fail(row, out, e),
+    }
+}
+
+/// `duration;timing;delay;elapsed` → `TransitionSpec::progress_at` (c87).
+pub fn progress_digest(input: &str) -> Result<String, String> {
+    let spec: Vec<&str> = input.split(';').map(str::trim).collect();
+    if spec.len() != 4 {
+        return Err("progress input needs duration;timing;delay;elapsed".to_string());
+    }
+    let duration = parse_f32_field(spec[0], "duration")?;
+    let tf = parse_timing(spec[1])?;
+    let delay = parse_f32_field(spec[2], "delay")?;
+    let elapsed = parse_f32_field(spec[3], "elapsed")?;
+    Ok(format_f32(
+        TransitionSpec::new(duration, tf, delay).progress_at(elapsed),
+    ))
+}
+
+fn check_progress(row: &Row, out: &mut ScenarioOutcome) {
+    match progress_digest(row.input.trim()) {
+        Ok(got) => assert_row(row, out, got),
+        Err(e) => row_fail(row, out, e),
+    }
+}
+
+fn parse_color(s: &str) -> Result<Color, String> {
+    let p: Vec<&str> = s.split(',').map(str::trim).collect();
+    if p.len() != 4 {
+        return Err(format!("color needs r,g,b,a; got {s:?}"));
+    }
+    Ok(Color {
+        r: p[0].parse().map_err(|e| format!("bad red: {e}"))?,
+        g: p[1].parse().map_err(|e| format!("bad green: {e}"))?,
+        b: p[2].parse().map_err(|e| format!("bad blue: {e}"))?,
+        a: p[3].parse().map_err(|e| format!("bad alpha: {e}"))?,
+    })
+}
+
+fn format_color(c: Color) -> String {
+    format!("{},{},{},{}", c.r, c.g, c.b, c.a)
+}
+
+fn parse_display(s: &str) -> Result<DisplayMode, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "block" => Ok(DisplayMode::Block),
+        "none" => Ok(DisplayMode::None),
+        "inline" => Ok(DisplayMode::Inline),
+        "flex" => Ok(DisplayMode::Flex),
+        other => Err(format!("unsupported display {other:?}")),
+    }
+}
+
+/// `field;from;to;progress` → one interpolated field of a real ComputedStyle
+/// pair (c87). Discrete fields take the target value at every progress.
+pub fn interpolate_digest(input: &str) -> Result<String, String> {
+    let spec: Vec<&str> = input.split(';').map(str::trim).collect();
+    if spec.len() != 4 {
+        return Err("interpolate input needs field;from;to;progress".to_string());
+    }
+    let (field, from, to) = (spec[0], spec[1], spec[2]);
+    let progress = parse_f32_field(spec[3], "progress")?;
+    let mut a = ComputedStyle::default();
+    let mut b = ComputedStyle::default();
+    match field {
+        "width" => {
+            a.width = SizeValue::Px(parse_f32_field(from, "width")?);
+            b.width = SizeValue::Px(parse_f32_field(to, "width")?);
+        }
+        "opacity" => {
+            a.opacity = parse_f32_field(from, "opacity")?;
+            b.opacity = parse_f32_field(to, "opacity")?;
+        }
+        "color" => {
+            a.color = parse_color(from)?;
+            b.color = parse_color(to)?;
+        }
+        "font-weight" => {
+            a.font_weight = from.parse().map_err(|e| format!("bad weight: {e}"))?;
+            b.font_weight = to.parse().map_err(|e| format!("bad weight: {e}"))?;
+        }
+        "margin-left" => {
+            a.margin.left = SizeValue::Px(parse_f32_field(from, "margin")?);
+            b.margin.left = SizeValue::Px(parse_f32_field(to, "margin")?);
+        }
+        "display" => {
+            a.display = parse_display(from)?;
+            b.display = parse_display(to)?;
+        }
+        other => return Err(format!("unsupported interpolate field {other:?}")),
+    }
+    let out = interpolate(&a, &b, progress);
+    Ok(match field {
+        "width" => format_size(out.width),
+        "opacity" => format_f32(out.opacity),
+        "color" => format_color(out.color),
+        "font-weight" => out.font_weight.to_string(),
+        "margin-left" => format_size(out.margin.left),
+        "display" => display_label(out.display).to_string(),
+        _ => unreachable!(),
+    })
+}
+
+fn check_interpolate(row: &Row, out: &mut ScenarioOutcome) {
+    match interpolate_digest(row.input.trim()) {
+        Ok(got) => assert_row(row, out, got),
+        Err(e) => row_fail(row, out, e),
+    }
+}
+
+/// `name` → `is_animatable_property(name)` (c87).
+pub fn animatable_digest(input: &str) -> String {
+    is_animatable_property(input.trim()).to_string()
+}
+
+fn check_animatable(row: &Row, out: &mut ScenarioOutcome) {
+    assert_row(row, out, animatable_digest(row.input.trim()));
+}
+
+/// `now_ms;earlier_ms` → injected-clock elapsed seconds (c87).
+pub fn clock_digest(input: &str) -> Result<String, String> {
+    let spec: Vec<&str> = input.split(';').map(str::trim).collect();
+    if spec.len() != 2 {
+        return Err("clock input needs now_ms;earlier_ms".to_string());
+    }
+    let now = spec[0]
+        .parse::<f64>()
+        .map_err(|e| format!("bad now_ms: {e}"))?;
+    let earlier = spec[1]
+        .parse::<f64>()
+        .map_err(|e| format!("bad earlier_ms: {e}"))?;
+    Ok(format_f32(AnimationClock::new(now).elapsed_since(earlier)))
+}
+
+fn check_clock(row: &Row, out: &mut ScenarioOutcome) {
+    match clock_digest(row.input.trim()) {
+        Ok(got) => assert_row(row, out, got),
+        Err(e) => row_fail(row, out, e),
+    }
+}
+
+/// `from_px;to_px;times` → real TransitionDriver samples (c87). The driver
+/// captures its start time on the first sample and clamps progress at the end.
+pub fn driver_digest(input: &str) -> Result<String, String> {
+    let spec: Vec<&str> = input.split(';').map(str::trim).collect();
+    if spec.len() != 3 {
+        return Err("driver input needs from_px;to_px;times".to_string());
+    }
+    let from_px = parse_f32_field(spec[0], "from_px")?;
+    let to_px = parse_f32_field(spec[1], "to_px")?;
+    let start = spec[2].trim();
+    if start.is_empty() {
+        return Err("driver needs at least one sample time".to_string());
+    }
+    let mut from = ComputedStyle::default();
+    from.width = SizeValue::Px(from_px);
+    let mut to = ComputedStyle::default();
+    to.width = SizeValue::Px(to_px);
+    let layer = TransitionSpec::with_property(
+        CssName::from_str("width").expect("static ident"),
+        1.0,
+        TimingFunction::Linear,
+        0.0,
+    );
+    to.transitions =
+        gudea_engine::animation::TransitionList::from_slice(&[layer]).expect("one layer fits");
+    let mut driver = TransitionDriver::new();
+    driver.set_targets(from, to);
+    let mut samples = Vec::new();
+    for time in start.split(',') {
+        let ms = time
+            .trim()
+            .parse::<f64>()
+            .map_err(|e| format!("bad sample time: {e}"))?;
+        samples.push(format_size(driver.sample(ms).width));
+    }
+    Ok(format!(
+        "active={};start={:?};samples={}",
+        driver.active_count(),
+        driver.start_ms(),
+        samples.join(";")
+    ))
+}
+
+fn check_driver(row: &Row, out: &mut ScenarioOutcome) {
+    match driver_digest(row.input.trim()) {
+        Ok(got) => assert_row(row, out, got),
+        Err(e) => row_fail(row, out, e),
+    }
+}
+
+fn png_canvas(w: usize, h: usize, pattern: &str) -> Result<Canvas, String> {
+    if w == 0 || h == 0 {
+        return Err("PNG requires non-zero dimensions".to_string());
+    }
+    let mut canvas = Canvas::new(w, h);
+    match pattern {
+        "solid" => {
+            for y in 0..h {
+                for x in 0..w {
+                    canvas.set_pixel(
+                        x,
+                        y,
+                        Color {
+                            r: 200,
+                            g: 100,
+                            b: 50,
+                            a: 255,
+                        },
+                    );
+                }
+            }
+        }
+        "checker" => {
+            for y in 0..h {
+                for x in 0..w {
+                    let color = if (x + y) % 2 == 0 {
+                        Color {
+                            r: 12,
+                            g: 34,
+                            b: 56,
+                            a: 255,
+                        }
+                    } else {
+                        Color {
+                            r: 220,
+                            g: 240,
+                            b: 10,
+                            a: 128,
+                        }
+                    };
+                    canvas.set_pixel(x, y, color);
+                }
+            }
+        }
+        other => return Err(format!("unknown PNG pattern {other:?}")),
+    }
+    Ok(canvas)
+}
+
+fn png_decodes_to_canvas(canvas: &Canvas, bytes: &[u8]) -> bool {
+    let Ok(decoded) = decode_image(bytes) else {
+        return false;
+    };
+    if decoded.width as usize != canvas.width() || decoded.height as usize != canvas.height() {
+        return false;
+    }
+    decoded.image().as_raw() == canvas.pixels()
+}
+
+/// `w;h;pattern` → both real PNG encoders round-trip through the real decoder
+/// and reproduce every pixel byte-for-byte (c88).
+pub fn png_roundtrip_digest(input: &str) -> Result<String, String> {
+    let spec: Vec<&str> = input.split(';').map(str::trim).collect();
+    if spec.len() != 3 {
+        return Err("png-roundtrip input needs w;h;pattern".to_string());
+    }
+    let w = spec[0]
+        .parse::<usize>()
+        .map_err(|e| format!("bad w: {e}"))?;
+    let h = spec[1]
+        .parse::<usize>()
+        .map_err(|e| format!("bad h: {e}"))?;
+    let canvas = png_canvas(w, h, spec[2])?;
+    let compressed = encode_png_compressed(&canvas).map_err(|e| format!("compress: {e}"))?;
+    let stored = encode_png_stored(&canvas).map_err(|e| format!("store: {e}"))?;
+    let sum: u32 = canvas
+        .pixels()
+        .iter()
+        .fold(0u32, |acc, &b| acc.wrapping_add(b as u32));
+    Ok(format!(
+        "compressed={};stored={};pxsum={}",
+        if png_decodes_to_canvas(&canvas, &compressed) {
+            "ok"
+        } else {
+            "mismatch"
+        },
+        if png_decodes_to_canvas(&canvas, &stored) {
+            "ok"
+        } else {
+            "mismatch"
+        },
+        sum
+    ))
+}
+
+fn check_png_roundtrip(row: &Row, out: &mut ScenarioOutcome) {
+    match png_roundtrip_digest(row.input.trim()) {
+        Ok(got) => assert_row(row, out, got),
+        Err(e) => row_fail(row, out, e),
+    }
+}
+
+/// `w;h;pattern` → real DEFLATE compression is smaller than stored-DEFLATE for
+/// a repetitive image, and both streams decode (c88).
+pub fn png_compression_digest(input: &str) -> Result<String, String> {
+    let spec: Vec<&str> = input.split(';').map(str::trim).collect();
+    if spec.len() != 3 {
+        return Err("png-compression input needs w;h;pattern".to_string());
+    }
+    let w = spec[0]
+        .parse::<usize>()
+        .map_err(|e| format!("bad w: {e}"))?;
+    let h = spec[1]
+        .parse::<usize>()
+        .map_err(|e| format!("bad h: {e}"))?;
+    let canvas = png_canvas(w, h, spec[2])?;
+    let compressed = encode_png_compressed(&canvas).map_err(|e| format!("compress: {e}"))?;
+    let stored = encode_png_stored(&canvas).map_err(|e| format!("store: {e}"))?;
+    Ok(format!(
+        "compressed_decode={};stored_decode={};compressed_smaller={}",
+        if png_decodes_to_canvas(&canvas, &compressed) {
+            "ok"
+        } else {
+            "mismatch"
+        },
+        if png_decodes_to_canvas(&canvas, &stored) {
+            "ok"
+        } else {
+            "mismatch"
+        },
+        compressed.len() < stored.len()
+    ))
+}
+
+fn check_png_compression(row: &Row, out: &mut ScenarioOutcome) {
+    match png_compression_digest(row.input.trim()) {
+        Ok(got) => assert_row(row, out, got),
+        Err(e) => row_fail(row, out, e),
+    }
+}
+
+/// `prelude;statement|block` → structured @layer prelude AST (c89).
+pub fn layer_prelude_digest(input: &str) -> Result<String, String> {
+    let spec: Vec<&str> = input.split(';').map(str::trim).collect();
+    if spec.len() != 2 {
+        return Err("layer-prelude input needs prelude;form".to_string());
+    }
+    let is_statement = match spec[1] {
+        "statement" => true,
+        "block" => false,
+        other => return Err(format!("unknown layer form {other:?}")),
+    };
+    Ok(match parse_layer_prelude_from_str(spec[0], is_statement) {
+        Ok(LayerPrelude::Statement(names)) => format!("Statement[{}]", names.join(", ")),
+        Ok(LayerPrelude::Block(Some(name))) => format!("Block({name})"),
+        Ok(LayerPrelude::Block(None)) => "Block(anonymous)".to_string(),
+        Err(e) => format!("ERROR@{}:{}", e.position, e.message),
+    })
+}
+
+fn check_layer_prelude(row: &Row, out: &mut ScenarioOutcome) {
+    match layer_prelude_digest(row.input.trim()) {
+        Ok(got) => assert_row(row, out, got),
+        Err(e) => row_fail(row, out, e),
+    }
+}
+
+/// `css` → `Stylesheet::layer_order()` from the real parsed AST (c89).
+pub fn layer_order_digest(css: &str) -> Result<String, String> {
+    let parsed = parse_stylesheet(css);
+    if !parsed.errors.is_empty() {
+        return Err(format!("stylesheet errors: {:?}", parsed.errors));
+    }
+    let order = parsed.stylesheet.layer_order();
+    Ok(if order.is_empty() {
+        "none".to_string()
+    } else {
+        order.join(",")
+    })
+}
+
+fn check_layer_order(row: &Row, out: &mut ScenarioOutcome) {
+    match layer_order_digest(row.input.trim()) {
+        Ok(got) => assert_row(row, out, got),
+        Err(e) => row_fail(row, out, e),
+    }
+}
+
+fn selector_has_nesting(list: &SelectorList) -> bool {
+    list.0.iter().any(|sel| {
+        sel.first
+            .0
+            .iter()
+            .chain(sel.rest.iter().flat_map(|(_, c)| c.0.iter()))
+            .any(|s| matches!(s, SimpleSelector::Nesting))
+    })
+}
+
+/// `child|parent` → `&` presence in the real selector AST plus the specificity
+/// computed with the enclosing rule substituted for `&` (c89).
+pub fn nesting_digest(input: &str) -> Result<String, String> {
+    let spec: Vec<&str> = input.split('|').map(str::trim).collect();
+    if spec.len() != 2 {
+        return Err("nesting input needs child|parent".to_string());
+    }
+    let child = parse_selectors(spec[0]).map_err(|e| format!("child parse: {e:?}"))?;
+    let parent = parse_selectors(spec[1]).map_err(|e| format!("parent parse: {e:?}"))?;
+    let (a, b, c) = child.specificity_with_parent(&parent);
+    Ok(format!(
+        "nesting={};specificity={a},{b},{c}",
+        if selector_has_nesting(&child) {
+            "yes"
+        } else {
+            "no"
+        }
+    ))
+}
+
+fn check_nesting(row: &Row, out: &mut ScenarioOutcome) {
+    match nesting_digest(row.input.trim()) {
+        Ok(got) => assert_row(row, out, got),
+        Err(e) => row_fail(row, out, e),
+    }
+}
+
+fn console_digest(lines: &[String]) -> String {
+    if lines.is_empty() {
+        "-".to_string()
+    } else {
+        lines.join("+")
+    }
+}
+
+/// `script` → console state before and after an explicit host-driven
+/// microtask drain (c90). The interpreter never drains implicitly, so this is
+/// a real ordering oracle for Promise reactions and queued jobs.
+pub fn microtask_order_digest(script: &str) -> Result<String, String> {
+    clear_microtasks();
+    let mut runtime = WebRuntime::new();
+    runtime
+        .eval(script.trim())
+        .map_err(|e| format!("eval: {e:?}"))?;
+    let before = console_digest(&runtime.console());
+    let drained = match drain_microtasks() {
+        Ok(n) => n.to_string(),
+        Err(e) => format!("ERROR:{:?}", e.kind),
+    };
+    let after = console_digest(&runtime.console());
+    Ok(format!("before={before};drained={drained};after={after}"))
+}
+
+fn check_microtask_order(row: &Row, out: &mut ScenarioOutcome) {
+    match microtask_order_digest(row.input.trim()) {
+        Ok(got) => assert_row(row, out, got),
+        Err(e) => row_fail(row, out, e),
+    }
+}
+
+/// `worker_src|owner_src|posts|pumps` → real WorkerScheduler queue/pump data
+/// (c91). Messages are structured-cloned into bounded queues and only progress
+/// when the host explicitly pumps them.
+pub fn worker_flow_digest(input: &str) -> Result<String, String> {
+    let spec: Vec<&str> = input.split('|').map(str::trim).collect();
+    if spec.len() != 4 {
+        return Err("worker-flow input needs worker_src|owner_src|posts|pumps".to_string());
+    }
+    let scheduler = WorkerScheduler::new();
+    scheduler
+        .register_script("worker.js", spec[0])
+        .map_err(|e| format!("register: {e:?}"))?;
+    let mut runtime = WebRuntime::new();
+    scheduler.install(&mut runtime);
+    runtime
+        .eval(spec[1])
+        .map_err(|e| format!("owner eval: {e:?}"))?;
+    let id = *scheduler.ids().first().ok_or("no worker was created")?;
+    let inbound_before = scheduler
+        .pending_inbound(id)
+        .map_err(|e| format!("{e:?}"))?;
+    for value in spec[2].split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        scheduler
+            .post_message(id, &Value::String(value.to_string().into()))
+            .map_err(|e| format!("post: {e:?}"))?;
+    }
+    let inbound_after = scheduler
+        .pending_inbound(id)
+        .map_err(|e| format!("{e:?}"))?;
+    let outbound_before = scheduler
+        .pending_outbound(id)
+        .map_err(|e| format!("{e:?}"))?;
+    let pumps = spec[3]
+        .parse::<usize>()
+        .map_err(|e| format!("bad pump count: {e}"))?;
+    let mut pumped = Vec::new();
+    for _ in 0..pumps {
+        let p = scheduler
+            .pump_worker(id)
+            .map_err(|e| format!("pump: {e:?}"))?;
+        pumped.push(format!(
+            "{}/{}/{}/{}/{}",
+            p.worker_id, p.messages_run, p.replies_delivered, p.steps, p.worker_terminated
+        ));
+    }
+    let owner = console_digest(&runtime.console());
+    let worker = console_digest(&scheduler.worker_console(id).map_err(|e| format!("{e:?}"))?);
+    let inbound_end = scheduler
+        .pending_inbound(id)
+        .map_err(|e| format!("{e:?}"))?;
+    let outbound_end = scheduler
+        .pending_outbound(id)
+        .map_err(|e| format!("{e:?}"))?;
+    Ok(format!(
+        "count={};steps={};in={}>{};out={};pumps={};owner={};worker={};inEnd={};outEnd={}",
+        scheduler.worker_count(),
+        scheduler.script_steps(id).map_err(|e| format!("{e:?}"))?,
+        inbound_before,
+        inbound_after,
+        outbound_before,
+        if pumped.is_empty() {
+            "-".to_string()
+        } else {
+            pumped.join(";")
+        },
+        owner,
+        worker,
+        inbound_end,
+        outbound_end
+    ))
+}
+
+fn check_worker_flow(row: &Row, out: &mut ScenarioOutcome) {
+    match worker_flow_digest(row.input.trim()) {
+        Ok(got) => assert_row(row, out, got),
+        Err(e) => row_fail(row, out, e),
+    }
+}
+
+/// `max_queue;posts` → bounded-queue accept/reject decisions (c91).
+pub fn worker_limit_digest(input: &str) -> Result<String, String> {
+    let spec: Vec<&str> = input.split(';').map(str::trim).collect();
+    if spec.len() != 2 {
+        return Err("worker-limit input needs max_queue;posts".to_string());
+    }
+    let max_queue = spec[0]
+        .parse::<usize>()
+        .map_err(|e| format!("bad max_queue: {e}"))?;
+    let scheduler = WorkerScheduler::with_limits(WorkerLimits {
+        max_queue,
+        max_steps: 10_000,
+    });
+    scheduler
+        .register_script("w", "onmessage = function(e) { postMessage(e); };")
+        .map_err(|e| format!("register: {e:?}"))?;
+    let mut runtime = WebRuntime::new();
+    scheduler.install(&mut runtime);
+    runtime
+        .eval("var w = new Worker('w');")
+        .map_err(|e| format!("owner eval: {e:?}"))?;
+    let id = *scheduler.ids().first().ok_or("no worker was created")?;
+    let mut results = Vec::new();
+    for value in spec[1].split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        match scheduler.post_message(id, &Value::String(value.to_string().into())) {
+            Ok(()) => results.push("ok".to_string()),
+            Err(WorkerError::QueueFull { .. }) => results.push("full".to_string()),
+            Err(e) => results.push(format!("err:{e:?}")),
+        }
+    }
+    Ok(format!(
+        "results={};inbound={}",
+        results.join(";"),
+        scheduler
+            .pending_inbound(id)
+            .map_err(|e| format!("{e:?}"))?
+    ))
+}
+
+fn check_worker_limit(row: &Row, out: &mut ScenarioOutcome) {
+    match worker_limit_digest(row.input.trim()) {
+        Ok(got) => assert_row(row, out, got),
+        Err(e) => row_fail(row, out, e),
+    }
+}
+
+fn hosts_text(text: &str) -> String {
+    if text.trim().is_empty() {
+        String::new()
+    } else {
+        text.split('~')
+            .map(str::trim)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+/// `lines~query` → first-party hosts-file lookup (c92). `~` separates lines.
+pub fn hosts_lookup_digest(input: &str) -> Result<String, String> {
+    let spec: Vec<&str> = input.split('|').map(str::trim).collect();
+    if spec.len() != 2 {
+        return Err("hosts-lookup input needs lines|query".to_string());
+    }
+    let hosts = HostsFile::parse(&hosts_text(spec[0]));
+    let addresses = hosts
+        .lookup(spec[1])
+        .map(|list| {
+            list.iter()
+                .map(|ip| ip.to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .unwrap_or_else(|| "none".to_string());
+    let canonical = hosts.canonical_name(spec[1]).unwrap_or("none");
+    Ok(format!(
+        "addrs={addresses};canonical={canonical};len={}",
+        hosts.len()
+    ))
+}
+
+fn check_hosts_lookup(row: &Row, out: &mut ScenarioOutcome) {
+    match hosts_lookup_digest(row.input.trim()) {
+        Ok(got) => assert_row(row, out, got),
+        Err(e) => row_fail(row, out, e),
+    }
+}
+
+fn instant(secs: u64) -> SystemTime {
+    SystemTime::UNIX_EPOCH + Duration::from_secs(secs)
+}
+
+fn dns_status_digest(status: DnsCacheStatus) -> String {
+    match status {
+        DnsCacheStatus::Miss => "miss".to_string(),
+        DnsCacheStatus::Expired => "expired".to_string(),
+        DnsCacheStatus::HitNegative(NegativeReason::NotFound) => "neg/not-found".to_string(),
+        DnsCacheStatus::HitNegative(NegativeReason::NoAddresses) => "neg/no-addresses".to_string(),
+        DnsCacheStatus::HitPositive(entry) => format!(
+            "pos/{}/{}",
+            entry
+                .addresses
+                .iter()
+                .map(|ip| ip.to_string())
+                .collect::<Vec<_>>()
+                .join(","),
+            entry.canonical.unwrap_or_else(|| "-".to_string())
+        ),
+    }
+}
+
+fn four_args<'a>(name: &str, inner: &'a str) -> Result<Vec<&'a str>, String> {
+    let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+    if parts.len() != 4 {
+        return Err(format!("{name} needs 4 args, got {inner:?}"));
+    }
+    Ok(parts)
+}
+
+/// `capacity|ops` → real DnsCache decisions (c92). Ops are `;`-separated:
+/// `put(name,ip,ttl,now)`, `putneg(name,reason,ttl,now)`, `get(name,now)`,
+/// `peek(name,now)`, `evict(now)`, `len`.
+pub fn dns_cache_digest(input: &str) -> Result<String, String> {
+    let spec: Vec<&str> = input.split('|').map(str::trim).collect();
+    if spec.len() != 2 {
+        return Err("dns-cache input needs capacity|ops".to_string());
+    }
+    let capacity = spec[0]
+        .parse::<usize>()
+        .map_err(|e| format!("bad capacity: {e}"))?;
+    let mut cache = DnsCache::with_capacity(capacity);
+    let mut results = Vec::new();
+    // `;` separates whole ops (each op's arguments are comma-separated).
+    for op in spec[1].split(';').map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(inner) = op.strip_prefix("put(").and_then(|s| s.strip_suffix(')')) {
+            let p = four_args("put", inner)?;
+            let ip = p[1].parse::<IpAddr>().map_err(|e| format!("bad ip: {e}"))?;
+            let ttl = p[2].parse::<u64>().map_err(|e| format!("bad ttl: {e}"))?;
+            let now = p[3].parse::<u64>().map_err(|e| format!("bad now: {e}"))?;
+            let report =
+                cache.insert_positive(p[0], vec![ip], None, Duration::from_secs(ttl), instant(now));
+            results.push(format!(
+                "put/{}/{}",
+                report.expired_removed.join(","),
+                report.lru_removed.unwrap_or_else(|| "-".to_string())
+            ));
+        } else if let Some(inner) = op.strip_prefix("putneg(").and_then(|s| s.strip_suffix(')')) {
+            let p = four_args("putneg", inner)?;
+            let reason = match p[1] {
+                "not-found" => NegativeReason::NotFound,
+                "no-addresses" => NegativeReason::NoAddresses,
+                other => return Err(format!("unknown negative reason {other:?}")),
+            };
+            let ttl = p[2].parse::<u64>().map_err(|e| format!("bad ttl: {e}"))?;
+            let now = p[3].parse::<u64>().map_err(|e| format!("bad now: {e}"))?;
+            let report =
+                cache.insert_negative(p[0], reason, Duration::from_secs(ttl), instant(now));
+            results.push(format!(
+                "putneg/{}/{}",
+                report.expired_removed.join(","),
+                report.lru_removed.unwrap_or_else(|| "-".to_string())
+            ));
+        } else if let Some(inner) = op.strip_prefix("get(").and_then(|s| s.strip_suffix(')')) {
+            let p: Vec<&str> = inner.split(',').map(str::trim).collect();
+            if p.len() != 2 {
+                return Err(format!("get needs name,now; got {inner:?}"));
+            }
+            let now = p[1].parse::<u64>().map_err(|e| format!("bad now: {e}"))?;
+            results.push(format!(
+                "get/{}",
+                dns_status_digest(cache.get(p[0], instant(now)))
+            ));
+        } else if let Some(inner) = op.strip_prefix("peek(").and_then(|s| s.strip_suffix(')')) {
+            let p: Vec<&str> = inner.split(',').map(str::trim).collect();
+            if p.len() != 2 {
+                return Err(format!("peek needs name,now; got {inner:?}"));
+            }
+            let now = p[1].parse::<u64>().map_err(|e| format!("bad now: {e}"))?;
+            results.push(format!(
+                "peek/{}",
+                dns_status_digest(cache.peek(p[0], instant(now)))
+            ));
+        } else if let Some(inner) = op.strip_prefix("evict(").and_then(|s| s.strip_suffix(')')) {
+            let now = inner.parse::<u64>().map_err(|e| format!("bad now: {e}"))?;
+            let removed = cache.evict_expired(instant(now));
+            results.push(format!(
+                "evict/{}",
+                if removed.is_empty() {
+                    "-".to_string()
+                } else {
+                    removed.join(",")
+                }
+            ));
+        } else if op == "len" {
+            results.push(format!("len/{}", cache.len()));
+        } else {
+            return Err(format!("unknown dns-cache op {op:?}"));
+        }
+    }
+    Ok(results.join(";"))
+}
+
+fn check_dns_cache(row: &Row, out: &mut ScenarioOutcome) {
+    match dns_cache_digest(row.input.trim()) {
+        Ok(got) => assert_row(row, out, got),
+        Err(e) => row_fail(row, out, e),
+    }
+}
+
+fn resolve_source_label(source: ResolveSource) -> &'static str {
+    match source {
+        ResolveSource::Literal => "literal",
+        ResolveSource::Hosts => "hosts",
+        ResolveSource::Cache => "cache",
+        ResolveSource::System => "system",
+    }
+}
+
+fn resolve_error_label(error: ResolveError) -> String {
+    match error {
+        ResolveError::InvalidName { .. } => "invalid".to_string(),
+        ResolveError::NotFound { source, .. } => {
+            format!("not-found/{}", resolve_source_label(source))
+        }
+        ResolveError::Timeout { .. } => "timeout".to_string(),
+        ResolveError::System { .. } => "system".to_string(),
+    }
+}
+
+/// `lines|system_map|queries` → deterministic resolver decisions (c92).
+/// The final system lookup is injected, so no DNS packet or OS call occurs.
+pub fn dns_resolve_digest(input: &str) -> Result<String, String> {
+    let spec: Vec<&str> = input.split('|').map(str::trim).collect();
+    if spec.len() != 3 {
+        return Err("dns-resolve input needs lines|system_map|queries".to_string());
+    }
+    let hosts = HostsFile::parse(&hosts_text(spec[0]));
+    let mut system: HashMap<String, IpAddr> = HashMap::new();
+    for pair in spec[1].split(';').map(str::trim).filter(|s| !s.is_empty()) {
+        let (name, ip) = pair
+            .split_once('=')
+            .ok_or_else(|| format!("bad system pair {pair:?}"))?;
+        system.insert(
+            name.trim().to_ascii_lowercase(),
+            ip.trim()
+                .parse::<IpAddr>()
+                .map_err(|e| format!("bad ip: {e}"))?,
+        );
+    }
+    let mut resolver =
+        Resolver::with_fn(
+            hosts,
+            DnsCache::new(),
+            move |name: &str, _port: u16| match system.get(&name.to_ascii_lowercase()) {
+                Some(ip) => Ok(vec![*ip]),
+                None => Err(SystemResolveError::NoAddresses),
+            },
+        );
+    let mut results = Vec::new();
+    for query in spec[2].split(';').map(str::trim).filter(|s| !s.is_empty()) {
+        let (host, now) = query
+            .split_once('@')
+            .ok_or_else(|| format!("bad query {query:?}"))?;
+        let now = now
+            .trim()
+            .parse::<u64>()
+            .map_err(|e| format!("bad now: {e}"))?;
+        match resolver.resolve(host.trim(), instant(now)) {
+            Ok(result) => results.push(format!(
+                "{}/{}/{}",
+                resolve_source_label(result.source),
+                result
+                    .addresses
+                    .iter()
+                    .map(|ip| ip.to_string())
+                    .collect::<Vec<_>>()
+                    .join(","),
+                result.terminal
+            )),
+            Err(e) => results.push(format!("err/{}", resolve_error_label(e))),
+        }
+    }
+    Ok(results.join(";"))
+}
+
+fn check_dns_resolve(row: &Row, out: &mut ScenarioOutcome) {
+    match dns_resolve_digest(row.input.trim()) {
+        Ok(got) => assert_row(row, out, got),
+        Err(e) => row_fail(row, out, e),
+    }
+}
+
+fn parse_scope_arg(s: &str) -> Result<OriginScope, String> {
+    if let Some(url) = s.trim().strip_prefix("exact:") {
+        Ok(OriginScope::Exact(parse_origin(url)?))
+    } else if let Some(url) = s.trim().strip_prefix("site:") {
+        Ok(OriginScope::for_site(&parse_origin(url)?))
+    } else if s.trim() == "any" {
+        Ok(OriginScope::Any)
+    } else {
+        Err(format!("bad scope {s:?}"))
+    }
+}
+
+fn parse_ops_arg(s: &str) -> Result<Vec<Operation>, String> {
+    if s.trim().is_empty() || s.trim() == "-" {
+        return Ok(Vec::new());
+    }
+    s.split(',')
+        .map(|op| parse_operation(op).ok_or_else(|| format!("bad operation {}", op.trim())))
+        .collect()
+}
+
+/// `scope;grants;caller;op;normal|exact` → real capability decision (c93).
+/// Credential operations additionally require an Exact scope via
+/// `check_exact_origin`, which is exactly what the `exact` mode exercises.
+pub fn credential_check_digest(input: &str) -> Result<String, String> {
+    let spec: Vec<&str> = input.split(';').map(str::trim).collect();
+    if spec.len() != 5 {
+        return Err("credential-check input needs scope;grants;caller;op;mode".to_string());
+    }
+    let scope = parse_scope_arg(spec[0])?;
+    let grants = parse_ops_arg(spec[1])?;
+    let caller = parse_origin(spec[2])?;
+    let op = parse_operation(spec[3]).ok_or_else(|| format!("bad op {:?}", spec[3]))?;
+    let exact = match spec[4] {
+        "normal" => false,
+        "exact" => true,
+        other => return Err(format!("unknown mode {other:?}")),
+    };
+    let mut checker = CapabilityChecker::new();
+    checker.grant(Capability::new(7, scope, &grants));
+    let decision = if exact {
+        checker.check_exact_origin(7, &caller, op)
+    } else {
+        checker.check(7, &caller, op)
+    };
+    Ok(check_result_digest(decision))
+}
+
+fn check_credential_check(row: &Row, out: &mut ScenarioOutcome) {
+    match credential_check_digest(row.input.trim()) {
+        Ok(got) => assert_row(row, out, got),
+        Err(e) => row_fail(row, out, e),
+    }
+}
+
+/// `grants;subset;scope;caller;op` → attenuation then exact-scope check (c93).
+pub fn credential_attenuate_digest(input: &str) -> Result<String, String> {
+    let spec: Vec<&str> = input.split(';').map(str::trim).collect();
+    if spec.len() != 5 {
+        return Err("credential-attenuate input needs grants;subset;scope;caller;op".to_string());
+    }
+    let grants = parse_ops_arg(spec[0])?;
+    let subset = parse_ops_arg(spec[1])?;
+    let scope = parse_scope_arg(spec[2])?;
+    let caller = parse_origin(spec[3])?;
+    let op = parse_operation(spec[4]).ok_or_else(|| format!("bad op {:?}", spec[4]))?;
+    let mut checker = CapabilityChecker::new();
+    checker.grant(Capability::new(1, scope, &grants));
+    let original = checker.get(1).expect("granted").clone();
+    let Some(attenuated) = original.attenuate(2, &subset) else {
+        return Ok("attenuate=none".to_string());
+    };
+    checker.grant(attenuated);
+    Ok(format!(
+        "attenuate=ok;result={}",
+        check_result_digest(checker.check_exact_origin(2, &caller, op))
+    ))
+}
+
+fn check_credential_attenuate(row: &Row, out: &mut ScenarioOutcome) {
+    match credential_attenuate_digest(row.input.trim()) {
+        Ok(got) => assert_row(row, out, got),
+        Err(e) => row_fail(row, out, e),
+    }
+}
+
+fn parse_sync_records(text: &str) -> Result<Vec<ChangeRecord>, String> {
+    let mut out = Vec::new();
+    if text.trim().is_empty() || text.trim() == "-" {
+        return Ok(out);
+    }
+    for item in text.split('~') {
+        let fields: Vec<&str> = item.trim().split(',').map(str::trim).collect();
+        if fields.len() != 6 {
+            return Err(format!(
+                "record needs id,coll,key,value,timestamp,device; got {item:?}"
+            ));
+        }
+        out.push(ChangeRecord::new(
+            fields[0].parse().map_err(|e| format!("bad id: {e}"))?,
+            fields[1],
+            fields[2],
+            vec![fields[3].parse().map_err(|e| format!("bad value: {e}"))?],
+            fields[4]
+                .parse()
+                .map_err(|e| format!("bad timestamp: {e}"))?,
+            fields[5],
+        ));
+    }
+    Ok(out)
+}
+
+/// `policy;local;remote` → real `reconcile` outcome (c94). Records are
+/// `id,coll,key,value,timestamp,device` separated by `~`; `-` means no records.
+pub fn merge_outcome_digest(input: &str) -> Result<String, String> {
+    let spec: Vec<&str> = input.split(';').map(str::trim).collect();
+    if spec.len() != 3 {
+        return Err("merge-outcome input needs policy;local;remote".to_string());
+    }
+    let policy = match spec[0] {
+        "lww" => ConflictPolicy::LastWriterWins,
+        "explicit" => ConflictPolicy::ExplicitConflict,
+        other => return Err(format!("unknown merge policy {other:?}")),
+    };
+    let local = parse_sync_records(spec[1])?;
+    let remote = parse_sync_records(spec[2])?;
+    let outcome = reconcile(&local, &remote, policy);
+    let applied: Vec<String> = outcome
+        .applied
+        .iter()
+        .map(|r| {
+            format!(
+                "{}:{}/{}={}@{}/{}",
+                r.id,
+                r.collection,
+                r.key,
+                r.value.first().copied().unwrap_or(0),
+                r.timestamp,
+                r.device_id
+            )
+        })
+        .collect();
+    let conflicts: Vec<String> = outcome
+        .conflicts
+        .iter()
+        .map(|c| {
+            format!(
+                "{}/{}:{}|{}|{}",
+                c.collection, c.key, c.local.id, c.remote.id, c.lww_winner.id
+            )
+        })
+        .collect();
+    Ok(format!(
+        "applied=[{}];conflicts=[{}]",
+        applied.join(","),
+        conflicts.join(",")
+    ))
+}
+
+fn check_merge_outcome(row: &Row, out: &mut ScenarioOutcome) {
+    match merge_outcome_digest(row.input.trim()) {
         Ok(got) => assert_row(row, out, got),
         Err(e) => row_fail(row, out, e),
     }
