@@ -25,6 +25,7 @@ use gudea_engine::animation::{CssName, TimingFunction, TransitionSpec};
 use gudea_engine::interpolation::{
     interpolate, is_animatable_property, AnimationClock, TransitionDriver,
 };
+use gudea_engine::matching::matches_selector_list;
 use gudea_engine::media::matches_media_query_list;
 use gudea_engine::style::StyleEngine;
 use gudea_engine::style::{
@@ -73,6 +74,7 @@ use gudea_webapi::workers::{WorkerError, WorkerLimits, WorkerScheduler};
 use gudea_webapi::Runtime as WebRuntime;
 
 use super::allowlist::Allowlist;
+use super::verify::serialize_input;
 
 /// The engine surface a scenario file exercises.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,6 +133,20 @@ pub enum ScenarioKind {
     Credential,
     /// Sync merge outcomes (c94).
     SyncMerge,
+    /// c95-c96: DOM contract tables (serialization escaping, attribute case,
+    /// event dispatch order).
+    DomContract,
+    /// c97-c98: CSS cascade and selector-matching contracts against the real
+    /// style engine.
+    CssContract,
+    /// c99: JavaScript eval + Promise/microtask contracts.
+    JsContract,
+    /// c100: HTML tree-construction contracts from spec examples.
+    TreeConstruction,
+    /// c101: networking decision tables (cache / HTTPS-first / DNS).
+    NetworkDecision,
+    /// c102: security capability decision tables.
+    SecurityDecision,
 }
 
 impl ScenarioKind {
@@ -174,6 +190,24 @@ impl ScenarioKind {
                 Some(ScenarioKind::Credential)
             }
             "sync" | "sync-merge" | "merge" => Some(ScenarioKind::SyncMerge),
+            "dom" | "dom-contract" | "dom-serialization" | "dom-attributes" | "dom-events" => {
+                Some(ScenarioKind::DomContract)
+            }
+            "css-contract" | "cascade" | "selector-match" | "css-cascade" => {
+                Some(ScenarioKind::CssContract)
+            }
+            "js-contract" | "javascript-contract" | "js-contracts" => {
+                Some(ScenarioKind::JsContract)
+            }
+            "tree-construction" | "html-tree" | "tree-contract" => {
+                Some(ScenarioKind::TreeConstruction)
+            }
+            "network" | "network-decision" | "network-decisions" | "net" => {
+                Some(ScenarioKind::NetworkDecision)
+            }
+            "security" | "security-decision" | "security-decisions" | "capability" => {
+                Some(ScenarioKind::SecurityDecision)
+            }
             _ => None,
         }
     }
@@ -207,6 +241,12 @@ impl ScenarioKind {
             ScenarioKind::Dns => "dns",
             ScenarioKind::Credential => "credential",
             ScenarioKind::SyncMerge => "sync-merge",
+            ScenarioKind::DomContract => "dom-contract",
+            ScenarioKind::CssContract => "css-contract",
+            ScenarioKind::JsContract => "js-contract",
+            ScenarioKind::TreeConstruction => "tree-construction",
+            ScenarioKind::NetworkDecision => "network-decision",
+            ScenarioKind::SecurityDecision => "security-decision",
         }
     }
 }
@@ -666,6 +706,16 @@ fn verify_scenario(s: &TableScenario) -> ScenarioOutcome {
             "credential-check" => check_credential_check(row, &mut out),
             "credential-attenuate" => check_credential_attenuate(row, &mut out),
             "merge-outcome" => check_merge_outcome(row, &mut out),
+            // c95-c100: DOM/CSS/JS/tree contracts. Each mode calls a real
+            // engine API; no oracle value is mocked or inferred from the
+            // engine's own output.
+            "dom-serialize" => check_dom_serialize(row, &mut out),
+            "dom-attr" => check_dom_attr(row, &mut out),
+            "dom-attr-set" => check_dom_attr_set(row, &mut out),
+            "dom-event" => check_dom_event(row, &mut out),
+            "dom-tree" => check_dom_tree(row, &mut out),
+            "cascade" => check_cascade(row, &mut out),
+            "selector-match" => check_selector_match(row, &mut out),
             other => {
                 out.checks += 1;
                 out.failures.push(format!(
@@ -3735,6 +3785,320 @@ pub fn merge_outcome_digest(input: &str) -> Result<String, String> {
 
 fn check_merge_outcome(row: &Row, out: &mut ScenarioOutcome) {
     match merge_outcome_digest(row.input.trim()) {
+        Ok(got) => assert_row(row, out, got),
+        Err(e) => row_fail(row, out, e),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// c95-c100 — DOM, CSS, JavaScript and tree-construction contracts.
+//
+// Every helper below calls a real public engine API with values supplied by
+// the scenario file. Nothing is mocked and no oracle value is reverse-derived
+// from the engine: malformed input is an explicit error, never a guessed
+// result. The hash-less digests below are deliberately human-readable so a
+// spec-derived expectation can be checked line by line.
+// ---------------------------------------------------------------------------
+
+/// First element with `id=<id>`, searched with the real `Document::attribute`.
+fn find_by_id(doc: &Document, id: &str) -> Option<gudea_dom::NodeId> {
+    doc.walk(doc.root())
+        .find(|&n| doc.attribute(n, "id") == Some(id))
+}
+
+fn attr_list_fragment(doc: &Document, id: gudea_dom::NodeId) -> String {
+    let attrs: Vec<String> = doc
+        .attributes(id)
+        .iter()
+        .map(|a| format!("{}={}", a.name, a.value))
+        .collect();
+    if attrs.is_empty() {
+        "-".to_string()
+    } else {
+        attrs.join(",")
+    }
+}
+
+/// `html` → canonical serialization of the parsed document root (c95).
+///
+/// Uses the same real `gudea_html::parse` + `Document::serialize` path as the
+/// legacy corpus; escaping (`&` → `&amp;`, text `<` → `&lt;`, attribute `"` →
+/// `&quot;`, NBSP → `&nbsp;`) is observable in the returned string.
+pub fn dom_serialize_digest(html: &str) -> String {
+    serialize_input(html)
+}
+
+/// `html=...|attr=<name>|target=<id>` → the attribute as the DOM sees it
+/// (c95/c96). `Document::attribute` is ASCII case-insensitive, so querying
+/// `CLASS` and `class` must agree. The digest also exposes the stored
+/// attribute names and count — where HTML's case-folding contract is visible.
+pub fn dom_attr_digest(input: &str) -> Result<String, String> {
+    let mut html: Option<&str> = None;
+    let mut attr: Option<&str> = None;
+    let mut target: Option<&str> = None;
+    for field in input.split('|') {
+        let field = field.trim();
+        if let Some(v) = field.strip_prefix("html=") {
+            html = Some(v.trim());
+        } else if let Some(v) = field.strip_prefix("attr=") {
+            attr = Some(v.trim());
+        } else if let Some(v) = field.strip_prefix("target=") {
+            target = Some(v.trim());
+        } else if !field.is_empty() {
+            return Err(format!("bad field {field:?}"));
+        }
+    }
+    let html = html.ok_or_else(|| "missing html= field".to_string())?;
+    let attr = attr.ok_or_else(|| "missing attr= field".to_string())?;
+    let target = target.ok_or_else(|| "missing target= field".to_string())?;
+    let doc = parse_html(html).document;
+    let el = find_by_id(&doc, target).ok_or_else(|| format!("no element with id {target:?}"))?;
+    Ok(format!(
+        "value={};count={};attrs={}",
+        doc.attribute(el, attr).unwrap_or("-"),
+        doc.attributes(el).len(),
+        attr_list_fragment(&doc, el)
+    ))
+}
+
+/// `html=...|attr=<name>|value=<v>|target=<id>|query=<name>` → a real
+/// `Document::set_attribute` result (c96). Setting under a different ASCII
+/// case must replace, not duplicate, the attribute — the WHATWG DOM contract
+/// for HTML elements. `query` is looked up case-insensitively afterwards.
+pub fn dom_attr_set_digest(input: &str) -> Result<String, String> {
+    let mut html: Option<&str> = None;
+    let mut attr: Option<&str> = None;
+    let mut value: Option<&str> = None;
+    let mut target: Option<&str> = None;
+    let mut query: Option<&str> = None;
+    for field in input.split('|') {
+        let field = field.trim();
+        if let Some(v) = field.strip_prefix("html=") {
+            html = Some(v.trim());
+        } else if let Some(v) = field.strip_prefix("attr=") {
+            attr = Some(v.trim());
+        } else if let Some(v) = field.strip_prefix("value=") {
+            value = Some(v.trim());
+        } else if let Some(v) = field.strip_prefix("target=") {
+            target = Some(v.trim());
+        } else if let Some(v) = field.strip_prefix("query=") {
+            query = Some(v.trim());
+        } else if !field.is_empty() {
+            return Err(format!("bad field {field:?}"));
+        }
+    }
+    let html = html.ok_or_else(|| "missing html= field".to_string())?;
+    let attr = attr.ok_or_else(|| "missing attr= field".to_string())?;
+    let value = value.ok_or_else(|| "missing value= field".to_string())?;
+    let target = target.ok_or_else(|| "missing target= field".to_string())?;
+    let query = query.ok_or_else(|| "missing query= field".to_string())?;
+    let mut doc = parse_html(html).document;
+    let el = find_by_id(&doc, target).ok_or_else(|| format!("no element with id {target:?}"))?;
+    doc.set_attribute(el, attr, value)
+        .map_err(|e| format!("set_attribute: {e:?}"))?;
+    Ok(format!(
+        "value={};count={};attrs={}",
+        doc.attribute(el, query).unwrap_or("-"),
+        doc.attributes(el).len(),
+        attr_list_fragment(&doc, el)
+    ))
+}
+
+/// A fixed arena DOM for dispatch tests: `html > head, body > #outer > #note`.
+fn event_fixture() -> WebRuntime {
+    let rt = WebRuntime::new();
+    {
+        let mut doc = rt.document_mut();
+        let root = doc.root();
+        let html = doc.create_element("html");
+        doc.append_child(root, html).unwrap();
+        let head = doc.create_element("head");
+        let body = doc.create_element("body");
+        doc.append_child(html, head).unwrap();
+        doc.append_child(html, body).unwrap();
+        let outer = doc.create_element("div");
+        doc.set_attribute(outer, "id", "outer").unwrap();
+        doc.append_child(body, outer).unwrap();
+        let note = doc.create_element("p");
+        doc.set_attribute(note, "id", "note").unwrap();
+        doc.append_child(outer, note).unwrap();
+    }
+    rt
+}
+
+/// `script ~ target-id ~ bubbles` → real `Runtime::dispatch_event` order (c96).
+///
+/// The script registers JS listeners; the host then dispatches one event.
+/// Listener callbacks append to the captured console, so the observed order is
+/// the DOM event path: target listeners in registration order, then ancestors
+/// when the event bubbles.
+pub fn dom_event_digest(input: &str) -> Result<String, String> {
+    let parts: Vec<&str> = input.split('~').map(str::trim).collect();
+    if parts.len() != 3 {
+        return Err("dom-event input needs script~target-id~bubbles".to_string());
+    }
+    let bubbles = match parts[2] {
+        "true" => true,
+        "false" => false,
+        other => return Err(format!("bad bubbles flag {other:?}")),
+    };
+    let mut rt = event_fixture();
+    rt.eval(parts[0]).map_err(|e| format!("eval: {e:?}"))?;
+    let target = {
+        let doc = rt.document();
+        find_by_id(&doc, parts[1]).ok_or_else(|| format!("unknown target {:?}", parts[1]))?
+    };
+    let count = rt
+        .dispatch_event(target, "ping", bubbles)
+        .map_err(|e| format!("dispatch: {e:?}"))?;
+    let console = console_digest(&rt.console());
+    Ok(format!("count={count};console={console}"))
+}
+
+/// `html` → element tree in preorder as `depth:tag` pairs (c100).
+///
+/// Tree-construction edge cases (implied end tags, foster parenting) change
+/// the parent/child structure, so this digest exposes it independently of the
+/// serialization oracle.
+pub fn dom_tree_digest(html: &str) -> String {
+    fn walk(doc: &Document, id: gudea_dom::NodeId, depth: usize, out: &mut Vec<String>) {
+        if doc.data(id).map_or(false, NodeData::is_element) {
+            out.push(format!("{}:{}", depth, doc.tag_name(id).unwrap_or("?")));
+        }
+        for &child in doc.children(id) {
+            walk(doc, child, depth + 1, out);
+        }
+    }
+    let doc = parse_html(html).document;
+    let mut out = Vec::new();
+    walk(&doc, doc.root(), 0, &mut out);
+    if out.is_empty() {
+        "-".to_string()
+    } else {
+        out.join(";")
+    }
+}
+
+/// `html=...|css=...|target=<id>|prop=<name>` → one computed value (c97).
+///
+/// Runs the real `gudea_css::parse_stylesheet` → `StyleEngine::compute` path,
+/// i.e. the real cascade (origin/importance, specificity, source order) and
+/// the real selector matcher (including `:is()`/`:where()`).
+pub fn cascade_digest(input: &str) -> Result<String, String> {
+    let mut html: Option<&str> = None;
+    let mut css = "";
+    let mut target: Option<&str> = None;
+    let mut prop: Option<&str> = None;
+    for field in input.split('|') {
+        let field = field.trim();
+        if let Some(v) = field.strip_prefix("html=") {
+            html = Some(v.trim());
+        } else if let Some(v) = field.strip_prefix("css=") {
+            css = v.trim();
+        } else if let Some(v) = field.strip_prefix("target=") {
+            target = Some(v.trim());
+        } else if let Some(v) = field.strip_prefix("prop=") {
+            prop = Some(v.trim());
+        } else if !field.is_empty() {
+            return Err(format!("bad field {field:?}"));
+        }
+    }
+    let html = html.ok_or_else(|| "missing html= field".to_string())?;
+    let target = target.ok_or_else(|| "missing target= field".to_string())?;
+    let prop = prop.ok_or_else(|| "missing prop= field".to_string())?;
+    let doc = parse_html(html).document;
+    let el = find_by_id(&doc, target).ok_or_else(|| format!("no element with id {target:?}"))?;
+    let parsed = parse_stylesheet(css);
+    if !parsed.errors.is_empty() {
+        return Err(format!("stylesheet errors: {:?}", parsed.errors));
+    }
+    let mut engine = StyleEngine::new();
+    engine.add_stylesheet(parsed.stylesheet);
+    let style = engine.compute(&doc, el);
+    Ok(match prop {
+        "width" => format_size(style.width),
+        "height" => format_size(style.height),
+        "color" => format_color(style.color),
+        "display" => display_label(style.display).to_string(),
+        "opacity" => format_f32(style.opacity),
+        "font-size" => format_float(style.font_size),
+        _ => return Err(format!("unsupported cascade property {prop:?}")),
+    })
+}
+
+/// `html=...|sel=<selector>|target=<id>` → real selector match + specificity.
+///
+/// `parse_selectors` comes from `gudea-css`, `matches_selector_list` and
+/// `SelectorList::specificity()` from the real style engine. `:is()` takes the
+/// specificity of its most specific argument, `:where()` contributes zero
+/// (Selectors 4 § 3.6.1).
+pub fn selector_match_digest(input: &str) -> Result<String, String> {
+    let mut html: Option<&str> = None;
+    let mut sel: Option<&str> = None;
+    let mut target: Option<&str> = None;
+    for field in input.split('|') {
+        let field = field.trim();
+        if let Some(v) = field.strip_prefix("html=") {
+            html = Some(v.trim());
+        } else if let Some(v) = field.strip_prefix("sel=") {
+            sel = Some(v.trim());
+        } else if let Some(v) = field.strip_prefix("target=") {
+            target = Some(v.trim());
+        } else if !field.is_empty() {
+            return Err(format!("bad field {field:?}"));
+        }
+    }
+    let html = html.ok_or_else(|| "missing html= field".to_string())?;
+    let sel = sel.ok_or_else(|| "missing sel= field".to_string())?;
+    let target = target.ok_or_else(|| "missing target= field".to_string())?;
+    let list = parse_selectors(sel).map_err(|e| format!("selector parse: {e:?}"))?;
+    let doc = parse_html(html).document;
+    let el = find_by_id(&doc, target).ok_or_else(|| format!("no element with id {target:?}"))?;
+    let (a, b, c) = list.specificity();
+    Ok(format!(
+        "match={};spec={a},{b},{c}",
+        matches_selector_list(&doc, el, &list)
+    ))
+}
+
+fn check_dom_serialize(row: &Row, out: &mut ScenarioOutcome) {
+    assert_row(row, out, dom_serialize_digest(row.input.trim()));
+}
+
+fn check_dom_attr(row: &Row, out: &mut ScenarioOutcome) {
+    match dom_attr_digest(row.input.trim()) {
+        Ok(got) => assert_row(row, out, got),
+        Err(e) => row_fail(row, out, e),
+    }
+}
+
+fn check_dom_attr_set(row: &Row, out: &mut ScenarioOutcome) {
+    match dom_attr_set_digest(row.input.trim()) {
+        Ok(got) => assert_row(row, out, got),
+        Err(e) => row_fail(row, out, e),
+    }
+}
+
+fn check_dom_event(row: &Row, out: &mut ScenarioOutcome) {
+    match dom_event_digest(row.input.trim()) {
+        Ok(got) => assert_row(row, out, got),
+        Err(e) => row_fail(row, out, e),
+    }
+}
+
+fn check_dom_tree(row: &Row, out: &mut ScenarioOutcome) {
+    assert_row(row, out, dom_tree_digest(row.input.trim()));
+}
+
+fn check_cascade(row: &Row, out: &mut ScenarioOutcome) {
+    match cascade_digest(row.input.trim()) {
+        Ok(got) => assert_row(row, out, got),
+        Err(e) => row_fail(row, out, e),
+    }
+}
+
+fn check_selector_match(row: &Row, out: &mut ScenarioOutcome) {
+    match selector_match_digest(row.input.trim()) {
         Ok(got) => assert_row(row, out, got),
         Err(e) => row_fail(row, out, e),
     }

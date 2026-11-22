@@ -101,10 +101,14 @@
 //! - **Bytecode / register VM** (b04/b05) — **Planned**. This crate is an
 //!   AST-walking interpreter by design choice; no bytecode exists or is
 //!   claimed.
-//! - **GC** (b09) — **Planned**. Values/environments are `Rc<RefCell<_>>`;
-//!   **reference cycles leak memory** until the GC milestone (e.g. a
-//!   closure capturing an environment that holds the closure). This is
-//!   stated plainly in [`value`] and [`env`]; no GC is claimed anywhere.
+//! - **Deterministic cycle collector** ([`gc`]) — **Implemented and tested**.
+//!   [`gc::GcArena`] keeps weak references to every `JsObject`/`Env` created
+//!   by an interpreter; [`interp::Interp::collect_garbage`] traces from
+//!   explicitly supplied roots and cuts the edges of unreachable cycles.
+//!   It is **host-driven only** (never implicit during evaluation) and is
+//!   deliberately **not** a moving GC: no JS `WeakRef`/finalizers, and Values
+//!   captured inside opaque host closures must be rooted by the embedder
+//!   ([`interp::Interp::add_gc_root`]). See [`gc`] for the full contract.
 //! - **Promises + microtask queue** ([`promise`]) — **Implemented and tested**:
 //!   `Promise` with `resolve`/`reject`/`all`/`race`/`allSettled`/`any`, the
 //!   `then`/`catch`/`finally` prototype methods, thenable assimilation,
@@ -176,6 +180,7 @@ pub mod ast;
 pub mod builtins;
 pub mod env;
 pub mod error;
+pub mod gc;
 pub mod interp;
 pub mod json;
 pub mod module;
@@ -189,6 +194,7 @@ pub mod value;
 
 pub use crate::ast::{to_debug_string, Program, ProgramKind};
 pub use crate::error::{JsError, JsErrorKind, SyntaxError, SyntaxErrorKind};
+pub use crate::gc::{GcArena, GcRoots, GcStats};
 pub use crate::module::{
     eval_module, eval_module_with_hosts, eval_modules, ModuleGraph, ModuleNamespace,
 };

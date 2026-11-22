@@ -35,6 +35,11 @@
 //!   Tab cycles panels, Up/Down selects a node, Escape/F12 closes. Precedence
 //!   is DevTools > command palette > address bar; the two overlays are
 //!   mutually exclusive. Opening DevTools never re-runs page scripts.
+//! * Engine-rendered history, bookmarks and downloads panels ([`panels`]) built
+//!   from real `gudea-storage` records: `Ctrl+H` / `Ctrl+B` / `Ctrl+J` open them,
+//!   `Tab` cycles panels, `Up`/`Down` selects a row, `Enter` navigates to a
+//!   selected history/bookmark URL, and `Escape` closes. They are read-only,
+//!   per-tab, and rasterized/composited like the palette — no page script runs.
 //! * An engine-rendered settings page ([`settings`]) with URL, privacy mode,
 //!   reader default, font size and theme controls, saved as first-party JSON
 //!   in the profile directory. Its "clear browsing data" action is wired to
@@ -52,10 +57,12 @@
 //!
 //! ## Honest gaps (Planned, not implemented)
 //!
-//! * Mouse click targeting in the chrome, palette and DevTools (keyboard
-//!   only), bookmarks UI, tab thumbnails, per-tab history. Form controls on
-//!   the settings page are displayed as data, not clickable DOM widgets.
-//!   DevTools has no live protocol, mouse inspection or JS console.
+//! * Mouse click targeting in the chrome, palette, DevTools and the panels
+//!   (keyboard only). Panels cannot edit, delete or redownload entries, do not
+//!   open rows in new tabs, and have no filtering/search. Tab thumbnails and
+//!   per-tab history are not implemented. Form controls on the settings page
+//!   are displayed as data, not clickable DOM widgets. DevTools has no live
+//!   protocol, mouse inspection or JS console.
 //! * Real font shaping and GPU-accelerated engine rasterization.
 //! * Sandboxing and site isolation — no isolation claims are made here.
 //! * Navigation performs a blocking fetch on the UI thread; no HSTS, cache
@@ -68,6 +75,7 @@ pub mod devtools_ui;
 pub mod navigation;
 pub mod options;
 pub mod palette;
+pub mod panels;
 pub mod pixels;
 pub mod reader;
 pub mod scripts;
@@ -82,6 +90,11 @@ pub use devtools_ui::{route_key, KeyRoute, OverlayFocus};
 pub use navigation::{load_location, AddressInput, InputAction, InputKey};
 pub use options::{parse_args, usage, PageSource, UiOptions};
 pub use palette::{palette_html, Command, CommandPalette, PaletteAction, PaletteKey};
+pub use panels::{
+    bookmark_rows, download_rows, format_progress, format_timestamp_ms, history_rows,
+    load_panel_data, panel_html, PanelAction, PanelData, PanelKey, PanelKind, PanelRow, PanelState,
+    BOOKMARKS_STORE_FILE, DOWNLOADS_STORE_FILE, HISTORY_STORE_FILE, MAX_PANEL_ROWS,
+};
 pub use reader::{to_reader_html, Block, BlockKind, ReaderArticle};
 pub use scripts::{
     render_page, render_page_in_viewport, render_page_reporting,

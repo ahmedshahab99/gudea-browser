@@ -7,9 +7,9 @@
 //! interpreter** over the existing parser output instead (the standard
 //! "reference evaluator" of b05 §7). The evaluator walks [`crate::ast`]
 //! nodes directly with lexical [`crate::env`] chains. No bytecode exists or
-//! is claimed; the GC (b09) is likewise **Planned** — `Rc<RefCell<_>>`
-//! reference cycles (closure ↔ environment) leak until then (documented in
-//! [`crate::value`] and [`crate::env`]).
+//! is claimed. `Rc<RefCell<_>>` reference cycles (closure ↔ environment) are
+//! handled by the deterministic, **host-driven** collector in [`crate::gc`],
+//! invoked explicitly via [`Interp::collect_garbage`] — never implicitly.
 //!
 //! # Coverage and status
 //!
@@ -46,7 +46,8 @@
 //!
 //! ## Planned / unsupported at runtime (parsed but never faked)
 //!
-//! - Bytecode compiler + VM (b04/b05), GC (b09).
+//! - Bytecode compiler + VM (b04/b05). Cycle collection is implemented in
+//!   [`crate::gc`] but is explicit/host-driven by design.
 //! - `yield`/generators, `await`/`async`, `for await` — **Planned**
 //!   (raising a non-catchable engine error at runtime, never faked).
 //! - Modules: `import`/`export` items are handled by [`crate::module`]
@@ -92,6 +93,7 @@ use crate::ast::{
 };
 use crate::env::{BindingKind, Env, EnvRef};
 use crate::error::{JsError, JsErrorKind};
+use crate::gc::{GcArena, GcRoots, GcStats};
 use crate::regexp::RegExpData;
 use crate::span::Span;
 use crate::value::{
@@ -154,36 +156,60 @@ pub struct Interp {
     /// While a module body runs, assignments to unbound names are
     /// `ReferenceError` instead of creating implicit globals (strict mode).
     module_strict: bool,
+    /// Weak-reference registry for every object/environment created under
+    /// this interpreter. Collection is explicit only (see `collect_garbage`).
+    arena: Rc<GcArena>,
+    /// Additional strong roots owned by the host (e.g. Values captured inside
+    /// `NativeFn` closures). Tracing cannot see inside opaque Rust closures.
+    gc_roots: Vec<Value>,
+    /// Additional environment roots owned by the host (active scopes).
+    gc_env_roots: Vec<EnvRef>,
 }
 
 impl Interp {
     /// Create an interpreter with a fresh global environment (builtins
     /// installed) for `source` (used for error locations).
     pub fn new(source: &str) -> Interp {
-        let global = Env::global();
-        let error_protos = install_builtins(&global, source);
-        let regexp_proto = match Env::try_get(&global, "RegExp").ok().flatten() {
-            Some(regexp) => match find_property_raw(&regexp, "prototype") {
-                Some(Property::Data(Value::Object(o))) => o,
-                _ => JsObject::ordinary(None),
-            },
-            None => JsObject::ordinary(None),
-        };
-        let function_proto = match Env::try_get(&global, "Function").ok().flatten() {
-            Some(f) => match find_property_raw(&f, "prototype") {
-                Some(Property::Data(Value::Object(o))) => o,
-                _ => JsObject::ordinary(None),
-            },
-            None => JsObject::ordinary(None),
-        };
+        let arena = Rc::new(GcArena::new());
+        let global: EnvRef;
+        let error_protos: HashMap<String, ObjectRef>;
+        let regexp_proto: ObjectRef;
+        let function_proto: ObjectRef;
+        let global_this: Value;
+        {
+            // Track all construction-time objects (builtins, prototypes, the
+            // synthetic global object) in this interpreter's arena. The guard
+            // restores the previous active arena for nested interpreters.
+            let _gc_guard = crate::gc::enter_arena(&arena);
+            global = Env::global();
+            error_protos = install_builtins(&global, source);
+            regexp_proto = match Env::try_get(&global, "RegExp").ok().flatten() {
+                Some(regexp) => match find_property_raw(&regexp, "prototype") {
+                    Some(Property::Data(Value::Object(o))) => o,
+                    _ => JsObject::ordinary(None),
+                },
+                None => JsObject::ordinary(None),
+            };
+            function_proto = match Env::try_get(&global, "Function").ok().flatten() {
+                Some(f) => match find_property_raw(&f, "prototype") {
+                    Some(Property::Data(Value::Object(o))) => o,
+                    _ => JsObject::ordinary(None),
+                },
+                None => JsObject::ordinary(None),
+            };
+            global_this = Value::Object(JsObject::ordinary(None));
+        }
         Interp {
             source: Rc::from(source),
             global,
-            global_this: Value::Object(JsObject::ordinary(None)),
+            global_this,
             regexp_proto,
             function_proto,
             error_protos,
             module_strict: false,
+            arena,
+            gc_roots: Vec::new(),
+            gc_env_roots: Vec::new(),
         }
     }
 
@@ -211,7 +237,11 @@ impl Interp {
     /// Install (or replace) a host binding in this interpreter's global
     /// environment. Safe to call at any time, including after a program has
     /// already run.
+    ///
+    /// The value's object graph is registered with the collector and rooted:
+    /// the host is handing it to the interpreter, so it must stay alive.
     pub fn install_host(&mut self, name: &str, value: Value) {
+        self.add_gc_root(value.clone());
         Env::declare(&self.global, name, value, BindingKind::Builtin);
     }
 
@@ -221,8 +251,73 @@ impl Interp {
         self.global.clone()
     }
 
+    // -- explicit, host-driven cycle collection -----------------------------
+
+    /// The weak-reference arena used by this interpreter.
+    pub fn gc_arena(&self) -> Rc<GcArena> {
+        self.arena.clone()
+    }
+
+    /// Register an object graph with the collector **without** rooting it.
+    /// Useful for host objects created outside evaluation that the host does
+    /// not want to keep alive across collections.
+    pub fn register_gc_value(&self, value: &Value) {
+        self.arena.register_value(value);
+    }
+
+    /// Keep `value` alive across collections.
+    ///
+    /// Values a host owns but that the collector cannot see — most notably
+    /// Values captured inside a Rust `NativeFn` closure — must be registered
+    /// here (or passed in a custom [`GcRoots`]). Otherwise a collection may
+    /// cut their properties. In contrast, values reachable through a **JS**
+    /// closure are traced automatically via `JsFunction::env`.
+    pub fn add_gc_root(&mut self, value: Value) {
+        self.arena.register_value(&value);
+        self.gc_roots.push(value);
+    }
+
+    /// Stop treating `value` as a host root (compares by pointer identity for
+    /// objects, by value for primitives).
+    pub fn remove_gc_root(&mut self, value: &Value) {
+        self.gc_roots.retain(|v| !v.strict_equals(value));
+    }
+
+    /// Keep an environment (e.g. an active scope) alive across collections.
+    pub fn add_gc_root_env(&mut self, env: EnvRef) {
+        self.arena.register_env(&env);
+        self.gc_env_roots.push(env);
+    }
+
+    /// Run one cycle collection and return measured statistics.
+    ///
+    /// This is the **only** way collection happens: nothing in evaluation
+    /// calls it, so there are no observable GC timing effects. Roots are the
+    /// global environment, the synthetic global object, the well-known
+    /// prototypes, all host globals installed via [`Interp::install_host`],
+    /// and any extra roots added with [`Interp::add_gc_root`] /
+    /// [`Interp::add_gc_root_env`].
+    pub fn collect_garbage(&self) -> GcStats {
+        let mut roots = GcRoots::new();
+        roots.add_env(&self.global);
+        roots.add_value(&self.global_this);
+        roots.add_value(&Value::Object(self.regexp_proto.clone()));
+        roots.add_value(&Value::Object(self.function_proto.clone()));
+        for proto in self.error_protos.values() {
+            roots.add_value(&Value::Object(proto.clone()));
+        }
+        for env in &self.gc_env_roots {
+            roots.add_env(env);
+        }
+        for value in &self.gc_roots {
+            roots.add_value(value);
+        }
+        self.arena.collect(&roots)
+    }
+
     /// Evaluate a parsed program; returns the program completion value.
     pub fn run_program(&mut self, program: &Program) -> Result<Value, JsError> {
+        let _gc_guard = crate::gc::enter_arena(&self.arena);
         let mut ctx = Ctx::default();
         let env = self.global.clone();
         let flow = self.exec_stmt_list(&program.body, &env, &mut ctx)?;
@@ -240,6 +335,7 @@ impl Interp {
         stmts: &[Stmt],
         env: &EnvRef,
     ) -> Result<Value, JsError> {
+        let _gc_guard = crate::gc::enter_arena(&self.arena);
         let mut ctx = Ctx::default();
         let flow = self.exec_stmt_list(stmts, env, &mut ctx)?;
         Ok(match flow {
@@ -257,6 +353,7 @@ impl Interp {
         stmts: &[Stmt],
         env: &EnvRef,
     ) -> Result<(), JsError> {
+        let _gc_guard = crate::gc::enter_arena(&self.arena);
         let mut ctx = Ctx::default();
         self.hoist(stmts, env, &mut ctx)
     }
@@ -2618,6 +2715,7 @@ impl Interp {
         new_target: Value,
         span: Span,
     ) -> Result<Value, JsError> {
+        let _gc_guard = crate::gc::enter_arena(&self.arena);
         let callee = match f {
             Value::Object(o) => {
                 let obj = o.borrow();

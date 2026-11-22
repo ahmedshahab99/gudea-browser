@@ -28,6 +28,9 @@
 //! * [`site_isolation`] — site instances, process keys as data, browsing
 //!   context groups, a site-isolation decision table, and capability
 //!   carry-over checks. **No process is spawned or isolated.**
+//! * [`attestation`] — deny-by-default process capability attestations that
+//!   bind a child [`site_isolation::ProcessKey`] to the operations it may
+//!   exercise, with typed denial reasons. Still policy data, not enforcement.
 //!
 //! ## Coverage and status
 //!
@@ -53,6 +56,9 @@
 //!   same-site-origin rules), browsing context groups, deterministic process
 //!   **keys as strings**, and capability-transfer checks integrated with the
 //!   existing checker.
+//! * Process capability attestations: deny-by-default, process-key-bound
+//!   operation grants with typed denial reasons and string-based checks for
+//!   decoded IPC requests.
 //!
 //! ### Documented simplifications (honest scope)
 //!
@@ -79,11 +85,13 @@
 
 #![forbid(unsafe_code)]
 
+pub mod attestation;
 pub mod capability;
 pub mod csp;
 pub mod origin;
 pub mod site_isolation;
 
+pub use attestation::{AttestationDecision, AttestationDeny, ProcessCapabilityAttestation};
 pub use capability::{
     Capability, CapabilityChecker, CheckResult, DenyReason, IpcRequest, Operation, OriginScope,
 };

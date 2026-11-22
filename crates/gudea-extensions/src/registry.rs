@@ -199,6 +199,14 @@ pub enum AuditAction {
         decision: Decision,
         records: usize,
     },
+    /// A content-script execution decision made by a `ContentScriptRunner`:
+    /// whether `file` may run at `url` for this extension. Every decision,
+    /// allow or deny, is appended here so execution is fully auditable.
+    ContentScriptExecution {
+        url: String,
+        file: String,
+        decision: Decision,
+    },
 }
 
 /// One append-only audit record with a stable sequence number.
@@ -218,10 +226,15 @@ impl AuditEntry {
         matches!(self.action, AuditAction::SyncJournalAccess { .. })
     }
 
+    pub fn is_content_script_execution(&self) -> bool {
+        matches!(self.action, AuditAction::ContentScriptExecution { .. })
+    }
+
     pub fn decision(&self) -> Option<&Decision> {
         match &self.action {
             AuditAction::AccessCheck { decision, .. }
-            | AuditAction::SyncJournalAccess { decision, .. } => Some(decision),
+            | AuditAction::SyncJournalAccess { decision, .. }
+            | AuditAction::ContentScriptExecution { decision, .. } => Some(decision),
             _ => None,
         }
     }
@@ -423,6 +436,36 @@ impl ExtensionRegistry {
         decision
     }
 
+    /// Checks whether `id` may execute the content-script file `file` at `url`,
+    /// recording the decision as [`AuditAction::ContentScriptExecution`].
+    ///
+    /// Deny by default. All conditions must hold: the extension exists, is
+    /// enabled, `url` parses as a tuple origin, and the extension declares a
+    /// `content_scripts` entry that both names `file` and has a match pattern
+    /// covering `url`. Having `host_permissions` alone is **not** enough: the
+    /// grant to run content scripts comes only from `content_scripts`. This is
+    /// intentionally independent of the generic capability-token checks in
+    /// [`ExtensionRegistry::check_access`] — a content script's authority is
+    /// its declared match patterns, exactly as with the matcher that selected
+    /// it. Every call, allow or deny, is appended to the audit log.
+    pub fn check_content_script_access(
+        &mut self,
+        id: ExtensionId,
+        url: &str,
+        file: &str,
+    ) -> Decision {
+        let decision = self.decide_content_script(id, url, file);
+        self.record(
+            Some(id),
+            AuditAction::ContentScriptExecution {
+                url: url.to_string(),
+                file: file.to_string(),
+                decision: decision.clone(),
+            },
+        );
+        decision
+    }
+
     /// Whether this extension holds the dedicated read-only sync-journal grant.
     pub fn grants_sync(&self, id: ExtensionId) -> bool {
         self.extensions
@@ -491,6 +534,36 @@ impl ExtensionRegistry {
             return Err(SyncAccessError::MissingSyncCapability(id));
         }
         Ok(())
+    }
+
+    fn decide_content_script(&self, id: ExtensionId, url: &str, file: &str) -> Decision {
+        let extension = match self.extensions.get(&id) {
+            Some(extension) => extension,
+            None => return Decision::Deny(DenyCause::UnknownExtension(id)),
+        };
+        if !extension.enabled {
+            return Decision::Deny(DenyCause::Disabled(id));
+        }
+        let origin = match Origin::parse(url) {
+            Ok(origin) => origin,
+            Err(_) => return Decision::Deny(DenyCause::InvalidUrl(url.to_string())),
+        };
+        // Only a declared content_scripts entry whose match pattern covers this
+        // URL and whose `js` list names this exact file grants execution.
+        let permitted = extension.manifest.content_scripts.iter().any(|script| {
+            script.js.iter().any(|js| js == file)
+                && script
+                    .matches
+                    .iter()
+                    .any(|pattern| pattern.matches_url(url))
+        });
+        if !permitted {
+            return Decision::Deny(DenyCause::OriginNotPermitted {
+                extension: id,
+                origin: origin.origin_key(),
+            });
+        }
+        Decision::Allow
     }
 
     fn decide(&self, id: ExtensionId, url: &str, operation: Operation) -> Decision {
@@ -973,5 +1046,92 @@ mod tests {
             registry.read_sync_journal(id, &sample_journal()),
             Err(SyncAccessError::MissingSyncCapability(id))
         );
+    }
+
+    #[test]
+    fn content_script_access_requires_a_declared_matching_entry() {
+        let mut registry = ExtensionRegistry::new();
+        // Host permission alone is not a content-script grant.
+        let host_only = registry.install(manifest(",\"host_permissions\":[\"https://a.test/*\"]"));
+        registry.enable(host_only).unwrap();
+        assert_eq!(
+            registry.check_content_script_access(host_only, "https://a.test/x", "a.js"),
+            Decision::Deny(DenyCause::OriginNotPermitted {
+                extension: host_only,
+                origin: "https://a.test".to_string(),
+            })
+        );
+
+        // A matching content_scripts entry grants exactly its own file.
+        let scripted_id = registry.install(manifest(
+            ",\"content_scripts\":[{\"matches\":[\"https://a.test/*\"],\"js\":[\"a.js\"]}]",
+        ));
+        registry.enable(scripted_id).unwrap();
+        assert_eq!(
+            registry.check_content_script_access(scripted_id, "https://a.test/x", "a.js"),
+            Decision::Allow
+        );
+        assert_eq!(
+            registry.check_content_script_access(scripted_id, "https://a.test/x", "other.js"),
+            Decision::Deny(DenyCause::OriginNotPermitted {
+                extension: scripted_id,
+                origin: "https://a.test".to_string(),
+            })
+        );
+        assert_eq!(
+            registry.check_content_script_access(scripted_id, "https://b.test/x", "a.js"),
+            Decision::Deny(DenyCause::OriginNotPermitted {
+                extension: scripted_id,
+                origin: "https://b.test".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn content_script_access_denies_disabled_and_unknown_extensions() {
+        let mut registry = ExtensionRegistry::new();
+        let id = registry.install(manifest(
+            ",\"content_scripts\":[{\"matches\":[\"https://a.test/*\"],\"js\":[\"a.js\"]}]",
+        ));
+        assert_eq!(
+            registry.check_content_script_access(id, "https://a.test/x", "a.js"),
+            Decision::Deny(DenyCause::Disabled(id))
+        );
+        let ghost = ExtensionId::from_u64(99);
+        assert_eq!(
+            registry.check_content_script_access(ghost, "https://a.test/x", "a.js"),
+            Decision::Deny(DenyCause::UnknownExtension(ghost))
+        );
+        registry.enable(id).unwrap();
+        assert_eq!(
+            registry.check_content_script_access(id, "data:text/html,hi", "a.js"),
+            Decision::Deny(DenyCause::InvalidUrl("data:text/html,hi".to_string()))
+        );
+    }
+
+    #[test]
+    fn content_script_decisions_are_appended_to_the_audit_log() {
+        let mut registry = ExtensionRegistry::new();
+        let id = registry.install(manifest(
+            ",\"content_scripts\":[{\"matches\":[\"https://a.test/*\"],\"js\":[\"a.js\"]}]",
+        ));
+        registry.enable(id).unwrap();
+        registry.check_content_script_access(id, "https://a.test/x", "a.js");
+        registry.check_content_script_access(id, "https://a.test/x", "missing.js");
+        let entries: Vec<_> = registry
+            .audit_log()
+            .iter()
+            .filter(|entry| entry.is_content_script_execution())
+            .collect();
+        assert_eq!(entries.len(), 2);
+        assert!(entries[0].decision().unwrap().is_allowed());
+        assert!(entries[1].decision().unwrap().is_denied());
+        match &entries[1].action {
+            AuditAction::ContentScriptExecution { url, file, .. } => {
+                assert_eq!(url, "https://a.test/x");
+                assert_eq!(file, "missing.js");
+            }
+            _ => unreachable!(),
+        }
     }
 }

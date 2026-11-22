@@ -37,7 +37,8 @@
 //!
 //! Environments are `Rc`-shared; closures keep their defining environment
 //! alive and an environment can hold a closure that captured it — such
-//! **reference cycles leak** until the GC milestone (b09, **Planned**).
+//! reference cycles are broken by the deterministic, host-driven collector in
+//! [`crate::gc`] (see [`crate::interp::Interp::collect_garbage`]).
 //!
 //! # Coverage and status
 //!
@@ -120,11 +121,49 @@ pub struct Env {
 impl Env {
     /// Fresh environment with the given outer link and scope kind.
     pub fn new(outer: Option<EnvRef>, function_scope: bool) -> EnvRef {
-        Rc::new(RefCell::new(Env {
+        let env = Rc::new(RefCell::new(Env {
             outer,
             bindings: HashMap::new(),
             function_scope,
-        }))
+        }));
+        // Automatic cycle-collector registration (weak only; no-op when no
+        // arena is active). See `crate::gc`.
+        crate::gc::register_env(&env);
+        env
+    }
+
+    // -- cycle collector support (see `crate::gc`) --------------------------
+
+    /// The enclosing environment (used by the GC tracer).
+    pub(crate) fn gc_outer(&self) -> Option<EnvRef> {
+        self.outer.clone()
+    }
+
+    /// Snapshot of all binding values (used by the GC tracer). Accessor
+    /// closures are opaque to tracing and must be rooted by the host.
+    pub(crate) fn gc_binding_values(&self) -> Vec<Value> {
+        self.bindings.values().map(|b| b.value.clone()).collect()
+    }
+
+    /// Cut every graph edge out of this environment. Returns the number of
+    /// non-empty edge categories removed (for idempotent GC statistics).
+    pub(crate) fn gc_clear(&mut self) -> usize {
+        let mut removed = 0;
+        if self.outer.is_some() {
+            self.outer = None;
+            removed += 1;
+        }
+        for binding in self.bindings.values_mut() {
+            if !matches!(binding.value, Value::Undefined) {
+                binding.value = Value::Undefined;
+                removed += 1;
+            }
+            if binding.accessor.is_some() {
+                binding.accessor = None;
+                removed += 1;
+            }
+        }
+        removed
     }
 
     /// The global (outermost) environment.

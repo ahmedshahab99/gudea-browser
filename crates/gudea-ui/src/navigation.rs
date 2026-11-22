@@ -36,6 +36,12 @@ pub enum InputKey {
     Tab,
     /// F12: toggle the DevTools overlay.
     ToggleDevTools,
+    /// Ctrl+H: open/toggle the history panel.
+    OpenHistory,
+    /// Ctrl+B: open/toggle the bookmarks panel.
+    OpenBookmarks,
+    /// Ctrl+J: open/toggle the downloads panel.
+    OpenDownloads,
     Other,
 }
 
@@ -64,6 +70,12 @@ pub enum InputAction {
     NextPanel,
     /// F12: toggle the DevTools overlay.
     ToggleDevTools,
+    /// Ctrl+H: open/toggle the history panel.
+    OpenHistory,
+    /// Ctrl+B: open/toggle the bookmarks panel.
+    OpenBookmarks,
+    /// Ctrl+J: open/toggle the downloads panel.
+    OpenDownloads,
 }
 
 /// The typed address buffer. Printable characters append, Backspace pops one
@@ -134,6 +146,9 @@ impl AddressInput {
             InputKey::ClearBrowsingData => InputAction::ClearBrowsingData,
             InputKey::Tab => InputAction::NextPanel,
             InputKey::ToggleDevTools => InputAction::ToggleDevTools,
+            InputKey::OpenHistory => InputAction::OpenHistory,
+            InputKey::OpenBookmarks => InputAction::OpenBookmarks,
+            InputKey::OpenDownloads => InputAction::OpenDownloads,
             InputKey::Other => InputAction::None,
         }
     }
@@ -408,6 +423,25 @@ mod tests {
         );
         assert_eq!(input.process(InputKey::Up), InputAction::Up);
         assert_eq!(input.process(InputKey::Down), InputAction::Down);
+        assert_eq!(input.buffer(), "a");
+    }
+
+    #[test]
+    fn panel_open_keys_map_to_actions_without_touching_the_url_buffer() {
+        let mut input = AddressInput::new();
+        input.push_char('a');
+        assert_eq!(
+            input.process(InputKey::OpenHistory),
+            InputAction::OpenHistory
+        );
+        assert_eq!(
+            input.process(InputKey::OpenBookmarks),
+            InputAction::OpenBookmarks
+        );
+        assert_eq!(
+            input.process(InputKey::OpenDownloads),
+            InputAction::OpenDownloads
+        );
         assert_eq!(input.buffer(), "a");
     }
 }

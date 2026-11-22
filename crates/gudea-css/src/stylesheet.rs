@@ -45,15 +45,17 @@
 //! - Media-query condition *evaluation* happens in `gudea-engine`; the AST is
 //!   parsed here — **Implemented there**.
 //! - Supports condition evaluation happens in `gudea-engine`; the AST is
-//!   parsed here — **Implemented there**. Container conditions — **Planned**.
+//!   parsed here — **Implemented there**. Container conditions and cascade
+//!   layer priority are also applied there — **Implemented there**.
 //! - Animations / transitions — **Planned**.
 //! - Flex / grid / math / any property *value semantics*: declaration values
 //!   are stored as raw text only; [`crate::grid`] and [`crate::math`] parse
 //!   documented subsets into additive structured helpers only.
 //! - Selector matching against a DOM — **Planned**.
-//! - Cascade layer priority, container query evaluation, full `:has()`
-//!   semantics and `@scope` — **Planned** (prelude ASTs are parsed here, not
-//!   evaluated).
+//! - Full `:has()` semantics and `@scope` — **Planned**. Cascade layer
+//!   priority and container query evaluation are implemented in
+//!   `gudea-engine` using the prelude ASTs and [`Stylesheet::layer_order`]
+//!   parsed here.
 
 use std::collections::HashSet;
 

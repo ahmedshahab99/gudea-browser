@@ -15,7 +15,10 @@
 //! See `documentation/status.md`. The style subsystem of this crate is
 //! **Implemented and tested**: selector matching against `gudea-dom`
 //! trees ([`matching`]), the author-origin cascade with `!important`,
-//! specificity and source order ([`cascade`]), inheritance and computed
+//! cascade layers (with the documented `!important` reversal), specificity
+//! and source order ([`cascade`]), container size queries against a
+//! caller-supplied single container ([`container`]) and CSS Nesting selector
+//! expansion (`gudea_css::expand_selector_list`), inheritance and computed
 //! values for the frozen property set ([`values`], [`compute`]), including
 //! the documented CSS Flexbox subset (flex container/item properties and
 //! `display: inline-flex`) and the documented CSS Grid subset (`display:
@@ -40,6 +43,7 @@
 #![forbid(unsafe_code)]
 
 pub mod animation;
+pub mod container;
 pub mod interpolation;
 pub mod matching;
 pub mod math;
@@ -55,6 +59,7 @@ pub use animation::{
     AnimationList, AnimationSpec, CssName, Fixed, NameList, TimeList, TimingFunction, TimingList,
     TransitionList, TransitionSpec, MAX_ANIMATIONS, MAX_LAYERS, MAX_TRANSITIONS, NAME_LEN,
 };
+pub use container::{matches_container_condition, ContainerSize};
 pub use gudea_css::{GridLine, TrackBreadth, TrackList};
 pub use interpolation::{
     interpolate, interpolate_timed, is_animatable_property, lerp_color, lerp_size, AnimationClock,

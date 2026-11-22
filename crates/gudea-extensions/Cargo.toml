@@ -1,6 +1,6 @@
 [package]
 name = "gudea-extensions"
-description = "GUDEA Extensions — permissioned extension platform data model: first-party JSON, manifest validation, deterministic registry with capability checks, and content-script matching; std-only, no unsafe."
+description = "GUDEA Extensions — permissioned extension platform: first-party JSON, manifest validation, deterministic registry with capability checks, content-script matching, and audited content-script execution in a shared webapi runtime; std-only, no unsafe."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,3 +9,7 @@ rust-version.workspace = true
 [dependencies]
 gudea-security = { path = "../gudea-security" }
 gudea-sync = { path = "../gudea-sync" }
+# First-party path dependency only: the content-script runner evaluates scripts
+# in a caller-supplied `gudea_webapi::Runtime` (no separate JS realm). No new
+# external/third-party dependencies are introduced.
+gudea-webapi = { path = "../gudea-webapi" }

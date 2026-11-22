@@ -1,6 +1,6 @@
 [package]
 name = "gudea-renderer"
-description = "GUDEA Renderer — display lists, software rasterization, compositing groundwork (GPU back end per dependencies policy later)."
+description = "GUDEA Renderer — display lists, deterministic software rasterization (default), and an opt-in wgpu GPU back end."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -18,3 +18,13 @@ image = { version = "0.25.10", default-features = false, features = ["png", "jpe
 # tests). Only the pure-Rust backend is needed: no default features means no
 # runtime backend detection, no system zlib, no zlib-rs.
 flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
+# Optional GPU back end for the shared display list. Native backends only —
+# `webgpu` (WASM) is deliberately disabled; no window/surface creation lives
+# here. Same minimal native feature set already approved for `gudea-ui` in
+# documentation/dependencies.md §3. The software rasterizer stays the default.
+wgpu = { version = "0.19.4", default-features = false, features = [
+    "wgsl",
+    "dx12",
+    "metal",
+    "vulkan-portability",
+] }

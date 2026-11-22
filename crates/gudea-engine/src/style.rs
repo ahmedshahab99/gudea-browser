@@ -84,6 +84,7 @@ use gudea_css::{GridLine, Stylesheet, TrackList};
 use gudea_dom::{Document, NodeId};
 
 use crate::animation::{AnimationList, TransitionList};
+use crate::container::ContainerSize;
 use crate::media::Viewport;
 
 pub use crate::animation::{
@@ -514,20 +515,25 @@ impl Default for ComputedStyle {
     }
 }
 
-/// The style engine: registered stylesheets, viewport, and cascade/compute
-/// machinery.
+/// The style engine: registered stylesheets, viewport, optional single query
+/// container, and cascade/compute machinery. A container size is opt-in
+/// ([`StyleEngine::with_container_size`]); without one, `@container` rules
+/// are skipped and [`StyleEngine::compute`] behaves as before.
 pub struct StyleEngine {
     sheets: Vec<Stylesheet>,
     viewport: Viewport,
+    container: Option<ContainerSize>,
 }
 
 impl StyleEngine {
     /// Creates a style engine with no author sheets (initial values only)
-    /// and the default [`Viewport`] (800×600 CSS px at DPR 1).
+    /// and the default [`Viewport`] (800×600 CSS px at DPR 1). No query
+    /// container is present, so `@container` rules do not apply.
     pub fn new() -> Self {
         StyleEngine {
             sheets: Vec::new(),
             viewport: Viewport::default(),
+            container: None,
         }
     }
 
@@ -536,6 +542,18 @@ impl StyleEngine {
         StyleEngine {
             sheets: Vec::new(),
             viewport,
+            container: None,
+        }
+    }
+
+    /// Creates a style engine with a single query container of the given
+    /// content-box size. Additive: [`Self::new`] and [`Self::compute`] keep
+    /// their previous behavior (no container context, `@container` skipped).
+    pub fn with_container_size(size: ContainerSize) -> Self {
+        StyleEngine {
+            sheets: Vec::new(),
+            viewport: Viewport::default(),
+            container: Some(size),
         }
     }
 
@@ -548,6 +566,17 @@ impl StyleEngine {
     /// The viewport currently used for media-query evaluation.
     pub fn viewport(&self) -> Viewport {
         self.viewport
+    }
+
+    /// Supplies (or clears, with `None`) the single query container used by
+    /// subsequent [`Self::compute`] calls.
+    pub fn set_container_size(&mut self, size: Option<ContainerSize>) {
+        self.container = size;
+    }
+
+    /// The query container size currently in effect, if any.
+    pub fn container_size(&self) -> Option<ContainerSize> {
+        self.container
     }
 
     /// Registers an author stylesheet (cascade order = registration order).
@@ -584,7 +613,19 @@ impl StyleEngine {
         id: NodeId,
         viewport: Viewport,
     ) -> ComputedStyle {
-        crate::compute::compute_for_node(&self.sheets, doc, id, viewport)
+        crate::compute::compute_for_node(&self.sheets, doc, id, viewport, self.container)
+    }
+
+    /// Computes a style with an explicit query container size, overriding the
+    /// engine's stored container for this call (useful for one-off probes).
+    /// The stored viewport is still used.
+    pub fn compute_with_container_size(
+        &self,
+        doc: &Document,
+        id: NodeId,
+        size: ContainerSize,
+    ) -> ComputedStyle {
+        crate::compute::compute_for_node(&self.sheets, doc, id, self.viewport, Some(size))
     }
 }
 

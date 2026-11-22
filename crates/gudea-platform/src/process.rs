@@ -1,9 +1,11 @@
 //! Typed process-launch configuration as data.
 //!
 //! [`ProcessConfig`] records an argv vector, an environment allowlist, a
-//! working directory, resource limits and the intended [`SandboxPlan`]. It is
-//! intentionally inert: there is no spawn function, no handle type and no OS
-//! call in this crate. Validation only checks that the data is well formed.
+//! working directory, resource limits and the intended [`SandboxPlan`]. This
+//! **type** is intentionally inert: validation only checks that the data is
+//! well formed, and none of its fields are applied as OS enforcement. Actual
+//! process launching lives in [`crate::supervisor`] and uses
+//! `std::process::Command` directly, not this config.
 
 use std::collections::BTreeSet;
 use std::fmt;

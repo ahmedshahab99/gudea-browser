@@ -30,6 +30,7 @@ use crate::navigation::{
 };
 use crate::options::{PageSource, UiOptions};
 use crate::palette::{Command, CommandPalette, PaletteAction, PaletteKey};
+use crate::panels::{load_panel_data, panel_html, PanelData, PanelKey, PanelKind, PanelState};
 use crate::pixels::{block_on, pad_rows, padded_row_bytes, ROW_ALIGNMENT};
 use crate::scripts::PrivacyStats;
 use crate::settings::{self, Settings};
@@ -128,6 +129,9 @@ fn map_code(code: KeyCode, text: Option<&str>, ctrl: bool) -> InputKey {
         match code {
             KeyCode::KeyR => return InputKey::Reload,
             KeyCode::KeyK => return InputKey::OpenPalette,
+            KeyCode::KeyH => return InputKey::OpenHistory,
+            KeyCode::KeyB => return InputKey::OpenBookmarks,
+            KeyCode::KeyJ => return InputKey::OpenDownloads,
             KeyCode::Delete => return InputKey::ClearBrowsingData,
             KeyCode::Tab => return InputKey::NextTab,
             KeyCode::Digit1 | KeyCode::Numpad1 => return InputKey::TabNumber(1),
@@ -208,11 +212,12 @@ pub fn run(options: UiOptions) -> Result<(), String> {
                     {
                         let key = map_key(&event, app.modifiers.control_key());
                         // Precedence is evaluated before any state is touched:
-                        // DevTools > command palette > address bar. The two
-                        // overlays are mutually exclusive.
+                        // DevTools > panels > command palette > address bar.
+                        // The overlays are mutually exclusive.
                         let focus = app.overlay_focus();
                         match route_key(focus, key) {
                             KeyRoute::DevTools(key) => app.handle_devtools_key(key),
+                            KeyRoute::Panels(key) => app.handle_panel_key(key),
                             KeyRoute::Palette(key) => app.handle_palette_key(key),
                             KeyRoute::Address(key) => {
                                 let action = app.input.process(key);
@@ -222,6 +227,7 @@ pub fn run(options: UiOptions) -> Result<(), String> {
                             }
                             KeyRoute::OpenDevTools => app.toggle_devtools(),
                             KeyRoute::OpenPalette => app.open_palette(),
+                            KeyRoute::OpenPanel(kind) => app.open_panel(kind),
                         }
                     }
                     WindowEvent::RedrawRequested => app.draw(),
@@ -255,6 +261,12 @@ struct App {
     /// Ctrl+K palette state and its engine-rasterized overlay.
     palette: CommandPalette,
     overlay: Option<RenderedChrome>,
+    /// History/bookmarks/downloads panel state, one independent copy per tab:
+    /// open/closed, active panel and highlighted row never leak between tabs.
+    panels: Vec<PanelState>,
+    /// Read-only snapshot of real profile data behind the panels, refreshed
+    /// whenever a panel opens. Data is profile-wide; navigation state is per tab.
+    panel_data: PanelData,
     /// F12 DevTools state, one independent copy per tab. Panel selection and
     /// node selection never leak between tabs.
     devtools: Vec<DevToolsState>,
@@ -423,6 +435,8 @@ impl App {
             address_focused: false,
             palette: CommandPalette::new(),
             overlay: None,
+            panels: vec![PanelState::new(); tab_count],
+            panel_data: PanelData::default(),
             devtools: vec![DevToolsState::new(); tab_count],
             devtools_data: vec![None; tab_count],
             settings: app_settings,
@@ -469,6 +483,10 @@ impl App {
         if self.palette.is_open() {
             title.push_str(" [Commands]");
         }
+        if self.panels[self.tabs.active_index()].is_open() {
+            let label = self.panels[self.tabs.active_index()].active().label();
+            title.push_str(&format!(" [{label}]"));
+        }
         if self.devtools[self.tabs.active_index()].is_open() {
             title.push_str(" [DevTools]");
         }
@@ -485,9 +503,11 @@ impl App {
         self.update_title();
     }
 
-    /// Rerenders the active overlay HTML at the current width. DevTools and
-    /// the palette share this single overlay slot because they are mutually
-    /// exclusive; closing both restores the plain page composite.
+    /// Rerenders the active overlay HTML at the current width. DevTools, the
+    /// panels and the palette share this single overlay slot because they are
+    /// mutually exclusive; closing all restores the plain page composite.
+    /// Only freshly generated, script-free HTML is rasterized here — the page
+    /// source is never re-rendered, so page scripts never re-run.
     fn refresh_overlay(&mut self) -> Result<(), String> {
         let index = self.tabs.active_index();
         let devtools_html = if self.devtools[index].is_open() {
@@ -500,6 +520,9 @@ impl App {
         };
         self.overlay = if let Some(html) = devtools_html {
             Some(render_overlay(&html, self.viewport_width)?)
+        } else if self.panels[index].is_open() {
+            let html = panel_html(&self.panel_data, &self.panels[index]);
+            Some(render_overlay(&html, self.viewport_width)?)
         } else if self.palette.is_open() {
             let html = crate::palette::palette_html(&self.palette);
             Some(render_overlay(&html, self.viewport_width)?)
@@ -509,11 +532,14 @@ impl App {
         Ok(())
     }
 
-    /// Which keyboard consumer owns input right now.
+    /// Which keyboard consumer owns input right now. Precedence:
+    /// DevTools > panels > command palette > address bar.
     fn overlay_focus(&self) -> OverlayFocus {
         let index = self.tabs.active_index();
         if self.devtools[index].is_open() {
             OverlayFocus::DevTools
+        } else if self.panels[index].is_open() {
+            OverlayFocus::Panels
         } else if self.palette.is_open() {
             OverlayFocus::Palette
         } else {
@@ -574,6 +600,49 @@ impl App {
         self.sync_chrome();
     }
 
+    /// Ctrl+H/B/J: open a panel for the active tab, or close it when the same
+    /// panel is requested again. Store access is read-only; the overlay is
+    /// rasterized through the same compositing path as the palette/DevTools.
+    fn open_panel(&mut self, kind: PanelKind) {
+        let index = self.tabs.active_index();
+        self.devtools[index].close();
+        self.palette.close();
+        if self.panels[index].toggle(kind) {
+            match load_panel_data(&self.profile) {
+                Ok(data) => {
+                    self.panel_data = data;
+                    let counts = self.panel_data.counts();
+                    self.panels[index].clamp_selections(&counts);
+                }
+                Err(error) => eprintln!("{error}"),
+            }
+        }
+        self.sync_chrome();
+    }
+
+    /// Routes a key while a panel owns input. Enter on a history/bookmark row
+    /// navigates the active tab; Enter on a download row is deliberately inert.
+    fn handle_panel_key(&mut self, key: InputKey) {
+        let panel_key = match key {
+            InputKey::Tab => PanelKey::Tab,
+            InputKey::Up => PanelKey::Up,
+            InputKey::Down => PanelKey::Down,
+            InputKey::Enter => PanelKey::Enter,
+            InputKey::Escape => PanelKey::Escape,
+            _ => PanelKey::Other,
+        };
+        let index = self.tabs.active_index();
+        if let crate::panels::PanelAction::Navigate(url) =
+            self.panels[index].process(panel_key, &self.panel_data)
+        {
+            self.panels[index].close();
+            if let Err(error) = self.go_to_location(&url) {
+                eprintln!("{error}");
+            }
+        }
+        self.sync_chrome();
+    }
+
     /// Routes a key while DevTools owns input. Tab/Up/Down/Escape/F12 go to
     /// the pure state machine; every other key is deliberately swallowed.
     fn handle_devtools_key(&mut self, key: InputKey) {
@@ -629,6 +698,12 @@ impl App {
                 self.sync_chrome();
             }
             InputAction::OpenPalette => self.open_palette(),
+            // Defensive fallbacks: route_key normally intercepts these before
+            // the address buffer sees them, but keeping the mapping explicit
+            // means a future routing change cannot silently drop a panel key.
+            InputAction::OpenHistory => self.open_panel(PanelKind::History),
+            InputAction::OpenBookmarks => self.open_panel(PanelKind::Bookmarks),
+            InputAction::OpenDownloads => self.open_panel(PanelKind::Downloads),
             InputAction::ClearBrowsingData => {
                 if let Err(error) = self.clear_and_save_settings() {
                     eprintln!("{error}");
@@ -698,6 +773,9 @@ impl App {
         // state for this tab, so nothing carries over to the next page.
         self.devtools_data[index] = None;
         self.devtools[index].reset();
+        // A new document invalidates any open panel: its rows point at the
+        // previous page's profile snapshot and must not be reused.
+        self.panels[index].close();
         self.render_source(index, html)
     }
 
@@ -962,6 +1040,7 @@ impl App {
                 self.originals.push(None);
                 self.devtools.push(DevToolsState::new());
                 self.devtools_data.push(None);
+                self.panels.push(PanelState::new());
                 self.tabs
                     .set_reader_active_at(index, self.settings.reader_mode_default);
                 self.activate_tab()?;
@@ -972,6 +1051,7 @@ impl App {
                     self.originals.remove(removed);
                     self.devtools.remove(removed);
                     self.devtools_data.remove(removed);
+                    self.panels.remove(removed);
                     self.activate_tab()?;
                 }
             }
@@ -1098,6 +1178,34 @@ mod tests {
         assert_eq!(
             map_code(KeyCode::KeyK, Some("k"), false),
             InputKey::Char('k')
+        );
+    }
+
+    #[test]
+    fn ctrl_h_ctrl_b_ctrl_j_map_to_panel_intents() {
+        assert_eq!(
+            map_code(KeyCode::KeyH, Some("h"), true),
+            InputKey::OpenHistory
+        );
+        assert_eq!(
+            map_code(KeyCode::KeyB, Some("b"), true),
+            InputKey::OpenBookmarks
+        );
+        assert_eq!(
+            map_code(KeyCode::KeyJ, Some("j"), true),
+            InputKey::OpenDownloads
+        );
+    }
+
+    #[test]
+    fn panel_shortcuts_without_control_are_plain_characters() {
+        assert_eq!(
+            map_code(KeyCode::KeyH, Some("h"), false),
+            InputKey::Char('h')
+        );
+        assert_eq!(
+            map_code(KeyCode::KeyJ, Some("j"), false),
+            InputKey::Char('j')
         );
     }
 

@@ -35,10 +35,11 @@
 //!   live-internet test `#[ignore]`d).
 //! * [`h2`] — HTTP/2 subset: strict 9-byte frame codec, client preface and
 //!   SETTINGS negotiation (capped limits, ACKs, flow-control bookkeeping),
-//!   a static-table/literal HPACK subset, and a single-stream GET connection
-//!   state machine over an injected `Read + Write`. **Status: Partially
+//!   a static-table/literal HPACK subset, a single-stream GET connection
+//!   state machine, and a multiplexer with per-stream state, flow control and
+//!   error isolation over an injected `Read + Write`. **Status: Partially
 //!   implemented (documented subset)** — see [`h2`] for explicit non-goals
-//!   (no Huffman, no dynamic HPACK table, no multiplexing, no push, no TLS
+//!   (no Huffman, no dynamic HPACK table, no push, no priority tree, no TLS
 //!   integration). HTTP/1.1 and fetch code is unchanged.
 //! * [`websocket`] — RFC 6455 client subset: first-party Base64/SHA-1, the
 //!   GET upgrade handshake and response validation, strict masked frame

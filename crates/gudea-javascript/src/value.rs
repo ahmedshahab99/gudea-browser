@@ -22,10 +22,10 @@
 //!
 //! Objects, environments and functions are reference-counted
 //! (`Rc<RefCell<_>>`). Closures capture environments and environments hold
-//! values that may hold functions — **reference cycles leak memory** until
-//! the GC milestone (b09) lands. The GC is **Planned**; this crate does
-//! **not** implement garbage collection and never claims to. Everything is
-//! safe Rust: zero `unsafe`, std only.
+//! values that may hold functions, forming reference cycles. A deterministic,
+//! host-driven cycle collector ([`crate::gc`]) can break such cycles via
+//! [`crate::interp::Interp::collect_garbage`]; it never runs implicitly and
+//! is not a moving GC. Everything is safe Rust: zero `unsafe`, std only.
 //!
 //! # Coverage and status
 //!
@@ -295,13 +295,17 @@ pub const MAX_ARRAY_INDEX: u64 = (1u64 << 32) - 2;
 impl JsObject {
     /// New object of `kind` with the given prototype link.
     pub fn new(proto: Option<ObjectRef>, kind: ObjectKind) -> ObjectRef {
-        Rc::new(RefCell::new(JsObject {
+        let obj = Rc::new(RefCell::new(JsObject {
             proto,
             props: HashMap::new(),
             prop_order: Vec::new(),
             elements: Vec::new(),
             kind,
-        }))
+        }));
+        // Automatic cycle-collector registration (weak only; no-op when no
+        // arena is active). See `crate::gc`.
+        crate::gc::register_object(&obj);
+        obj
     }
 
     /// New ordinary object.

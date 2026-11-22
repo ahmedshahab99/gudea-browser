@@ -4,8 +4,9 @@
 //! styled boxes ([`builder`]), a deterministic software rasterizer (the
 //! reference back end, [`raster`]), real font rendering via [`gudea_font`]
 //! with the embedded 5×7 bitmap font ([`font`]) as an explicit fallback, and
-//! image output ([`image`]). The display-list model ([`display_list`]) is the
-//! contract the future GPU (wgpu) back end will consume unchanged.
+//! image output ([`image`]) and an **optional** wgpu GPU back end ([`gpu`])
+//! which consumes the same display list. The software rasterizer remains the
+//! default path; nothing in it probes or initializes a GPU.
 //!
 //! ## Pipeline
 //!
@@ -98,10 +99,16 @@
 //!   text uses 4×4 supersampled grayscale coverage, but is unhinted and does
 //!   not implement fractional/subpixel LCD positioning.
 //!
+//! **Optional GPU back end** ([`gpu`], wgpu 0.19.4, native features only,
+//! no `webgpu`): opt-in via [`GpuSurface`] with injected device/queue/format or
+//! an explicit [`GpuSurface::with_default_adapter`]. It lowers `FillRect`,
+//! `DrawBorder`, clips, layers, transforms and `DrawImage` to quads and reads
+//! back RGBA8. **Documented non-goals**: no text shaping/rasterization on GPU,
+//! no gradients or shadows on GPU, transforms are bounding-box
+//! approximations, group opacity is approximated as per-draw alpha, and no
+//! window/surface/swap-chain integration lives here. See [`gpu`] for details.
+//!
 //! **Planned** (unsupported — not faked):
-//! * GPU (wgpu) back end — deferred per the dependencies policy (std only
-//!   for now); the display list is designed so this back end can consume
-//!   the same commands.
 //! * Variable-font instances beyond the default, color fonts, hinting,
 //!   bidirectional reordering validation and complex-script conformance
 //!   suites. Real font shaping/rasterization and basic family/weight/italic
@@ -122,6 +129,7 @@
 pub mod builder;
 pub mod display_list;
 pub mod font;
+pub mod gpu;
 pub mod image;
 pub mod raster;
 
@@ -132,6 +140,7 @@ pub use display_list::{
     ColorStop, DisplayCommand, DisplayList, Gradient, ImageFilter, LinearGradient, RadialGradient,
     Transform,
 };
+pub use gpu::{GpuError, GpuQuad, GpuRasterizer, GpuSurface, PixelRect, QuadSink};
 pub use gudea_engine::style::{Color, EdgeF32};
 pub use gudea_font::{CoverageMask, FontBook, FontError, ShapedGlyph, TextStyle, UsedFace};
 pub use gudea_layout::Rect;

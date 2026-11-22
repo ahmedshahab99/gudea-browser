@@ -22,6 +22,8 @@
 //!   the same output rules as `run`.
 //! * `gudea script <file.html> <file.js>` — evaluate a script against the
 //!   parsed page through `gudea-webapi` (DOM bindings, console, timers).
+//! * `gudea forms <file.html>` — print one JSON line per form submission,
+//!   derived from `gudea-dom`'s form data model ([`forms`]).
 //! * `gudea --version` / `gudea --help`.
 //!
 //! ## Privacy Shield in the pipeline
@@ -41,6 +43,7 @@
 //! | 1 | HTML parse | `gudea_html::parse` | *Implemented and tested* (gudea-html) |
 //! | 1a | Page scripts | DOM walk of every `<script>` element in document order, each evaluated through `gudea_webapi::Runtime` against the same document **before** style collection ([`run_page_scripts`], [`run_page_scripts_in`]) | *Implemented and tested* (this crate) |
 //! | 1b | `<img>` sources | DOM walk of every `<img src>`; `data:image/png\|jpeg;base64,...` and relative local files decoded through `gudea_renderer`; failures become documented placeholder boxes ([`collect_images`]) | *Implemented and tested* (this crate) |
+//! | 1c | Form controls | DOM walk via `gudea-dom`'s form model; visible labelled boxes + fixed CSS injected into the in-memory render document ([`inject_form_overlay`]); source unchanged | *Implemented and tested* (this crate) |
 //! | 2 | `<style>` extraction | DOM walk; the text of every `<style>` element, concatenated in document order ([`collect_style_text`]) | *Implemented and tested* (this crate) |
 //! | 3 | CSS parse | `gudea_css::parse_stylesheet` | *Implemented and tested* (gudea-css) |
 //! | 4 | Cascade + compute | `gudea_engine::style::StyleEngine::add_stylesheet` (registration order = source order), then per-element `StyleEngine::compute` through gudea-layout's `StyleSource` impl for `StyleEngine` | *Implemented and tested* (gudea-engine); the wiring is *Implemented and tested* here |
@@ -97,6 +100,12 @@
 //! * Rasterization is capped at [`MAX_OUTPUT_PIXELS`] (checked before any
 //!   allocation) so a hostile `--width` cannot exhaust memory —
 //!   *Implemented and tested* here.
+//! * **Forms are a static visual/data snapshot.** Form controls are detected
+//!   through `gudea-dom`'s form model and overlaid with visible, labelled
+//!   boxes during rendering ([`forms::inject_form_overlay`]); submissions are
+//!   emitted as data by [`forms::collect_form_submissions`]. There is no
+//!   interactive editing, no file upload and no network submission. See the
+//!   [`forms`] module for the exact subset and its non-goals.
 //!
 //! Status labels follow `documentation/status.md`: *Implemented and
 //! tested*, *Implemented but not fully tested*, *Partially implemented*,
@@ -104,9 +113,14 @@
 
 #![forbid(unsafe_code)]
 
+pub mod forms;
 pub mod images;
 pub mod privacy;
 
+pub use forms::{
+    append_query, collect_form_submissions, encode_fields, form_control_markup, form_urlencode,
+    inject_form_overlay, json_quote, FormControlMarkup, FormSubmission, FORM_OVERLAY_CSS,
+};
 pub use gudea_engine::Viewport;
 pub use images::{
     base64_decode, collect_images, load_image, resolve_src, Base64Error, ImageSourceError,
@@ -166,6 +180,8 @@ pub enum Command {
     Eval { expr: String },
     /// `gudea script <file.html> <file.js>`
     Script { html: String, js: String },
+    /// `gudea forms <file.html>`
+    Forms { path: String },
     /// `gudea --version`
     Version,
     /// `gudea --help`, or no arguments at all.
@@ -217,6 +233,10 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
                 js: js.clone(),
             })
         }
+        Some("forms") => match args.get(1) {
+            Some(path) => Ok(Command::Forms { path: path.clone() }),
+            None => Err("gudea forms: missing <file.html>".to_string()),
+        },
         Some(other) => Ok(Command::Unknown {
             name: other.to_string(),
         }),
@@ -340,6 +360,7 @@ pub fn run_with_io(
         Command::Run { path } => cmd_run(path, out, err),
         Command::Eval { expr } => cmd_eval(expr, out, err),
         Command::Script { html, js } => cmd_script(html, js, out, err),
+        Command::Forms { path } => cmd_forms(path, out, err),
     }
 }
 
@@ -358,7 +379,8 @@ pub fn help_text() -> String {
          \x20 gudea run <file.js>                 Evaluate a JavaScript file and print its value\n\
          \x20 gudea eval <expr>                   Evaluate a JavaScript expression and print its value\n\
          \x20 gudea script <file.html> <file.js>  Run a script against the page's DOM (Web APIs)\n\
-         \x20 gudea --version                      Print the version"
+         \x20 gudea forms <file.html>              Print form submissions as JSON lines\n\
+          \x20 gudea --version                      Print the version"
     )
 }
 
@@ -555,6 +577,24 @@ fn cmd_script(
         let _ = writeln!(out, "{line}");
     }
     let _ = writeln!(out, "{}", runtime.serialized_document());
+    0
+}
+
+/// `gudea forms <file.html>`: parse the file and print one JSON line per form
+/// submission. Parse errors go to stderr (and do not abort), so malformed but
+/// parsable markup still yields whatever submissions the DOM model can derive.
+fn cmd_forms(path: &str, out: &mut dyn std::io::Write, err: &mut dyn std::io::Write) -> u8 {
+    let source = match read_input(path, err) {
+        Ok(source) => source,
+        Err(code) => return code,
+    };
+    let result = gudea_html::parse(&source);
+    for error in &result.errors {
+        let _ = writeln!(err, "parse error: {}", error.message);
+    }
+    for submission in collect_form_submissions(&result.document) {
+        let _ = writeln!(out, "{}", submission.to_json_line());
+    }
     0
 }
 
@@ -951,6 +991,16 @@ fn render_document_in_viewport(
     // so globals declared by an earlier script are visible to later ones.
     let mut runtime = Runtime::from_document(doc);
     let script_errors = run_page_scripts_in(&mut runtime);
+
+    // Stage 1c: form visual overlay. After page scripts (so values reflect
+    // any script mutations) and before style/layout, inject visible boxes for
+    // the form controls discovered through gudea-dom's form model. Injection
+    // is deterministic (document order) and changes only this in-memory
+    // render document — never the source string (see `forms` module docs).
+    {
+        let mut live = runtime.document_mut();
+        let _ = inject_form_overlay(&mut live);
+    }
     let doc = runtime.document();
 
     // Stage 2 + 3: <style> text in source order, then CSS parse.
@@ -1392,6 +1442,24 @@ mod tests {
     }
 
     #[test]
+    fn forms_dispatches_with_path() {
+        assert_eq!(
+            parse_args(&args(&["forms", "page.html"])),
+            Ok(Command::Forms {
+                path: "page.html".to_string()
+            })
+        );
+    }
+
+    #[test]
+    fn forms_missing_file_errors() {
+        assert_eq!(
+            parse_args(&args(&["forms"])),
+            Err("gudea forms: missing <file.html>".to_string())
+        );
+    }
+
+    #[test]
     fn help_text_documents_all_commands() {
         let help = help_text();
         for needle in [
@@ -1402,6 +1470,7 @@ mod tests {
             "gudea run <file.js>",
             "gudea eval <expr>",
             "gudea script <file.html> <file.js>",
+            "gudea forms <file.html>",
             "gudea --version",
         ] {
             assert!(help.contains(needle), "help text missing {needle:?}");

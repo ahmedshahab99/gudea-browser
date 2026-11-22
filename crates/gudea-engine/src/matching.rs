@@ -183,8 +183,9 @@ fn match_simple(doc: &Document, id: NodeId, sel: &SimpleSelector) -> bool {
             },
         },
         SimpleSelector::PseudoClass(p) => match_pseudo_class(doc, id, p),
-        // `&` is a parse-only nesting marker: expansion against a parent
-        // selector happens in the CSS layer, so bare matching has no context.
+        // `&` is a nesting marker: the cascade expands nested selectors via
+        // `gudea_css::expand_selector_list` before calling the matcher, so a
+        // bare `&` reaching here has no parent context and cannot match.
         SimpleSelector::Nesting => false,
         // Pseudo-elements never match a real element (documented).
         SimpleSelector::PseudoElement(_) => false,

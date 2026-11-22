@@ -6,25 +6,39 @@
 //! 1. **Origin & importance**: author `!important` beats author normal
 //!    (user and UA origins beyond the UA default table below are
 //!    **Planned**).
-//! 2. **Specificity** of the matching selector (for a selector list, the
+//! 2. **Cascade layer**: within one importance class, unlayered declarations
+//!    beat layered ones and later layers beat earlier layers. For
+//!    `!important` declarations the layer order is **reversed**: layered
+//!    declarations beat unlayered ones and earlier layers beat later layers.
+//! 3. **Specificity** of the matching selector (for a selector list, the
 //!    most specific *matching* selector wins the rule's declarations).
-//! 3. **Source order**: stylesheet registration order, then rule order,
+//! 4. **Source order**: stylesheet registration order, then rule order,
 //!    then declaration order — expressed as one monotonically increasing
 //!    `order` counter assigned while flattening the rule trees in order.
+//!
+//! Layer order comes from [`Stylesheet::layer_order`] (first appearance in
+//! source order), combined across registered sheets by name so a layer with
+//! the same name in two sheets is the same layer. Anonymous `@layer { … }`
+//! blocks share one synthetic layer ordered after all named layers (a
+//! documented simplification — the CSS AST deliberately omits their names).
 //!
 //! The candidate lists returned by [`collect`] are sorted in *descending*
 //! priority; value parsing happens later, and an invalid value falls
 //! through to the next candidate (CSS declaration semantics).
 //!
-//! # Media queries
+//! # Conditional and nested rules
 //!
-//! Rules inside an `@media` block are flattened into the cascade **only**
-//! when the parsed media query list matches the caller-supplied
-//! [`Viewport`] ([`crate::media`]). Nested `@media` rules compose with `and`
-//! semantics (both the outer and inner condition must match). A rule with a
-//! malformed prelude (`media: None`) is skipped — never applied
-//! unconditionally. Other at-rules (`@supports`, `@container`, …) remain
-//! skipped (documented non-goals).
+//! - Rules inside an `@media` block are flattened **only** when the parsed
+//!   media query list matches the caller-supplied [`Viewport`]
+//!   ([`crate::media`]); nested `@media` blocks compose with `and` semantics.
+//! - Rules inside an `@container` block are flattened **only** when a
+//!   container size was supplied by the caller and the parsed condition
+//!   matches it ([`crate::container`]); a malformed prelude never matches.
+//! - Rules nested in a style rule have their selector expanded against the
+//!   enclosing rule's selector ([`gudea_css::expand_selector_list`]) before
+//!   matching, so `& .child` and `.parent &` work and `&` never needs a
+//!   special case in the matcher.
+//! - `@supports` and other at-rules remain skipped (documented non-goals).
 //!
 //! # Custom properties
 //!
@@ -62,11 +76,19 @@
 //!
 //! - `@import` is not fetched/processed — **Planned**.
 //! - Unknown property names are ignored (normal CSS behavior).
-//! - `@supports` / `@container` conditions are not evaluated — **Planned**.
+//! - `@supports` conditions are not evaluated — **Planned**.
+//! - Only a single layer level is tracked for nested `@layer a { @layer b { … } }`
+//!   (the innermost name is used); full dotted layer names are **Planned**.
 
-use gudea_css::{AtRuleBlock, QualifiedRule, Rule, Stylesheet};
+use std::collections::HashSet;
+
+use gudea_css::{
+    expand_selector_list, AtRule, AtRuleBlock, Declaration, LayerPrelude, NestedRule,
+    QualifiedRule, Rule, SelectorList, Stylesheet,
+};
 use gudea_dom::{Document, NodeId};
 
+use crate::container::{matches_container_condition, ContainerSize};
 use crate::matching;
 use crate::media::{self, Viewport};
 use crate::values::{self, Property};
@@ -107,9 +129,73 @@ pub(crate) struct Collected<'a> {
     pub custom: Vec<CustomDecl<'a>>,
 }
 
-/// Cascade key: (important, specificity, declaration order). Lexicographic
-/// ordering *is* the cascade priority order.
-type Key = (u8, (u32, u32, u32), u32);
+/// Cascade key: (important, layer rank, specificity, declaration order).
+/// Lexicographic ordering *is* the cascade priority order (larger wins).
+type Key = (u8, u32, (u32, u32, u32), u32);
+
+/// Synthetic layer name for anonymous `@layer { … }` blocks. CSS idents
+/// cannot contain NUL, so this never collides with an authored layer name.
+const ANONYMOUS_LAYER: &str = "\u{0}anonymous-layer";
+
+/// Which cascade layer a rule belongs to while the rule tree is walked.
+#[derive(Clone, Copy, Debug)]
+enum LayerRef<'a> {
+    Unlayered,
+    Named(&'a str),
+    Anonymous,
+}
+
+/// Global layer order: named layers by first appearance across all sheets,
+/// plus one trailing slot for anonymous layers.
+fn build_layer_order(sheets: &[Stylesheet]) -> Vec<String> {
+    let mut order = Vec::new();
+    let mut seen = HashSet::new();
+    for sheet in sheets {
+        for name in sheet.layer_order() {
+            if seen.insert(name.clone()) {
+                order.push(name);
+            }
+        }
+    }
+    seen.insert(ANONYMOUS_LAYER.to_string());
+    order.push(ANONYMOUS_LAYER.to_string());
+    order
+}
+
+fn layer_index(layer: LayerRef<'_>, order: &[String]) -> Option<usize> {
+    match layer {
+        LayerRef::Unlayered => None,
+        LayerRef::Named(name) => order.iter().position(|n| n.as_str() == name),
+        LayerRef::Anonymous => order.iter().position(|n| n == ANONYMOUS_LAYER),
+    }
+}
+
+/// Priority rank of a declaration's layer inside its importance class.
+/// Normal: unlayered > later layers > earlier layers. Important: reversed.
+fn layer_rank(index: Option<usize>, important: bool, layer_count: usize) -> u32 {
+    match (important, index) {
+        (false, None) => (layer_count + 1) as u32,
+        (false, Some(i)) => (i + 1) as u32,
+        (true, None) => 0,
+        (true, Some(i)) => (layer_count - i) as u32,
+    }
+}
+
+/// Context threaded through the rule-tree walk.
+#[derive(Clone, Copy)]
+struct WalkCtx<'a> {
+    viewport: Viewport,
+    container: Option<ContainerSize>,
+    layer: LayerRef<'a>,
+}
+
+/// A flattened qualified rule: concrete (already nesting-expanded) selector,
+/// its declarations, and the layer it came from.
+struct FlatRule<'a> {
+    selector: SelectorList,
+    declarations: &'a [Declaration],
+    layer: LayerRef<'a>,
+}
 
 /// Collects the cascade candidates for one element from all registered
 /// sheets (registration order = source order).
@@ -118,20 +204,29 @@ pub(crate) fn collect<'a>(
     doc: &Document,
     id: NodeId,
     viewport: Viewport,
+    container: Option<ContainerSize>,
 ) -> Collected<'a> {
+    let layer_order = build_layer_order(sheets);
+    let layer_count = layer_order.len();
+    let ctx = WalkCtx {
+        viewport,
+        container,
+        layer: LayerRef::Unlayered,
+    };
     let mut entries: Vec<Vec<(Key, &'a str)>> = (0..Property::COUNT).map(|_| Vec::new()).collect();
     let mut custom: Vec<CustomDecl<'a>> = Vec::new();
     let mut order = 0u32;
 
     for sheet in sheets {
-        // Flatten the rule tree, applying @media conditions. The resulting
-        // qualified rules are already in source order.
-        let mut flat: Vec<&'a QualifiedRule> = Vec::new();
-        walk_rules(&sheet.rules, viewport, &mut flat);
-        for q in flat {
-            // Specificity of the most specific matching selector.
+        // Flatten the rule tree (media/container conditions, nesting and
+        // layer tracking). The resulting rules are in source order.
+        let mut flat: Vec<FlatRule<'a>> = Vec::new();
+        walk_rules(&sheet.rules, ctx, None, &mut flat);
+        for fr in flat {
+            // Specificity of the most specific matching selector of the
+            // (already nesting-expanded) selector list.
             let mut best: Option<(u32, u32, u32)> = None;
-            for sel in q.selector_list.iter() {
+            for sel in fr.selector.iter() {
                 if matching::matches_selector(doc, id, sel) {
                     let spec = sel.specificity();
                     best = Some(match best {
@@ -144,8 +239,15 @@ pub(crate) fn collect<'a>(
                 Some(s) => s,
                 None => continue,
             };
-            for decl in q.declarations.iter() {
-                let key: Key = (if decl.important { 1 } else { 0 }, spec, order);
+            let layer_idx = layer_index(fr.layer, &layer_order);
+            for decl in fr.declarations {
+                let important = decl.important;
+                let key: Key = (
+                    if important { 1 } else { 0 },
+                    layer_rank(layer_idx, important, layer_count),
+                    spec,
+                    order,
+                );
                 order += 1;
                 if decl.is_custom_property {
                     custom.push(CustomDecl {
@@ -184,29 +286,113 @@ pub(crate) fn collect<'a>(
     }
 }
 
-/// Append qualified rules from `rules` in source order, descending into
-/// `@media` blocks whose conditions match this viewport.
-fn walk_rules<'a>(rules: &'a [Rule], viewport: Viewport, out: &mut Vec<&'a QualifiedRule>) {
+/// Walk a list of top-level rules in source order.
+fn walk_rules<'a>(
+    rules: &'a [Rule],
+    ctx: WalkCtx<'a>,
+    parent: Option<&SelectorList>,
+    out: &mut Vec<FlatRule<'a>>,
+) {
     for rule in rules {
         match rule {
-            Rule::Qualified(q) => out.push(q),
-            Rule::At(at) => {
-                if !at.name.eq_ignore_ascii_case("media") {
-                    continue;
-                }
-                let list = match at.media.as_ref() {
-                    Some(list) => list,
-                    None => continue, // malformed prelude: never matches
-                };
-                if !media::matches_media_query_list(list, viewport) {
-                    continue;
-                }
-                if let AtRuleBlock::Rules(inner) = &at.block {
-                    walk_rules(inner, viewport, out);
-                }
-            }
+            Rule::Qualified(q) => walk_qualified(q, ctx, parent, out),
+            Rule::At(at) => walk_at(at, ctx, parent, out),
         }
     }
+}
+
+/// Walk rules nested in a style rule's declaration block.
+fn walk_nested_rules<'a>(
+    rules: &'a [NestedRule],
+    ctx: WalkCtx<'a>,
+    parent: Option<&SelectorList>,
+    out: &mut Vec<FlatRule<'a>>,
+) {
+    for rule in rules {
+        match rule {
+            NestedRule::Style(q) => walk_qualified(q, ctx, parent, out),
+            NestedRule::At(at) => walk_at(at, ctx, parent, out),
+        }
+    }
+}
+
+/// Expand `q`'s selector against `parent` (if any), record the rule, and
+/// recurse into its own nested rules using the expanded selector as parent.
+fn walk_qualified<'a>(
+    q: &'a QualifiedRule,
+    ctx: WalkCtx<'a>,
+    parent: Option<&SelectorList>,
+    out: &mut Vec<FlatRule<'a>>,
+) {
+    let selector = match parent {
+        Some(p) => expand_selector_list(&q.selector_list, p),
+        None => q.selector_list.clone(),
+    };
+    out.push(FlatRule {
+        selector: selector.clone(),
+        declarations: &q.declarations,
+        layer: ctx.layer,
+    });
+    walk_nested_rules(&q.nested_rules, ctx, Some(&selector), out);
+}
+
+/// Descend into a conditional at-rule only when its condition holds, keeping
+/// the current layer and parent selector for nested content.
+fn walk_at<'a>(
+    at: &'a AtRule,
+    ctx: WalkCtx<'a>,
+    parent: Option<&SelectorList>,
+    out: &mut Vec<FlatRule<'a>>,
+) {
+    let inner = match &at.block {
+        AtRuleBlock::Rules(rules) => rules,
+        _ => return,
+    };
+    if at.name.eq_ignore_ascii_case("media") {
+        let list = match at.media.as_ref() {
+            Some(list) => list,
+            None => return, // malformed prelude: never matches
+        };
+        if !media::matches_media_query_list(list, ctx.viewport) {
+            return;
+        }
+        walk_rules(inner, ctx, parent, out);
+        return;
+    }
+    if at.name.eq_ignore_ascii_case("layer") {
+        let next = match &at.layer {
+            Some(LayerPrelude::Block(Some(name))) => {
+                let mut c = ctx;
+                c.layer = LayerRef::Named(name.as_str());
+                c
+            }
+            Some(LayerPrelude::Block(None)) => {
+                let mut c = ctx;
+                c.layer = LayerRef::Anonymous;
+                c
+            }
+            // `@layer a, b;` carries no rules; malformed preludes are skipped.
+            Some(LayerPrelude::Statement(_)) | None => return,
+        };
+        walk_rules(inner, next, parent, out);
+        return;
+    }
+    if at.name.eq_ignore_ascii_case("container") {
+        let size = match ctx.container {
+            Some(size) => size,
+            None => return, // no container context: never matches
+        };
+        let cond = match at.container.as_ref() {
+            Some(cond) => cond,
+            None => return, // malformed prelude: never matches
+        };
+        if !matches_container_condition(cond, size) {
+            return;
+        }
+        walk_rules(inner, ctx, parent, out);
+        return;
+    }
+    // @supports and all other at-rules are skipped (documented non-goal).
 }
 
 /// The UA-origin `display` default for a lower-cased element tag name.

@@ -72,6 +72,28 @@ impl Operation {
     }
 }
 
+impl Operation {
+    /// Inverse of [`Operation::as_str`]: parses a stable wire name.
+    ///
+    /// Unknown names return `None` so that callers can deny by default.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "read-dom" => Some(Self::ReadDom),
+            "write-dom" => Some(Self::WriteDom),
+            "network-fetch" => Some(Self::NetworkFetch),
+            "storage-read" => Some(Self::StorageRead),
+            "storage-write" => Some(Self::StorageWrite),
+            "clipboard-read" => Some(Self::ClipboardRead),
+            "clipboard-write" => Some(Self::ClipboardWrite),
+            "file-read" => Some(Self::FileRead),
+            "file-write" => Some(Self::FileWrite),
+            "credential-read" => Some(Self::CredentialRead),
+            "credential-write" => Some(Self::CredentialWrite),
+            _ => None,
+        }
+    }
+}
+
 impl fmt::Display for Operation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
@@ -723,5 +745,28 @@ mod tests {
     fn credential_operations_have_stable_names() {
         assert_eq!(Operation::CredentialRead.as_str(), "credential-read");
         assert_eq!(Operation::CredentialWrite.as_str(), "credential-write");
+    }
+
+    #[test]
+    fn operation_names_round_trip_and_unknown_names_are_rejected() {
+        let all = [
+            Operation::ReadDom,
+            Operation::WriteDom,
+            Operation::NetworkFetch,
+            Operation::StorageRead,
+            Operation::StorageWrite,
+            Operation::ClipboardRead,
+            Operation::ClipboardWrite,
+            Operation::FileRead,
+            Operation::FileWrite,
+            Operation::CredentialRead,
+            Operation::CredentialWrite,
+        ];
+        for operation in all {
+            assert_eq!(Operation::from_name(operation.as_str()), Some(operation));
+        }
+        assert_eq!(Operation::from_name(""), None);
+        assert_eq!(Operation::from_name("READ-DOM"), None);
+        assert_eq!(Operation::from_name("execute-arbitrary-code"), None);
     }
 }

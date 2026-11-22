@@ -88,6 +88,7 @@ use crate::animation::{
     MAX_ANIMATIONS, MAX_TRANSITIONS,
 };
 use crate::cascade::{self, Candidates, Collected};
+use crate::container::ContainerSize;
 use crate::matching;
 use crate::math::{MathAxis, MathBasis};
 use crate::media::Viewport;
@@ -275,6 +276,7 @@ pub(crate) fn compute_for_node(
     doc: &Document,
     id: NodeId,
     viewport: Viewport,
+    container: Option<ContainerSize>,
 ) -> ComputedStyle {
     let elem = match doc.data(id) {
         Some(NodeData::Element { .. }) => id,
@@ -297,7 +299,15 @@ pub(crate) fn compute_for_node(
     let mut root_font = INITIAL_FONT_SIZE;
     let mut style = ComputedStyle::default();
     for (i, &e) in chain.iter().enumerate() {
-        let info = compute_element(sheets, doc, e, parent.as_ref(), root_font, viewport);
+        let info = compute_element(
+            sheets,
+            doc,
+            e,
+            parent.as_ref(),
+            root_font,
+            viewport,
+            container,
+        );
         if i == 0 {
             // The root element's font-size is the `rem` base for the tree;
             // its own `rem` values resolve against the initial font-size.
@@ -317,8 +327,9 @@ fn compute_element(
     parent: Option<&ParentInfo>,
     root_font: f32,
     viewport: Viewport,
+    container: Option<ContainerSize>,
 ) -> ParentInfo {
-    let Collected { candidates, custom } = cascade::collect(sheets, doc, id, viewport);
+    let Collected { candidates, custom } = cascade::collect(sheets, doc, id, viewport, container);
     // Custom properties inherit from the parent's resolved environment; own
     // declarations override inherited ones at the same name.
     let empty: CustomEnv = Vec::new();

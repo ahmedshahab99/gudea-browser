@@ -7,6 +7,23 @@ number appears here without a live measurement behind it; see
 feature matrix and [documentation/benchmarks.md](documentation/benchmarks.md)
 for how measurements are produced.
 
+## Wave 15 (9 parallel squads)
+
+- Process supervisor with typed length-prefixed IPC and capability attestation
+  (fake children in tests; no OS sandbox applied).
+- Host-driven JS cycle collector with measured, idempotent stats.
+- HTTP/2 multiplexed streams with per-stream flow control and error isolation.
+- Audited extension content-script execution in the shared page realm.
+- Cascade layers (including !important reversal), container-query and nesting
+  evaluation in the style engine.
+- Optional wGPU raster backend; software rasterizer remains the default.
+- History/bookmarks/downloads panels in the native window.
+- WPT-style conformance slice c95–c102 (128 real engine checks).
+- Visible form controls and `gudea forms` submission data in the CLI.
+
+Verification: 3784 tests passed, 0 failed; conformance 102 files / 395
+scenarios / 393 verified / 1 allowlisted / 0 failing / 1 pending; audits clean.
+
 ## Wave 14 (10 parallel squads)
 
 - Animation interpolation/easing with injected clock and animated layout

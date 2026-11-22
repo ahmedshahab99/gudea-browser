@@ -1,12 +1,21 @@
-//! Keyboard precedence between the DevTools overlay, the command palette and
-//! the address bar.
+//! Keyboard precedence between the DevTools overlay, the history/bookmarks/
+//! downloads panels, the command palette and the address bar.
 //!
 //! This is a pure routing table: no window, GPU or winit types are involved,
-//! so the precedence rule is directly unit-testable. The two overlays are
-//! mutually exclusive — opening one closes the other — which makes the rule
-//! unambiguous: **DevTools > command palette > address bar**.
+//! so the precedence rule is directly unit-testable. The overlays are mutually
+//! exclusive — opening one closes the others — which makes the rule
+//! unambiguous:
+//!
+//! **DevTools > panels > command palette > address bar**
+//!
+//! Concretely, while DevTools owns input it swallows ordinary keys; only the
+//! dedicated overlay-switch chords (`Ctrl+K`, `Ctrl+H`, `Ctrl+B`, `Ctrl+J`)
+//! move focus to another overlay. Panels swallow ordinary keys the same way,
+//! but additionally accept `Tab`/`Up`/`Down`/`Enter`/`Escape`. `F12` always
+//! returns to DevTools and `Ctrl+K` always returns to the palette.
 
 use crate::navigation::InputKey;
+use crate::panels::PanelKind;
 
 /// Which keyboard consumer currently owns input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -15,6 +24,8 @@ pub enum OverlayFocus {
     Page,
     /// Ctrl+K command palette is open.
     Palette,
+    /// A history/bookmarks/downloads panel is open.
+    Panels,
     /// F12 DevTools overlay is open.
     DevTools,
 }
@@ -26,27 +37,36 @@ pub enum KeyRoute {
     DevTools(InputKey),
     /// Deliver to the command palette state machine.
     Palette(InputKey),
+    /// Deliver to the history/bookmarks/downloads panel state machine.
+    Panels(InputKey),
     /// Deliver to the address buffer / normal page bindings.
     Address(InputKey),
     /// Close the palette (if any) and open DevTools for the active tab.
     OpenDevTools,
     /// Close DevTools (if any) and open the command palette.
     OpenPalette,
+    /// Close the other overlays and open/toggle one of the three panels.
+    OpenPanel(PanelKind),
 }
 
-/// Resolves precedence for one key.
+/// Resolves precedence for one key (see the module docs for the full rule).
 ///
-/// * With DevTools open it consumes every key except Ctrl+K, which switches
-///   directly to the palette. F12 is delivered to DevTools so it closes.
-/// * With the palette open, F12 switches to DevTools; everything else (including
-///   a second Ctrl+K) stays with the palette.
-/// * With no overlay, F12 opens DevTools, Ctrl+K opens the palette, and all
-///   other keys keep their existing address-bar/page bindings.
+/// The three "open overlay" chords are always global switches; every other key
+/// is delivered to the single overlay that currently owns input, or to the
+/// address bar when no overlay is open.
 pub fn route_key(focus: OverlayFocus, key: InputKey) -> KeyRoute {
+    if let Some(kind) = panel_chord(&key) {
+        return KeyRoute::OpenPanel(kind);
+    }
     match focus {
         OverlayFocus::DevTools => match key {
             InputKey::OpenPalette => KeyRoute::OpenPalette,
             other => KeyRoute::DevTools(other),
+        },
+        OverlayFocus::Panels => match key {
+            InputKey::OpenPalette => KeyRoute::OpenPalette,
+            InputKey::ToggleDevTools => KeyRoute::OpenDevTools,
+            other => KeyRoute::Panels(other),
         },
         OverlayFocus::Palette => match key {
             InputKey::ToggleDevTools => KeyRoute::OpenDevTools,
@@ -57,6 +77,17 @@ pub fn route_key(focus: OverlayFocus, key: InputKey) -> KeyRoute {
             InputKey::OpenPalette => KeyRoute::OpenPalette,
             other => KeyRoute::Address(other),
         },
+    }
+}
+
+/// Maps Ctrl+H/Ctrl+B/Ctrl+J to a panel. Kept separate so the switch chords
+/// are checked before per-focus consumption.
+fn panel_chord(key: &InputKey) -> Option<PanelKind> {
+    match key {
+        InputKey::OpenHistory => Some(PanelKind::History),
+        InputKey::OpenBookmarks => Some(PanelKind::Bookmarks),
+        InputKey::OpenDownloads => Some(PanelKind::Downloads),
+        _ => None,
     }
 }
 
@@ -80,8 +111,18 @@ mod tests {
             InputKey::ClearBrowsingData,
             InputKey::Tab,
             InputKey::ToggleDevTools,
+            InputKey::OpenHistory,
+            InputKey::OpenBookmarks,
+            InputKey::OpenDownloads,
             InputKey::Other,
         ]
+    }
+
+    fn is_panel_chord(key: &InputKey) -> bool {
+        matches!(
+            key,
+            InputKey::OpenHistory | InputKey::OpenBookmarks | InputKey::OpenDownloads
+        )
     }
 
     #[test]
@@ -157,9 +198,9 @@ mod tests {
     }
 
     #[test]
-    fn palette_swallows_keys_other_than_f12() {
+    fn palette_swallows_keys_other_than_f12_and_panel_chords() {
         for key in all_keys() {
-            if key == InputKey::ToggleDevTools {
+            if key == InputKey::ToggleDevTools || is_panel_chord(&key) {
                 continue;
             }
             assert_eq!(
@@ -180,10 +221,11 @@ mod tests {
     #[test]
     fn routing_is_total_for_every_focus_and_key() {
         // A match that forgot a variant would make this loop panic or leave a
-        // key unrouted; every combination must produce one of five routes.
+        // key unrouted; every combination must produce exactly one route.
         for focus in [
             OverlayFocus::Page,
             OverlayFocus::Palette,
+            OverlayFocus::Panels,
             OverlayFocus::DevTools,
         ] {
             for key in all_keys() {
@@ -192,11 +234,91 @@ mod tests {
                     route,
                     KeyRoute::DevTools(_)
                         | KeyRoute::Palette(_)
+                        | KeyRoute::Panels(_)
                         | KeyRoute::Address(_)
                         | KeyRoute::OpenDevTools
                         | KeyRoute::OpenPalette
+                        | KeyRoute::OpenPanel(_)
                 ));
             }
+        }
+    }
+
+    #[test]
+    fn page_mode_panel_chords_open_the_three_panels() {
+        assert_eq!(
+            route_key(OverlayFocus::Page, InputKey::OpenHistory),
+            KeyRoute::OpenPanel(PanelKind::History)
+        );
+        assert_eq!(
+            route_key(OverlayFocus::Page, InputKey::OpenBookmarks),
+            KeyRoute::OpenPanel(PanelKind::Bookmarks)
+        );
+        assert_eq!(
+            route_key(OverlayFocus::Page, InputKey::OpenDownloads),
+            KeyRoute::OpenPanel(PanelKind::Downloads)
+        );
+    }
+
+    #[test]
+    fn panel_chords_are_global_switches_from_every_focus() {
+        for focus in [
+            OverlayFocus::Page,
+            OverlayFocus::Palette,
+            OverlayFocus::Panels,
+            OverlayFocus::DevTools,
+        ] {
+            for (key, kind) in [
+                (InputKey::OpenHistory, PanelKind::History),
+                (InputKey::OpenBookmarks, PanelKind::Bookmarks),
+                (InputKey::OpenDownloads, PanelKind::Downloads),
+            ] {
+                assert_eq!(
+                    route_key(focus, key),
+                    KeyRoute::OpenPanel(kind),
+                    "panel chords must win over any focus"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn panels_receive_navigation_keys_and_swallow_ordinary_ones() {
+        for key in [
+            InputKey::Tab,
+            InputKey::Up,
+            InputKey::Down,
+            InputKey::Enter,
+            InputKey::Escape,
+            InputKey::Char('a'),
+            InputKey::Reload,
+        ] {
+            assert_eq!(
+                route_key(OverlayFocus::Panels, key.clone()),
+                KeyRoute::Panels(key)
+            );
+        }
+    }
+
+    #[test]
+    fn overlay_switch_keys_win_while_panels_are_open() {
+        assert_eq!(
+            route_key(OverlayFocus::Panels, InputKey::ToggleDevTools),
+            KeyRoute::OpenDevTools
+        );
+        assert_eq!(
+            route_key(OverlayFocus::Panels, InputKey::OpenPalette),
+            KeyRoute::OpenPalette
+        );
+    }
+
+    #[test]
+    fn devtools_swallows_panel_navigation_keys() {
+        for key in [InputKey::Tab, InputKey::Up, InputKey::Down, InputKey::Enter] {
+            assert_eq!(
+                route_key(OverlayFocus::DevTools, key.clone()),
+                KeyRoute::DevTools(key)
+            );
         }
     }
 }

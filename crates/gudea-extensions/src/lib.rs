@@ -1,14 +1,19 @@
 //! # gudea-extensions
 //!
-//! GUDEA's permissioned extension platform **data model**: a small first-party
-//! JSON parser/serializer, strict manifest validation, a deterministic
+//! GUDEA's permissioned extension platform: a small first-party JSON
+//! parser/serializer, strict manifest validation, a deterministic
 //! install/enable/disable registry with capability-checked, deny-by-default
-//! host access decisions, and content-script URL matching. All first-party
-//! Rust using **`std` only**, with no dependencies beyond the first-party
-//! `gudea-security` crate and `#![forbid(unsafe_code)]`.
+//! host access decisions, content-script URL matching, and a runner that
+//! *actually executes* matching content scripts in a caller-supplied
+//! `gudea_webapi::Runtime`. All first-party Rust using **`std` only** with
+//! first-party path dependencies and `#![forbid(unsafe_code)]`.
 //!
-//! The crate computes *decisions as data*. It does not fetch resources, run
-//! JavaScript, manipulate the DOM, display UI, or hold process privileges.
+//! Most of the crate computes *decisions as data* and never executes code.
+//! The one integration point is [`runner::ContentScriptRunner`]: it selects
+//! scripts with [`matcher::ContentScriptMatcher`], gates each one through an
+//! audited permission decision, loads source from a caller-supplied provider
+//! and evaluates it with `gudea_webapi::Runtime::eval`. Scripts run in the
+//! **same runtime as the page — no isolated world** (see [`runner`]).
 //!
 //! ## Modules
 //!
@@ -24,6 +29,9 @@
 //!   payload bytes and device ids never leave `gudea-sync`.
 //! * [`matcher`] — [`ContentScriptMatcher`]: URL → (extension, file list)
 //!   decisions, with no script execution.
+//! * [`runner`] — [`ContentScriptRunner`]: audited, permission-gated execution
+//!   of matched scripts in a shared `gudea_webapi::Runtime`, with per-extension
+//!   console capture and duplicate-run prevention. **No isolated realm.**
 //!
 //! ## Example
 //!
@@ -61,15 +69,22 @@
 //!
 //! ## Explicit non-goals (nothing here is claimed as implemented)
 //!
-//! * **No JavaScript sandbox or execution** of any kind (no engine, worker,
-//!   renderer, or injection mechanism).
+//! * **No isolated world / sandbox.** Content scripts are evaluated in the
+//!   *same* runtime and JS realm as the page (see [`runner`]). There is no
+//!   separate interpreter, no wrapped globals and no post-injection capability
+//!   gate; adding one would be an engine change, not a change here.
+//! * **No background pages / service workers** and no extension lifecycle
+//!   beyond install/enable/disable/uninstall.
+//! * **No messaging between extension and page beyond the shared runtime.**
+//!   Interaction happens only through shared DOM, globals, timers and console;
+//!   there are no `chrome.*`/`browser.*` APIs, no native messaging and no
+//!   message-passing channel.
 //! * **No extension UI** (no toolbar, popup, options page, or dashboard).
 //! * **No signed or verified packages** — manifests are plain JSON; integrity
 //!   and provenance are out of scope.
 //! * **No update service** (no version checks, downloads, or auto-update).
 //! * No persistence: the registry and audit log live in memory only.
-//! * No extension messaging APIs, no native messaging, no privileged host
-//!   access beyond the documented host patterns.
+//! * No privileged host access beyond the documented host patterns.
 
 #![forbid(unsafe_code)]
 
@@ -77,6 +92,7 @@ pub mod json;
 pub mod manifest;
 pub mod matcher;
 pub mod registry;
+pub mod runner;
 
 pub use json::{Json, JsonError, JsonErrorKind};
 pub use manifest::{
@@ -88,3 +104,4 @@ pub use registry::{
     AuditAction, AuditEntry, Decision, DenyCause, ExtensionId, ExtensionRegistry,
     InstalledExtension, RegistryError, SyncAccessError,
 };
+pub use runner::{ContentScriptRunner, RunReport, ScriptOutcome, ScriptRun};

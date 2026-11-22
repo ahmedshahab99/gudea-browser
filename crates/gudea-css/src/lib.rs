@@ -76,6 +76,10 @@
 //!   digits, all non-ASCII `>= U+0080`) — **Implemented and tested**.
 //! - CSS Nesting: `&` selectors, nested style rules and nested at-rules are
 //!   kept as structured AST nodes with parent-aware specificity —
+//!   **Implemented and tested**. [`nesting::expand_selector_list`] expands a
+//!   nested selector against its parent (including `& .child`, `.parent &`,
+//!   bare `&`, implicit descendant and selector-list cross products) into a
+//!   concrete `&`-free selector list for the style engine to match —
 //!   **Implemented and tested**.
 //! - [`layer`]: `@layer` statement/block preludes and layer order as data
 //!   ([`stylesheet::Stylesheet::layer_order`]) — **Implemented and tested**.
@@ -95,10 +99,11 @@
 //!   parsed here but evaluation needs a viewport context and happens in
 //!   `gudea-engine` — **Implemented there**.
 //! - `@supports` condition *evaluation* in this crate: the prelude AST is
-//!   parsed by [`supports`] but evaluation needs the style engine —
-//!   **Implemented there**. Likewise `@container` conditions are parsed by
-//!   [`container`] but **not evaluated** here. Cascade **layer priority** is
-//!   not applied either: layer order is available as data only.
+//!   parsed by [`supports`] but evaluation needs the style engine. Likewise
+//!   [`container`] conditions are parsed here and evaluated by `gudea-engine`,
+//!   and cascade **layer priority** is applied there using
+//!   [`stylesheet::Stylesheet::layer_order`]. Neither is evaluated in this
+//!   crate — **Implemented in `gudea-engine`**.
 //! - Animations / transitions (`@keyframes` bodies are stored as raw
 //!   at-rule blocks only) — **Planned**.
 //! - Flex/any property *value semantics*: every declaration value is
@@ -116,7 +121,9 @@
 //!   `:target`, `:lang()`, `::part()`, `::slotted()`, …): currently rejected,
 //!   causing the owning rule to be dropped with a recorded error —
 //!   **Planned**.
-//! - `@scope` and multi-level `&` selector substitution — **Planned**.
+//! - `@scope` and multi-level `&` substitution in one call — **Planned**
+//!   ([`nesting::expand_selector_list`] expands one level; the engine repeats
+//!   it while walking deeper nested rules).
 //!
 //! See each module's documentation for its own detailed coverage section.
 //!
@@ -138,6 +145,7 @@ pub mod grid;
 pub mod layer;
 pub mod math;
 pub mod media;
+pub mod nesting;
 pub mod parser;
 pub mod selector;
 pub mod stylesheet;
@@ -160,6 +168,7 @@ pub use media::{
     parse_media_query_list, parse_media_query_list_from_str, MediaCondition, MediaFeature,
     MediaModifier, MediaParseError, MediaQuery, MediaQueryList, MediaType, MediaValue,
 };
+pub use nesting::expand_selector_list;
 pub use parser::{parse_stylesheet, ParsedStylesheet};
 pub use selector::{
     parse_selectors, AttrOp, CaseFlag, Combinator, CompoundSelector, NsPrefix, PseudoClass,

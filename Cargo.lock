@@ -885,6 +885,7 @@ version = "0.1.0"
 dependencies = [
  "gudea-security",
  "gudea-sync",
+ "gudea-webapi",
 ]
 
 [[package]]
@@ -927,6 +928,9 @@ dependencies = [
 [[package]]
 name = "gudea-platform"
 version = "0.1.0"
+dependencies = [
+ "gudea-security",
+]
 
 [[package]]
 name = "gudea-privacy"
@@ -942,6 +946,7 @@ dependencies = [
  "gudea-font",
  "gudea-layout",
  "image",
+ "wgpu",
 ]
 
 [[package]]

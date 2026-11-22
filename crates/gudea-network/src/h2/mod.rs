@@ -24,6 +24,12 @@
 //!   stream. It performs the handshake, sends a simple GET, receives
 //!   `HEADERS` + `DATA`, assembles [`H2FetchResponse`], and turns `GOAWAY` and
 //!   `RST_STREAM` into typed errors. No real network is used by the tests.
+//! * [`multiplex`] — [`H2Multiplexer`] adds concurrent streams over one
+//!   injected `Read + Write` transport: a four-state [`H2Stream`] machine with
+//!   per-stream flow-control windows, `HEADERS`/`DATA`/trailers assembly,
+//!   `RST_STREAM`/`GOAWAY` recorded as data, and per-stream error isolation.
+//!   `pump()` decodes every available frame and dispatches it to the right
+//!   stream. The single-stream [`H2Connection`] remains unchanged.
 //!
 //! # Explicit non-goals (never faked)
 //!
@@ -32,16 +38,14 @@
 //! * **No dynamic HPACK table.** Incremental-indexing representations,
 //!   dynamic-table size updates and indices greater than 61 are rejected
 //!   with [`H2Error::DynamicTableUnsupported`]. Decoding is stateless.
-//! * **No multiplexed concurrent streams.** [`H2Connection`] handles one
-//!   request/response exchange at a time. Per-stream flow control is recorded
-//!   but never used to send DATA.
 //! * **No server push** (`PUSH_PROMISE` and `CONTINUATION` are preserved as
 //!   opaque `Unknown`/rejected frames; they are not implemented).
 //! * **No TLS integration yet.** The injected stream is expected to already
 //!   be a trusted byte transport (for example a rustls stream); this module
 //!   does not negotiate ALPN or open sockets.
-//! * **No DATA sending, trailers, request bodies, priorities scheduling, or
-//!   connection migration.** `PRIORITY` is encoded/decoded as data only.
+//! * **No priority tree or scheduling.** `PRIORITY` is encoded/decoded as data
+//!   only. No connection migration. [`H2Connection`] itself still handles one
+//!   exchange at a time; use [`H2Multiplexer`] for concurrency.
 //!
 //! # Coverage
 //!
@@ -50,16 +54,21 @@
 //!   bookkeeping — **Implemented and tested.**
 //! * HPACK static-table / literal subset — **Implemented and tested.**
 //! * Single-stream GET connection state machine — **Implemented and tested.**
-//! * Huffman, dynamic table, multiplexing, push, TLS, DATA bodies —
-//!   **Planned** (see above).
+//! * Multiplexed streams, per-stream flow control, trailers, error isolation —
+//!   **Implemented and tested.**
+//! * Huffman, dynamic table, push, priority scheduling, TLS —
+//!   **Planned / non-goals** (see above).
 
 use std::fmt;
 
 pub mod connection;
 pub mod frame;
 pub mod hpack;
+pub mod multiplex;
 pub mod settings;
 
+#[cfg(test)]
+mod multiplex_tests;
 #[cfg(test)]
 mod tests;
 
@@ -69,6 +78,10 @@ pub use frame::{
     Frame, FrameType,
 };
 pub use hpack::{decode_headers, encode_request_headers, HeaderList};
+pub use multiplex::{
+    H2Multiplexer, H2MultiplexerState, H2Stream, H2StreamError, H2StreamResponse, H2StreamState,
+    MAX_STREAM_BODY,
+};
 pub use settings::{
     client_preface, encode_settings, error_code, settings_ack, PeerSettings, Setting, WindowState,
 };

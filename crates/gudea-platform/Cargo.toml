@@ -1,10 +1,14 @@
 [package]
 name = "gudea-platform"
-description = "GUDEA Platform — OS detection, static capability data and process-launch plans as data; std-only, no unsafe, no OS enforcement."
+description = "GUDEA Platform — OS detection, typed process supervision and length-prefixed JSON IPC as data. Uses std::process only; no unsafe, no OS sandbox enforcement."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-# std-only per workspace policy: no dependencies, no unsafe, no OS calls.
+# std-only per workspace policy: no third-party dependencies, no unsafe.
+# Intra-workspace path dependency for the site-isolation and attestation data
+# types. This cycle with gudea-security's dev-dependency is dev-only and is
+# accepted by Cargo; it introduces no external code.
+gudea-security = { path = "../gudea-security" }
