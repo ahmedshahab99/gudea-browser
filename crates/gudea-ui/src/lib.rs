@@ -49,6 +49,15 @@
 //!   re-evaluated for the new size.
 //! * GPU upload of the combined (chrome + overlay + page) RGBA buffer as one texture,
 //!   nearest-filtered onto a fullscreen triangle, plus resize handling.
+//! * An opt-in **process-backed navigation demonstration** ([`process_navigator`]):
+//!   `--process-backed` (or Ctrl+P in the window) enables a `ProcessSupervisor`
+//!   that reuses or spawns a child when navigation crosses a site boundary,
+//!   attests `read-dom`, and dispatches a typed IPC render request. The child's
+//!   pixel hash is used **as data only**; the parent still renders locally for
+//!   display. This duplicates the engine work deliberately ([`child`]).
+//! * A `--child-mode <id>` branch of `gudea-window` ([`child`]) that serves one
+//!   IPC render request and writes back a hash of the rendered pixels, without
+//!   creating a window.
 //! * A pure, unit-tested CLI/options layer, tab model, chrome HTML generator,
 //!   ASCII preview helper, address-entry buffer, and RGBA padding helper.
 //!
@@ -64,12 +73,18 @@
 //!   are displayed as data, not clickable DOM widgets. DevTools has no live
 //!   protocol, mouse inspection or JS console.
 //! * Real font shaping and GPU-accelerated engine rasterization.
-//! * Sandboxing and site isolation — no isolation claims are made here.
+//! * **No sandboxing.** The process-backed mode is a demonstration of process
+//!   launching, placement decisions and typed IPC. Children inherit the
+//!   ordinary OS security context; no Job Object, namespace, seccomp, privilege
+//!   drop or resource limit is applied. Site isolation here is a string-key
+//!   decision model, not an OS boundary, and attestation is policy data. The
+//!   child is **not** a sandboxed renderer.
 //! * Navigation performs a blocking fetch on the UI thread; no HSTS, cache
 //!   integration or cookie-jar wiring is present.
 
 #![forbid(unsafe_code)]
 
+pub mod child;
 pub mod chrome;
 pub mod devtools_ui;
 pub mod navigation;
@@ -77,23 +92,32 @@ pub mod options;
 pub mod palette;
 pub mod panels;
 pub mod pixels;
+pub mod process_navigator;
 pub mod reader;
 pub mod scripts;
 pub mod settings;
 pub mod window;
 
+pub use child::{
+    handle_request as handle_child_request, is_hash_payload, pixel_hash, run_child_mode,
+    serve_one_request, ChildResult, CHILD_VIEWPORT_WIDTH, HASH_PREFIX,
+};
 pub use chrome::{
     ascii_preview, chrome_html, compose_frame, composite_chrome_above_page, composite_overlay_at,
     escape_html, omnibox_text, render_chrome, render_overlay, BrowserTabs, RenderedChrome, Tab,
 };
 pub use devtools_ui::{route_key, KeyRoute, OverlayFocus};
 pub use navigation::{load_location, AddressInput, InputAction, InputKey};
-pub use options::{parse_args, usage, PageSource, UiOptions};
+pub use options::{parse_args, parse_child_mode, usage, PageSource, UiOptions};
 pub use palette::{palette_html, Command, CommandPalette, PaletteAction, PaletteKey};
 pub use panels::{
     bookmark_rows, download_rows, format_progress, format_timestamp_ms, history_rows,
     load_panel_data, panel_html, PanelAction, PanelData, PanelKey, PanelKind, PanelRow, PanelState,
     BOOKMARKS_STORE_FILE, DOWNLOADS_STORE_FILE, HISTORY_STORE_FILE, MAX_PANEL_ROWS,
+};
+pub use process_navigator::{
+    default_attestation, FallbackReason, PlacementDecision, ProcessBackedNavigator,
+    ProcessNavigationResult, RenderReceipt, RENDER_OPERATION, RENDER_OPERATION_NAME,
 };
 pub use reader::{to_reader_html, Block, BlockKind, ReaderArticle};
 pub use scripts::{

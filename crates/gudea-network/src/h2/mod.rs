@@ -30,6 +30,14 @@
 //!   `RST_STREAM`/`GOAWAY` recorded as data, and per-stream error isolation.
 //!   `pump()` decodes every available frame and dispatches it to the right
 //!   stream. The single-stream [`H2Connection`] remains unchanged.
+//! * [`session`] — [`H2FetchSession`] is the fetch-facing wrapper over
+//!   [`H2Multiplexer`]. `request(method, url, headers, body)` assembles a
+//!   typed [`H2FetchResponse`] from HEADERS + DATA; `begin_request`/`pump`/
+//!   `take_response` expose concurrent streams. [`ProtocolPreference`]
+//!   (`Auto`/`H1Only`/`H2Only`) is policy data checked against the
+//!   caller-supplied [`NegotiatedProtocol`]; no ALPN is performed here.
+//!   [`crate::fetch::FetchSession`] can opt into h2 through an optional
+//!   transport factory; the default path is still HTTP/1.1.
 //!
 //! # Explicit non-goals (never faked)
 //!
@@ -40,9 +48,13 @@
 //!   with [`H2Error::DynamicTableUnsupported`]. Decoding is stateless.
 //! * **No server push** (`PUSH_PROMISE` and `CONTINUATION` are preserved as
 //!   opaque `Unknown`/rejected frames; they are not implemented).
-//! * **No TLS integration yet.** The injected stream is expected to already
+//! * **No TLS/ALPN automation.** The injected stream is expected to already
 //!   be a trusted byte transport (for example a rustls stream); this module
-//!   does not negotiate ALPN or open sockets.
+//!   does not negotiate ALPN or open sockets. The caller reports the
+//!   negotiated protocol as data and a [`ProtocolPreference`] decides whether
+//!   to use it. No h2c upgrade either.
+//! * **No server push.** `PUSH_PROMISE` is preserved as an opaque `Unknown`
+//!   frame and never opens a stream.
 //! * **No priority tree or scheduling.** `PRIORITY` is encoded/decoded as data
 //!   only. No connection migration. [`H2Connection`] itself still handles one
 //!   exchange at a time; use [`H2Multiplexer`] for concurrency.
@@ -56,8 +68,11 @@
 //! * Single-stream GET connection state machine — **Implemented and tested.**
 //! * Multiplexed streams, per-stream flow control, trailers, error isolation —
 //!   **Implemented and tested.**
-//! * Huffman, dynamic table, push, priority scheduling, TLS —
-//!   **Planned / non-goals** (see above).
+//! * Fetch-facing GET/POST session, typed response assembly, protocol
+//!   preference decisions, cache/cookie integration — **Implemented and
+//!   tested.**
+//! * Huffman, dynamic table, push, priority scheduling, TLS/ALPN automation,
+//!   h2c upgrade, HTTP/3 — **Planned / non-goals** (see above).
 
 use std::fmt;
 
@@ -65,8 +80,11 @@ pub mod connection;
 pub mod frame;
 pub mod hpack;
 pub mod multiplex;
+pub mod session;
 pub mod settings;
 
+#[cfg(test)]
+mod fetch_session_tests;
 #[cfg(test)]
 mod multiplex_tests;
 #[cfg(test)]
@@ -77,11 +95,12 @@ pub use frame::{
     data, decode_frame, go_away, headers, ping, ping_ack, priority, rst_stream, window_update,
     Frame, FrameType,
 };
-pub use hpack::{decode_headers, encode_request_headers, HeaderList};
+pub use hpack::{decode_headers, encode_extra_request_headers, encode_request_headers, HeaderList};
 pub use multiplex::{
     H2Multiplexer, H2MultiplexerState, H2Stream, H2StreamError, H2StreamResponse, H2StreamState,
     MAX_STREAM_BODY,
 };
+pub use session::{H2FetchError, H2FetchSession, NegotiatedProtocol, ProtocolPreference};
 pub use settings::{
     client_preface, encode_settings, error_code, settings_ack, PeerSettings, Setting, WindowState,
 };

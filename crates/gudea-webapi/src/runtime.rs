@@ -529,6 +529,7 @@ fn adopt_node(
         Some(NodeData::Element {
             tag_name,
             attributes,
+            ..
         }) => {
             let id = dst.create_element(tag_name);
             for attr in attributes {

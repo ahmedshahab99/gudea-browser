@@ -302,6 +302,17 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
+        // `@page` bodies are descriptor lists (not rule lists), so they are
+        // retained as raw text for serialization. Parse the size/margin
+        // descriptors into additive structured data on top of that raw text.
+        let page = if name.eq_ignore_ascii_case("page") {
+            match &block {
+                AtRuleBlock::Raw(text) => crate::page::parse_page_rule(&prelude, text),
+                _ => None,
+            }
+        } else {
+            None
+        };
         Some(AtRule {
             name,
             prelude,
@@ -309,6 +320,7 @@ impl<'a> Parser<'a> {
             supports,
             layer,
             container,
+            page,
             block,
         })
     }

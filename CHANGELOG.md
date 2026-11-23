@@ -7,6 +7,27 @@ number appears here without a live measurement behind it; see
 feature matrix and [documentation/benchmarks.md](documentation/benchmarks.md)
 for how measurements are produced.
 
+## Wave 16 (10 parallel squads)
+
+- `async`/`await` and generators in the JS engine via deterministic replay
+  over the microtask queue; host-driven collection remains explicit.
+- HTTP/2 fetch integration with protocol-preference data and the existing
+  cache/cookie/privacy paths.
+- Opt-in process-backed navigation demo with typed IPC and capability
+  attestation (children are NOT sandboxed).
+- GPU backend parity: text atlas, gradients, shadows and offscreen group
+  compositing; software rasterizer remains the default.
+- MessageChannel/MessagePort with transfer lists; threadless host pumping.
+- CSS fragmentation subset: `break-*`, `@page` data and page-band slicing.
+- SVG/MathML foreign content with namespace-aware DOM and serialization.
+- New `gudea-a11y` crate: DOM+layout → accessibility tree with ARIA data.
+- Encrypted sync transport (ChaCha20-Poly1305 + PBKDF2).
+- WPT-style conformance c103–c110; 10 pending rows are honestly labelled.
+
+Verification: 4199 tests passed, 0 failed; conformance 110 files / 414
+scenarios / 403 verified / 1 allowlisted / 0 failing / 10 pending; audits
+clean.
+
 ## Wave 15 (9 parallel squads)
 
 - Process supervisor with typed length-prefixed IPC and capability attestation

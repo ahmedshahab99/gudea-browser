@@ -545,6 +545,38 @@ fn compute_element(
             _ => None,
         },
     );
+    // Fragmentation properties: non-inherited enum values (explicit
+    // `inherit` works). See `crate::style::BreakValue` for the subset.
+    out.break_before = resolve_with(
+        &cands,
+        Property::BreakBefore,
+        pv(parent, |s| s.break_before, init.break_before),
+        init.break_before,
+        |spec| match spec {
+            SpecValue::BreakValue(v) => Some(v),
+            _ => None,
+        },
+    );
+    out.break_after = resolve_with(
+        &cands,
+        Property::BreakAfter,
+        pv(parent, |s| s.break_after, init.break_after),
+        init.break_after,
+        |spec| match spec {
+            SpecValue::BreakValue(v) => Some(v),
+            _ => None,
+        },
+    );
+    out.break_inside = resolve_with(
+        &cands,
+        Property::BreakInside,
+        pv(parent, |s| s.break_inside, init.break_inside),
+        init.break_inside,
+        |spec| match spec {
+            SpecValue::BreakValue(v) => Some(v),
+            _ => None,
+        },
+    );
     // CSS table properties: all non-inherited (explicit `inherit` works) and
     // the `border-spacing` lengths resolve to pixels at compute time.
     out.border_collapse = resolve_with(

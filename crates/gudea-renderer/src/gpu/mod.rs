@@ -18,37 +18,47 @@
 //! | --- | --- |
 //! | [`DisplayCommand::FillRect`] | solid textured-free quad, src-over blend |
 //! | [`DisplayCommand::DrawBorder`] | lowered to four non-overlapping rects (top/bottom/left/right) |
-//! | [`DisplayCommand::PushClip`] / `PopClip` | device-space integer scissor rects, intersected |
-//! | [`DisplayCommand::PushLayer`] / `PopLayer` | group opacity **approximated** as per-draw alpha (see below) |
+//! | [`DisplayCommand::PushClip`] / `PopClip` | device-space integer scissor rects, intersected; also applied to group compositing at pop |
+//! | [`DisplayCommand::PushLayer`] / `PopLayer` | real group opacity via an offscreen RGBA8 texture, composited once at pop |
 //! | [`DisplayCommand::DrawImage`] | textured quad (nearest or bilinear sampler) |
+//! | [`DisplayCommand::DrawText`] | CPU coverage masks from `gudea-font` packed into a bounded glyph atlas (512×512, cached by face/size/glyph), drawn as textured quads; requires a configured font engine |
+//! | [`DisplayCommand::FillGradient`] | gradient quad; a small WGSL shader interpolates up to 8 sorted stops in sRGB space |
+//! | [`DisplayCommand::DrawShadow`] | CPU box-blurred coverage uploaded as an alpha-mask texture and drawn as a textured quad |
 //! | [`DisplayCommand::PushTransform`] / `PopTransform` | affine corners mapped to an **axis-aligned bounding quad** (approximation) |
 //!
 //! # Documented approximations and non-goals
 //!
-//! * **Group opacity is per-draw alpha.** The software path renders each layer
-//!   into an offscreen texture so overlapping primitives blend once at pop
-//!   time. The GPU path has no offscreen layer pass: every draw inside a layer
-//!   simply multiplies its source alpha by the product of enclosing layer
-//!   opacities. Two overlapping opaque primitives inside a 0.5 layer therefore
-//!   composite twice (0.75 alpha) instead of once (0.5). This is an
-//!   approximation, not group opacity, and is never claimed to be pixel-exact
-//!   with the software path.
-//! * **No text shaping / text rasterization on GPU.**
-//!   [`DisplayCommand::DrawText`] is skipped in the GPU path. It is not faked:
-//!   text using the GPU path is absent, and callers that need text must use
-//!   the software rasterizer or composite a CPU-rendered texture themselves.
-//! * **No gradients or shadows on GPU.**
-//!   [`DisplayCommand::FillGradient`] and [`DisplayCommand::DrawShadow`] are
-//!   skipped. The software path remains the reference for those effects.
+//! * **Group opacity is a real offscreen pass.** [`translate::build_gpu_passes`]
+//!   pairs layer markers into a tree and plans one offscreen render pass per
+//!   group. The group texture is composited into its parent once, at pop, with
+//!   the layer opacity and the clip active at pop time (matching the software
+//!   rasterizer's clip stacking). Child draws carry only their own opacity;
+//!   the old per-draw-alpha approximation is gone.
+//! * **Text is shaped and rasterized on the CPU.** [`DisplayCommand::DrawText`]
+//!   uses `gudea-font` (rustybuzz + skrifa) coverage masks uploaded as a
+//!   bounded 512×512 glyph atlas. Nothing is faked: without a configured
+//!   [`GpuSurface::with_fonts`] / [`GpuRasterizer::with_fonts`] the run is
+//!   skipped, and masked glyphs that do not fit the bounded atlas are skipped
+//!   and counted (see [`translate::GlyphAtlas::overflow`]).
+//! * **Gradients interpolate in sRGB.** The WGSL shader lerps gamma-encoded
+//!   channel values, matching the software rasterizer's documented behavior.
+//!   No linear-light interpolation and no color management. Stops beyond
+//!   [`MAX_GRADIENT_STOPS`] are discarded after sorting.
+//! * **Shadow blur is CPU-side.** The deterministic separable box blur in
+//!   [`crate::raster::shadow_mask`] produces the coverage texture; the GPU only
+//!   samples it. There is no GPU blur, and no true Gaussian blur anywhere.
 //! * **Transforms are bounding-box approximations.** Rotation/shear is not
 //!   sampled per pixel; the four transformed corners are enclosed in an
-//!   axis-aligned quad. Axis-aligned translate/scale are exact.
+//!   axis-aligned quad. Axis-aligned translate/scale are exact. There are no
+//!   perspective transforms.
 //! * **No window / surface / swap-chain integration here.** The device and
 //!   queue are injected; the only render target is an offscreen RGBA8 texture
 //!   read back into `Vec<u8>` for tests. Presentation belongs to `gudea-ui`.
 //! * **Readback formats.** Only [`wgpu::TextureFormat::Rgba8Unorm`] and
 //!   `Bgra8Unorm` are accepted as target formats (BGRA is channel-swapped on
-//!   readback). Other formats return [`GpuError::UnsupportedFormat`].
+//!   readback). Other formats return [`GpuError::UnsupportedFormat`]. The
+//!   blend equation stores `src.rgb × src.a` for translucent pixels, so RGB
+//!   in the readback is alpha-scaled; the alpha channel is authoritative.
 //!
 //! [`DisplayCommand`]: crate::DisplayCommand
 //! [`DisplayCommand::FillRect`]: crate::DisplayCommand::FillRect
@@ -72,7 +82,12 @@ pub mod translate;
 
 pub use backend::GpuRasterizer;
 pub use surface::GpuSurface;
-pub use translate::{translate_display_list, translate_to_quads, GpuQuad, PixelRect, QuadSink};
+pub use translate::{
+    build_gpu_passes, group_quads, lower_glyphs, translate_display_list,
+    translate_display_list_with_fonts, translate_to_quads, translate_to_quads_with_fonts,
+    FontContext, GlyphAtlas, GlyphKey, GpuDraw, GpuFrame, GpuNode, GpuPass, GpuQuad, GpuQuadKind,
+    PixelRect, PlacedGlyph, QuadSink, GLYPH_ATLAS_HEIGHT, GLYPH_ATLAS_WIDTH, MAX_GRADIENT_STOPS,
+};
 
 /// Errors from the GPU back end. Every failure is data: no GPU API call here
 /// panics on an expected error (validation errors are still surfaced by wgpu's

@@ -23,6 +23,7 @@ members = [
     "crates/gudea-platform",
     "crates/gudea-sync",
     "crates/gudea-font",
+    "crates/gudea-a11y",
     "crates/gudea-downloads",
     "crates/gudea-extensions",
     "crates/gudea-devtools",

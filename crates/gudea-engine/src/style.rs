@@ -47,6 +47,13 @@
 //!   and other `clear` keywords are invalid declarations (documented, never
 //!   faked). Layout consumes these in `gudea-layout` (see its documented
 //!   float subset).
+//! - Fragmentation properties `break-before` / `break-after` / `break-inside`
+//!   ([`BreakValue`]) — **Implemented and tested** as non-inherited computed
+//!   data with the six shared `auto|always|avoid|page|left|right` keywords
+//!   (initial `auto`); other values are invalid declarations. `gudea-layout`
+//!   consumes them in its documented paged-media subset. [`PageStyle`] and
+//!   [`PageMargins`] carry page geometry; [`crate::page`] derives them from
+//!   the structured `@page` data parsed by `gudea-css`.
 //! - Table properties: the `display` values `table`, `table-row`,
 //!   `table-cell`, `table-header-group`, `table-row-group`,
 //!   `table-footer-group` and `inline-table`, plus `border-collapse`
@@ -228,6 +235,80 @@ pub enum Clear {
     Both,
 }
 
+/// Computed `break-before` / `break-after` / `break-inside`
+/// ([CSS Fragmentation](/dev/?spec=CSS-FRAG-1)). The documented subset is the
+/// six `auto|always|avoid|page|left|right` keywords shared by the three
+/// properties (CSS also allows `column-*` and other values; those are
+/// invalid declarations here, never faked).
+///
+/// - `always` and `page` force a page break at the boundary.
+/// - `left` / `right` force a break and additionally require the following
+///   page to be a left (even) or right (odd) page; the paginator may insert a
+///   blank page to satisfy that parity.
+/// - `avoid` is stored as computed data. For `break-inside` it keeps a block
+///   intact in the documented subset; for `break-before` / `break-after` it
+///   is a soft hint treated as `auto` by the paginator (documented non-goal).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BreakValue {
+    Auto,
+    Always,
+    Avoid,
+    Page,
+    Left,
+    Right,
+}
+
+/// Page geometry (absolute CSS pixels) used by the pagination pass.
+///
+/// Additive data type; the screen layout path never reads it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PageMargins {
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+    pub left: f32,
+}
+
+impl Default for PageMargins {
+    fn default() -> Self {
+        PageMargins {
+            top: 0.0,
+            right: 0.0,
+            bottom: 0.0,
+            left: 0.0,
+        }
+    }
+}
+
+/// A page rectangle: full size plus the margins that inset the content area.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PageStyle {
+    pub width: f32,
+    pub height: f32,
+    pub margin: PageMargins,
+}
+
+impl PageStyle {
+    /// A page of the given full size with zero margins.
+    pub fn new(width: f32, height: f32) -> Self {
+        PageStyle {
+            width,
+            height,
+            margin: PageMargins::default(),
+        }
+    }
+
+    /// Width of the content area inside the margins (never negative).
+    pub fn content_width(&self) -> f32 {
+        (self.width - self.margin.left - self.margin.right).max(0.0)
+    }
+
+    /// Height of the content area inside the margins (never negative).
+    pub fn content_height(&self) -> f32 {
+        (self.height - self.margin.top - self.margin.bottom).max(0.0)
+    }
+}
+
 /// Computed `border-collapse` (CSS 2.1 §17.6.2). The initial value is
 /// `separate`; `collapse` suppresses table border spacing. Borders are still
 /// painted per cell (they are not merged with neighbours — documented).
@@ -370,6 +451,14 @@ pub struct ComputedStyle {
     pub float: Float,
     /// `clear` (initial `none`, non-inherited).
     pub clear: Clear,
+    // --- Fragmentation properties (additive, all non-inherited) ---
+    /// `break-before` (initial `auto`, non-inherited). Consumed by
+    /// `gudea-layout`'s paged-media paginator; screen layout ignores it.
+    pub break_before: BreakValue,
+    /// `break-after` (initial `auto`, non-inherited).
+    pub break_after: BreakValue,
+    /// `break-inside` (initial `auto`, non-inherited).
+    pub break_inside: BreakValue,
     // --- CSS table properties (additive extension of the frozen contract) ---
     /// `border-collapse` (initial `separate`, non-inherited).
     pub border_collapse: BorderCollapse,
@@ -475,6 +564,9 @@ impl Default for ComputedStyle {
             position: PositionMode::Static,
             float: Float::None,
             clear: Clear::None,
+            break_before: BreakValue::Auto,
+            break_after: BreakValue::Auto,
+            break_inside: BreakValue::Auto,
             border_collapse: BorderCollapse::Separate,
             border_spacing: BorderSpacing::default(),
             table_layout: TableLayout::Auto,

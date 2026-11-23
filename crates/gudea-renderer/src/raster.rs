@@ -48,6 +48,8 @@
 //! **Planned**: antialiasing, gamma-correct blending/interpolation, subpixel
 //! text, true Gaussian shadows, GPU back end.
 
+use std::sync::Arc;
+
 use gudea_engine::style::Color;
 use gudea_layout::Rect;
 
@@ -255,6 +257,134 @@ fn box_blur_alpha(src: &Canvas, radius: usize) -> Canvas {
         }
     }
     out
+}
+
+/// A CPU-generated box-shadow coverage mask, cropped to the device pixels it
+/// can affect. `image` is straight RGBA8 with RGB = 255 and A = the blurred
+/// coverage. The GPU back end uploads this as an alpha-mask texture; the blur
+/// itself is still the deterministic CPU box blur above, never a GPU blur.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShadowMask {
+    /// Device-space, pixel-aligned rectangle that `image` maps to.
+    pub rect: Rect,
+    /// Coverage image with white RGB and box-blurred alpha.
+    pub image: Arc<RgbaImage>,
+}
+
+/// Shared mask + box-blur step for [`Canvas::draw_shadow`] and [`shadow_mask`].
+/// Returns the blurred full-surface canvas plus the pixel bounds that can be
+/// covered by the blur (already intersected with `clip`).
+fn shadow_blur_canvas(
+    rect: Rect,
+    offset: (f32, f32),
+    blur: f32,
+    spread: f32,
+    ctm: Transform,
+    inv: Transform,
+    clip: Option<Rect>,
+    width: usize,
+    height: usize,
+) -> Option<(Canvas, (usize, usize, usize, usize))> {
+    let shadow_rect = Rect::new(
+        rect.x - spread + offset.0,
+        rect.y - spread + offset.1,
+        rect.width + 2.0 * spread,
+        rect.height + 2.0 * spread,
+    );
+    if !shadow_rect.width.is_finite()
+        || !shadow_rect.height.is_finite()
+        || shadow_rect.width <= 0.0
+        || shadow_rect.height <= 0.0
+    {
+        return None;
+    }
+
+    let dev = ctm.map_rect(shadow_rect);
+    let core = pixel_bounds(dev.x, dev.y, dev.right(), dev.bottom(), width, height);
+    let mut mask = Canvas::new(width, height);
+    let (mxa, mya, mxb, myb) = intersect_pixel_bounds(core, clip, width, height);
+    for y in mya..myb {
+        for x in mxa..mxb {
+            let (lx, ly) = inv.map_point(x as f32 + 0.5, y as f32 + 0.5);
+            if lx >= shadow_rect.x
+                && lx < shadow_rect.right()
+                && ly >= shadow_rect.y
+                && ly < shadow_rect.bottom()
+            {
+                mask.pixels[(y * width + x) * 4 + 3] = 255;
+            }
+        }
+    }
+
+    let radius = if blur.is_finite() && blur > 0.0 {
+        (blur * 0.5).round().max(0.0) as usize
+    } else {
+        0
+    };
+    let blurred = if radius == 0 {
+        mask
+    } else {
+        box_blur_alpha(&mask, radius)
+    };
+
+    let extent = radius as f32 + 1.0;
+    let spread_bounds = pixel_bounds(
+        dev.x - extent,
+        dev.y - extent,
+        dev.right() + extent,
+        dev.bottom() + extent,
+        width,
+        height,
+    );
+    Some((
+        blurred,
+        intersect_pixel_bounds(spread_bounds, clip, width, height),
+    ))
+}
+
+/// Builds the CPU box-blurred shadow coverage as a small RGBA8 mask image.
+/// Returns `None` when the shadow is empty or fully clipped. This is the exact
+/// same mask the software rasterizer composites, exposed so the GPU back end
+/// can upload it as a texture (documented: blur remains CPU-side).
+pub fn shadow_mask(
+    rect: Rect,
+    offset: (f32, f32),
+    blur: f32,
+    spread: f32,
+    ctm: Transform,
+    inv: Transform,
+    clip: Option<Rect>,
+    width: usize,
+    height: usize,
+) -> Option<ShadowMask> {
+    let (blurred, (xa, ya, xb, yb)) =
+        shadow_blur_canvas(rect, offset, blur, spread, ctm, inv, clip, width, height)?;
+    if xa >= xb || ya >= yb {
+        return None;
+    }
+    let (w, h) = (xb - xa, yb - ya);
+    let mut image = RgbaImage::new(w as u32, h as u32);
+    let mut any = false;
+    for y in ya..yb {
+        for x in xa..xb {
+            let a = blurred.pixels[(y * width + x) * 4 + 3];
+            if a != 0 {
+                any = true;
+            }
+            image.put_pixel(
+                (x - xa) as u32,
+                (y - ya) as u32,
+                image::Rgba([255, 255, 255, a]),
+            );
+        }
+    }
+    if !any {
+        return None;
+    }
+    Some(ShadowMask {
+        rect: Rect::new(xa as f32, ya as f32, w as f32, h as f32),
+        image: Arc::new(image),
+    })
 }
 
 /// An RGBA32 pixel surface (straight alpha, row-major, 4 bytes/pixel).
@@ -561,6 +691,9 @@ impl Canvas {
     /// (inverse-mapped through `ctm`/`inv`), applies the separable box blur,
     /// then src-over composites `color` (scaled by its own alpha). `clip` is
     /// device-space and confines the result.
+    ///
+    /// The mask/blur step is shared with [`shadow_mask`], which the GPU back
+    /// end uses to upload the same CPU result as an alpha-mask texture.
     pub fn draw_shadow(
         &mut self,
         rect: Rect,
@@ -575,65 +708,19 @@ impl Canvas {
         if color.a == 0 {
             return;
         }
-        let shadow_rect = Rect::new(
-            rect.x - spread + offset.0,
-            rect.y - spread + offset.1,
-            rect.width + 2.0 * spread,
-            rect.height + 2.0 * spread,
-        );
-        if shadow_rect.width <= 0.0 || shadow_rect.height <= 0.0 {
+        let Some((blurred, (xa, ya, xb, yb))) = shadow_blur_canvas(
+            rect,
+            offset,
+            blur,
+            spread,
+            ctm,
+            inv,
+            clip,
+            self.width,
+            self.height,
+        ) else {
             return;
-        }
-
-        // 1. Rasterize the shadow shape into an opaque white mask.
-        let dev = ctm.map_rect(shadow_rect);
-        let core = pixel_bounds(
-            dev.x,
-            dev.y,
-            dev.right(),
-            dev.bottom(),
-            self.width,
-            self.height,
-        );
-        let mut mask = Canvas::new(self.width, self.height);
-        let (mxa, mya, mxb, myb) = intersect_pixel_bounds(core, clip, self.width, self.height);
-        for y in mya..myb {
-            for x in mxa..mxb {
-                let (lx, ly) = inv.map_point(x as f32 + 0.5, y as f32 + 0.5);
-                if lx >= shadow_rect.x
-                    && lx < shadow_rect.right()
-                    && ly >= shadow_rect.y
-                    && ly < shadow_rect.bottom()
-                {
-                    mask.pixels[(y * self.width + x) * 4 + 3] = 255;
-                }
-            }
-        }
-
-        // 2. Deterministic separable box blur (radius = round(blur / 2)).
-        let radius = if blur.is_finite() && blur > 0.0 {
-            (blur * 0.5).round().max(0.0) as usize
-        } else {
-            0
         };
-        let blurred = if radius == 0 {
-            mask
-        } else {
-            box_blur_alpha(&mask, radius)
-        };
-
-        // 3. Composite the blurred coverage in `color`. The blur can extend
-        //    beyond the core rect, so scan the core expanded by the radius.
-        let extent = radius as f32 + 1.0;
-        let spread_bounds = pixel_bounds(
-            dev.x - extent,
-            dev.y - extent,
-            dev.right() + extent,
-            dev.bottom() + extent,
-            self.width,
-            self.height,
-        );
-        let (xa, ya, xb, yb) = intersect_pixel_bounds(spread_bounds, clip, self.width, self.height);
         for y in ya..yb {
             for x in xa..xb {
                 let a = blurred.pixels[(y * self.width + x) * 4 + 3];

@@ -68,6 +68,17 @@
 //!   `onmessage`/`close`/separate `console`, owner-side `terminate()` and a
 //!   `terminated` data flag, registered script specifiers, and bounded queues
 //!   and script steps.
+//! - **Deterministic `MessageChannel` / `MessagePort` messaging** ([`messaging`]):
+//!   two linked ports per channel with `postMessage(value, transfer?)`,
+//!   `onmessage`, `start()` and `close()`; messages queue until `start()` or an
+//!   `onmessage` handler is set and drain only when the embedder pumps
+//!   ([`WorkerScheduler::pump_messages`], also called by `pump_worker`).
+//!   Transferables are named handles such as `"port:0"` in a `TransferList`,
+//!   applied by the same structured-clone Value model with a host-object
+//!   registry. A transferred port is detached on the sending side and rebuilt
+//!   as a fresh live wrapper in `event.data` / `event.ports`. The same
+//!   mechanism is used by `Worker.postMessage(value, transfer)` in both
+//!   directions.
 //!
 //! ## Non-goals (honest limitations)
 //!
@@ -112,8 +123,11 @@
 //! - **Web Workers:** no OS threads, no real concurrency, no event loop, no
 //!   wall-clock or automatic scheduling — workers only run when the embedder
 //!   calls `pump_worker`. There are no module workers (`type: "module"`), no
-//!   `importScripts`, no `MessagePort`/`MessageChannel`, no transferables or
-//!   shared memory, and no `ErrorEvent`. The worker script is re-evaluated in a
+//!   `importScripts` and no `ErrorEvent`. Transfers move ownership of this
+//!   crate's own `MessagePort` host objects only: there are no transferable
+//!   `ArrayBuffer`s or typed arrays, no `SharedArrayBuffer`/shared memory and
+//!   no cross-realm serialization. Transferred port wrappers leak (there is no
+//!   `MessagePort` GC). The worker script is re-evaluated in a
 //!   fresh Runtime on each pump, so top-level JS state does not persist; the
 //!   "script step" bound is a *static* AST-statement count (plus one step per
 //!   message) and cannot preempt a tight loop inside a single handler because
@@ -131,6 +145,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod messaging;
 mod platform;
 mod runtime;
 pub mod workers;

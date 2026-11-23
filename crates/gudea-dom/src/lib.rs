@@ -21,6 +21,11 @@
 //! Parent/child links are indices, so the tree is cheap to traverse, free of
 //! borrow-checker hazards that plague `Rc<RefCell<Node>>` designs, and safe to
 //! serialize while iterating.
+//!
+//! Every element node also records a [`Namespace`] (HTML by default; SVG and
+//! MathML when the HTML parser enters foreign content). The field is additive:
+//! existing code that reads only the tag name and attributes is unaffected.
+//! Foreign elements with no children serialize with a self-closing solidus.
 
 mod collections;
 mod document;
@@ -47,7 +52,7 @@ pub use form::{
     ValidationViolation, ValidityConstraints,
 };
 pub use mutation::{MutationObserverOptions, MutationRecord, MutationRecordType, ObserverId};
-pub use node::{Attribute, Node, NodeData, NodeId};
+pub use node::{Attribute, Namespace, Node, NodeData, NodeId};
 pub use pattern::pattern_matches;
 pub use range::{compare_boundary_points, BoundaryPoint, Range};
 pub use walk::DomWalk;

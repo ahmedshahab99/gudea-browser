@@ -1,8 +1,10 @@
-//! Synchronous HTTP/1.1 and HTTPS fetching for browser navigation.
+//! Synchronous HTTP/1.1/HTTPS fetching for browser navigation, with an
+//! opt-in HTTP/2 path.
 //!
 //! **Status: Implemented and tested** (deterministic URL/redirect/header/TLS
-//! configuration tests plus real loopback HTTP fetches). Live-internet tests
-//! are `#[ignore]`d so the test suite never requires external connectivity.
+//! configuration tests, in-memory h2 integration tests plus real loopback
+//! HTTP fetches). Live-internet tests are `#[ignore]`d so the test suite
+//! never requires external connectivity.
 //!
 //! This module deliberately keeps TLS *out* of first-party code: encryption is
 //! provided by `rustls` (audited, memory-safe, no `unsafe` in GUDEA) with the
@@ -38,8 +40,13 @@
 //!
 //! # Scope / honest limitations
 //!
-//! * No HSTS state, no HTTP/2 or HTTP/3, no proxy/CONNECT support, no cookie
-//!   persistence and no cookie encryption. A first-party
+//! * No HSTS state, no HTTP/3, no proxy/CONNECT support, no cookie
+//!   persistence and no cookie encryption. HTTP/2 is an explicit opt-in via
+//!   [`FetchSession::with_h2_transport`]: the default transport is HTTP/1.1,
+//!   TLS/ALPN is performed by the caller, and [`ProtocolPreference`] is policy
+//!   data checked against the caller-reported
+//!   [`crate::h2::NegotiatedProtocol`]. h2 responses flow through the same
+//!   cache, cookie and privacy paths as h1 responses. A first-party
 //!   [`crate::dns::Resolver`] can be attached as an optional resolver hook
 //!   ([`FetchSession::with_resolver`]); with no hook the OS resolver via
 //!   `ToSocketAddrs` is used, exactly as before. The hook is not a DNS wire
@@ -77,6 +84,9 @@ use crate::cache::{
 };
 use crate::connection::{self, ConnectionError};
 use crate::cookies::CookieJar;
+use crate::h2::{
+    H2FetchError, H2FetchResponse, H2FetchSession, NegotiatedProtocol, ProtocolPreference,
+};
 use crate::http::{
     self, reason_phrase, Completeness, Headers, HttpVersion, MessageKind, Method, Request, Response,
 };
@@ -170,6 +180,12 @@ impl From<ConnectionError> for FetchError {
             ConnectionError::Io(io) => FetchError::Io(io),
             other => FetchError::Http(other.to_string()),
         }
+    }
+}
+
+impl From<H2FetchError> for FetchError {
+    fn from(e: H2FetchError) -> Self {
+        FetchError::Http(e.to_string())
     }
 }
 
@@ -563,6 +579,31 @@ pub type FetchTransport = dyn FnMut(&ParsedUrl, &Request) -> Result<Response, Fe
 /// facade into this type.
 pub type ResolveHook = dyn FnMut(&str) -> Result<Vec<IpAddr>, FetchError> + 'static;
 
+/// A caller-supplied byte transport for the opt-in HTTP/2 path. It is an alias
+/// for `Read + Write` so a rustls stream, a loopback socket or an in-memory
+/// test double can all be used. The caller is responsible for connecting and
+/// authenticating it before handing it to the fetch layer.
+pub trait H2TransportStream: Read + Write {}
+impl<T: Read + Write> H2TransportStream for T {}
+
+/// One HTTP/2 transport produced by an [`H2TransportFactory`].
+///
+/// `negotiated` reports what was negotiated out-of-band (for example by
+/// ALPN) as data; the session's [`ProtocolPreference`] decides whether that
+/// result may be used. No negotiation is performed by this crate.
+pub struct H2Transport {
+    pub negotiated: NegotiatedProtocol,
+    pub stream: Box<dyn H2TransportStream>,
+}
+
+/// Optional factory for trusted HTTP/2 transports, one per network hop.
+///
+/// Attaching one is the **only** way [`FetchSession`] speaks h2; with no
+/// factory the session uses HTTP/1.1 exactly as before. The factory is never
+/// consulted for cache hits, privacy blocks or when a plain
+/// [`FetchTransport`] is attached (injected h1 transports take precedence).
+pub type H2TransportFactory = dyn FnMut(&ParsedUrl) -> Result<H2Transport, FetchError> + 'static;
+
 /// A stateful navigation session: a private HTTP cache plus an RFC 6265
 /// cookie jar, shared by all fetches made through this instance.
 ///
@@ -587,6 +628,8 @@ pub struct FetchSession {
     clock: SessionClock,
     redirect_limit: usize,
     transport: Option<Box<FetchTransport>>,
+    h2_transport: Option<Box<H2TransportFactory>>,
+    h2_preference: ProtocolPreference,
     resolver: Option<Box<ResolveHook>>,
     privacy: Option<RuleSet>,
     page_host: Option<String>,
@@ -604,6 +647,11 @@ impl std::fmt::Debug for FetchSession {
             .field("clock", &self.clock)
             .field("redirect_limit", &self.redirect_limit)
             .field("transport", &self.transport.as_ref().map(|_| "<injected>"))
+            .field(
+                "h2_transport",
+                &self.h2_transport.as_ref().map(|_| "<h2 factory>"),
+            )
+            .field("h2_preference", &self.h2_preference)
             .field("resolver", &self.resolver.as_ref().map(|_| "<injected>"))
             .field(
                 "privacy_rules",
@@ -639,6 +687,8 @@ impl FetchSession {
             clock: SessionClock::System,
             redirect_limit: DEFAULT_REDIRECT_LIMIT,
             transport: None,
+            h2_transport: None,
+            h2_preference: ProtocolPreference::Auto,
             resolver: None,
             privacy: None,
             page_host: None,
@@ -695,6 +745,58 @@ impl FetchSession {
         F: FnMut(&ParsedUrl, &Request) -> Result<Response, FetchError> + 'static,
     {
         self.transport = Some(Box::new(transport));
+        self
+    }
+
+    // -----------------------------------------------------------------------
+    // Optional HTTP/2 transport (opt-in; default stays HTTP/1.1)
+    // -----------------------------------------------------------------------
+
+    /// Attach a factory that supplies a caller-trusted HTTP/2 transport for
+    /// each network hop, together with the policy deciding whether h2 may be
+    /// used. With no factory (the default) the session is HTTP/1.1 only.
+    ///
+    /// Cache lookups, cookie storage/attachment, redirects and Privacy Shield
+    /// checks all run unchanged for h2 responses: only the `send` step below
+    /// differs. An attached [`FetchTransport`] takes precedence over h2.
+    pub fn with_h2_transport<F>(mut self, factory: F, preference: ProtocolPreference) -> Self
+    where
+        F: FnMut(&ParsedUrl) -> Result<H2Transport, FetchError> + 'static,
+    {
+        self.h2_transport = Some(Box::new(factory));
+        self.h2_preference = preference;
+        self
+    }
+
+    /// Replace the HTTP/2 transport factory and policy.
+    pub fn set_h2_transport<F>(&mut self, factory: F, preference: ProtocolPreference) -> &mut Self
+    where
+        F: FnMut(&ParsedUrl) -> Result<H2Transport, FetchError> + 'static,
+    {
+        self.h2_transport = Some(Box::new(factory));
+        self.h2_preference = preference;
+        self
+    }
+
+    /// Remove the HTTP/2 factory, restoring the HTTP/1.1 network path.
+    pub fn clear_h2_transport(&mut self) -> &mut Self {
+        self.h2_transport = None;
+        self
+    }
+
+    /// Whether an HTTP/2 transport factory is attached.
+    pub fn has_h2_transport(&self) -> bool {
+        self.h2_transport.is_some()
+    }
+
+    /// The protocol preference used by the h2 path. `Auto` by default.
+    pub fn protocol_preference(&self) -> ProtocolPreference {
+        self.h2_preference
+    }
+
+    /// Change the protocol preference without replacing the factory.
+    pub fn set_protocol_preference(&mut self, preference: ProtocolPreference) -> &mut Self {
+        self.h2_preference = preference;
         self
     }
 
@@ -1083,16 +1185,29 @@ impl FetchSession {
     }
 
     fn send(&mut self, url: &ParsedUrl, request: &Request) -> Result<Response, FetchError> {
-        match self.transport.as_mut() {
-            Some(transport) => transport(url, request),
-            None => {
-                let resolved = match self.resolver.as_mut() {
-                    Some(hook) => Some(hook(&url.host)?),
-                    None => None,
-                };
-                send_request(url, request, resolved.as_deref())
+        if let Some(transport) = self.transport.as_mut() {
+            return transport(url, request);
+        }
+        if let Some(factory) = self.h2_transport.as_mut() {
+            let h2 = factory(url)?;
+            if self.h2_preference.use_h2(h2.negotiated)? {
+                let full_url = format!("{}://{}{}", url.scheme, url.host_header, url.target);
+                let headers: Vec<(&str, &str)> = request
+                    .headers
+                    .iter()
+                    .map(|(name, value)| (name, value))
+                    .collect();
+                let mut session = H2FetchSession::new(h2.stream, self.h2_preference, h2.negotiated);
+                let response =
+                    session.request(request.method.clone(), &full_url, &headers, &request.body)?;
+                return Ok(h2_response_to_http(response));
             }
         }
+        let resolved = match self.resolver.as_mut() {
+            Some(hook) => Some(hook(&url.host)?),
+            None => None,
+        };
+        send_request(url, request, resolved.as_deref())
     }
 
     fn cookie_header_for(&self, url: &ParsedUrl, now: SystemTime) -> Option<String> {
@@ -1117,6 +1232,24 @@ impl FetchSession {
             );
         }
     }
+}
+
+/// Convert a fetch-facing h2 response into the same message type the
+/// HTTP/1.1 path produces, so cookies, cache insertion/revalidation, `Vary`
+/// selection and redirects all keep using the existing code paths. The
+/// `version` field has no HTTP/2 variant in this crate's message model and
+/// is metadata only; pseudo-headers are dropped from the regular header list.
+fn h2_response_to_http(h2: H2FetchResponse) -> Response {
+    let mut response = Response::new(h2.status, h2.body);
+    response.reason = reason_phrase(h2.status).to_string();
+    response.headers = Headers::new();
+    for (name, value) in h2.headers {
+        if name.starts_with(':') {
+            continue;
+        }
+        response.headers.append(name, value);
+    }
+    response
 }
 
 /// The path portion of an origin-form request target (query excluded).
@@ -1276,6 +1409,9 @@ mod privacy_tests;
 
 #[cfg(test)]
 mod cache_integration_tests;
+
+#[cfg(test)]
+mod h2_integration_tests;
 
 #[cfg(test)]
 mod tests {

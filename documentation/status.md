@@ -27,30 +27,31 @@ measurement behind it; where a number would go and none exists, the note says
 
 | Component | Crate | Status | Notes |
 | --- | --- | --- | --- |
-| DOM | `gudea-dom` | **Implemented and tested** | Arena DOM, events/passive listeners, mutation observers, ranges, collections, form controls and `FormData`. 117 tests |
-| HTML engine | `gudea-html` | **Implemented and tested** (documented subset) | Tokenizer/tree builder, entity table, adoption agency, `in select`, table modes with foster parenting, strict `</body>`/`</p>`, forms association. 155 tests. Deferred: SVG/MathML, frameset, templates, fragments |
-| CSS engine | `gudea-css` | **Implemented and tested** (documented subset) | CSS L3 subset, selectors L4 incl. `:has()`, nesting/`&` expansion, `@layer`/`@container` ASTs, `@media`/`@supports`, math AST, grid values. 198 tests |
-| Style engine | `gudea-engine` | **Implemented and tested** | Cascade with layer priority (incl. !important reversal), container-query evaluation, nesting expansion, computed values, `var()`, math, animation interpolation. 236 tests |
+| DOM | `gudea-dom` | **Implemented and tested** | Arena DOM, events, mutation observers, ranges, collections, forms, foreign namespaces on elements. 129 tests |
+| HTML engine | `gudea-html` | **Implemented and tested** (documented subset) | Tokenizer/tree builder, adoption agency, table modes, forms, SVG/MathML foreign content (integration points + case tables). 198 tests. Deferred: frameset, templates, fragments |
+| CSS engine | `gudea-css` | **Implemented and tested** (documented subset) | CSS L3 subset, selectors L4, nesting, `@layer`/`@container`/`@supports`/`@page` ASTs, math, grid. 215 tests |
+| Style engine | `gudea-engine` | **Implemented and tested** | Cascade layers, container queries, nesting, computed values, `var()`, math, animation interpolation, break/page properties. 256 tests |
 | Font stack | `gudea-font` | **Implemented but not fully tested** | System font discovery, selection, rustybuzz shaping, skrifa outline masks with bounded LRU; bitmap fallback. 15 tests + 2 system-font tests ignored by default (pass with `--ignored` on this host) |
-| Layout engine | `gudea-layout` | **Implemented and tested** (core) | Block/inline/flex/grid/float/table layout, `<img>` sizing, min/max constraints, animated style overrides, positioning. 219 tests. Fragmentation Planned |
-| Renderer | `gudea-renderer` | **Implemented and tested** | Display lists, software raster, PPM/compressed PNG, image decode, gradients/shadows/transforms, font masks; optional opt-in wGPU backend (8 GPU tests pass with `--ignored`). 160 tests |
-| JavaScript engine | `gudea-javascript` | **Partially implemented** | Interpreter, builtins, RegExp, JSON, ES modules, Promise/microtasks, host-driven cycle collector. 406 tests. JIT/async–await Planned |
-| Web APIs | `gudea-webapi` | **Implemented and tested** (subset) | DOM/selectors/mutation, events/timers, fetch/storage, URL APIs, TextEncoder/Decoder, Blob, structuredClone, threadless Workers. 317 tests. No Promise binding/CORS/Canvas |
-| Networking | `gudea-network` | **Partially implemented** | HTTP/1.1, cookies, cache, rustls fetch, HTTP/2 framing + multiplexed streams, WebSocket client, DNS hosts/cache/resolver. 450 tests. HTTP/3 Planned |
+| Layout engine | `gudea-layout` | **Implemented and tested** (core) | Block/inline/flex/grid/float/table layout, `<img>` sizing, constraints, animated overrides, pagination by geometric slicing. 257 tests. Boxes are assigned by top edge (no true split of straddling boxes) |
+| Renderer | `gudea-renderer` | **Implemented and tested** | Software raster + opt-in wGPU backend with text atlas, gradients, shadows, offscreen group compositing; compressed PNG, image decode. 180 tests |
+| JavaScript engine | `gudea-javascript` | **Partially implemented** | Interpreter, builtins, RegExp, JSON, ES modules, Promises, cycle collector, `async`/`await` and generators via microtask replay. 460 tests. JIT/top-level await Planned |
+| Web APIs | `gudea-webapi` | **Implemented and tested** (subset) | DOM/selectors, events/timers/storage, URL/Text/Blob, Workers, MessageChannel/ports with transfers. 349 tests. No CORS/Canvas/threads |
+| Networking | `gudea-network` | **Partially implemented** | HTTP/1.1 + HTTP/2 multiplexed fetch, cookies, cache, rustls, WebSocket, DNS; protocol preference is data (no ALPN automation). 499 tests. HTTP/3 Planned |
 | Privacy Shield | `gudea-privacy` | **Partially implemented** | Rule precedence, regex filters, `$removeparam`/`$replace`, element hiding with combinators/`:has()`/has-text; enforced in fetch and rendering. 161 tests. Full uBO/scriptlets Planned |
 | Storage | `gudea-storage` | **Implemented and tested** | Crash-safe KV, history, bookmarks, download records, WebStorage quotas, credential store with ChaCha20-Poly1305 at rest (no OS keychain). 131 tests |
 | Downloads | `gudea-downloads` | **Implemented and tested** (model) | Download state machine, byte-range resume, safe filenames, bounded concurrency, injected clock. 47 tests. No real transfer/UI |
 | Tabs / Smart Memory | `gudea-tabs` | **Implemented and tested** (model) | Tab tree, workspaces, sessions, suspension policy, downloads tab model. 61 tests |
 | Security | `gudea-security` | **Implemented and tested** (data model) | Origin/site model, CSP, capabilities, site isolation, credential checks, process attestation. 91 tests. No OS enforcement |
-| Platform | `gudea-platform` | **Implemented and tested** | OS detection, capability probes, sandbox plans as data, process supervisor with typed length-prefixed IPC and fake-child tests. 95 tests. No OS sandbox applied |
+| Platform | `gudea-platform` | **Implemented and tested** | OS detection, capability probes, sandbox plans as data, process supervisor with typed IPC; native window has an opt-in process-backed navigation demo. 95 tests. No OS sandbox applied |
 | Native UI | `gudea-ui` | **Implemented but not fully tested** | winit/wgpu window, URL navigation, address bar/tabs, F3 reader, Ctrl+K palette, F12 DevTools, Ctrl+H/B/J data panels, settings JSON. 218 tests. No mouse targeting |
 | CLI front end | `gudea-browser` | **Implemented and tested** | `gudea` parse/tokens/bench/render/run/eval/script/forms, privacy policy, images, visible form controls, viewport-aware rendering. 132 tests |
 | DevTools | `gudea-devtools` | **Implemented and tested** | DOM/style/layout/display-list inspectors, benchmark dashboards and an overlay model for the native window. 86 tests. No live protocol/mouse inspection |
+| Accessibility | `gudea-a11y` | **Implemented and tested** | DOM+layout → AX tree with ARIA roles/states/names, hidden pruning and bounds. 49 tests. No platform accessibility bindings |
 | Extensions platform | `gudea-extensions` | **Implemented and tested** (data model) | Manifest JSON, permissions, host matching, deny-by-default registry, audited content-script execution in the page realm. 113 tests. No isolated world |
-| Sync engine | `gudea-sync` | **Implemented and tested** (data model) | Change journal, LWW/explicit-conflict reconciliation, injected transport; encryption is a trait only (plaintext implementation explicitly insecure). 49 tests. No network I/O |
+| Sync engine | `gudea-sync` | **Implemented and tested** | Change journal, LWW/conflict reconciliation, ChaCha20-Poly1305 encrypted transport and PBKDF2 key derivation; no key exchange/server auth. 99 tests. No network I/O |
 | Benchmark harness | `gudea-benchmarks` | **Implemented and tested** | 16 live-measured stages, text/JSON reports. 51 tests. See [benchmarks.md](benchmarks.md) |
-| Cross-crate tests + conformance | `gudea-tests` | **Implemented and tested** | Fuzz robustness, test262-style JS, WPT-style contracts, wave 13–15 decision tables; real run: 102 files, 395 scenarios, 393 verified, 1 allowlisted (pre-existing c18 token line), 0 failing, 1 pending (dynamic `import()` non-goal); 151 newer scenarios / 828 checks. 276 tests |
-| Dependency policy | workspace | **Implemented and tested** | Engine crates std-only; winit/wgpu, rustls, `image`, font stack, `flate2`, RustCrypto adopted per §3 with audit pass (3 documented unmaintained exceptions); no `unsafe` blocks. **Workspace total: 3784 tests, 0 failed** |
+| Cross-crate tests + conformance | `gudea-tests` | **Implemented and tested** | Fuzz robustness, test262-style JS, WPT-style contracts, wave 13–16 decision tables; real run: 110 files, 414 scenarios, 403 verified, 1 allowlisted (pre-existing c18 token line), 0 failing, 10 pending (documented non-goals/unreconciled oracles); 170 newer scenarios / 868 checks. 302 tests |
+| Dependency policy | workspace | **Implemented and tested** | Engine crates std-only; winit/wgpu, rustls, `image`, font stack, `flate2`, RustCrypto adopted per §3 with audit pass (3 documented unmaintained exceptions); no `unsafe` blocks. **Workspace total: 4199 tests, 0 failed** |
 
 ## HTML engine
 

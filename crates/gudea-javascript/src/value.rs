@@ -248,6 +248,12 @@ pub struct JsFunction {
     pub this: Value,
     /// Whether `new` may be applied (functions/classes: yes; arrows: no).
     pub is_constructor: bool,
+    /// `async function` / `async arrow` / `async method`. Calls return a
+    /// Promise immediately and run the body as a resumable coroutine.
+    pub is_async: bool,
+    /// `function*` / generator method. Calls return an iterator object; the
+    /// body runs when `next()`/`return()`/`throw()` is invoked.
+    pub is_generator: bool,
     /// Class information when defined in a class body.
     pub class: Option<Rc<ClassInfo>>,
 }

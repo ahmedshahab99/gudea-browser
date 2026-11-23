@@ -398,6 +398,15 @@ impl<S: Read + Write> H2Multiplexer<S> {
     /// body may follow via [`H2Multiplexer::push_data`]. Call
     /// [`H2Multiplexer::end_request`] when the body is complete.
     pub fn open_request(&mut self, headers: &[(&str, &str)]) -> Result<u32, H2Error> {
+        let block = encode_request_headers(headers)?;
+        self.open_request_with_block(block)
+    }
+
+    /// Like [`H2Multiplexer::open_request`], but takes an already-encoded
+    /// HPACK block. This lets callers append extra literal fields (see
+    /// [`super::hpack::encode_extra_request_headers`]) to the block produced
+    /// by the strict six-name request encoder without a second encoding pass.
+    pub fn open_request_with_block(&mut self, block: Vec<u8>) -> Result<u32, H2Error> {
         if self.state == H2MultiplexerState::Fresh {
             return Err(H2Error::InvalidState("handshake not sent"));
         }
@@ -408,7 +417,6 @@ impl<S: Read + Write> H2Multiplexer<S> {
         if stream_id == 0 || stream_id > 0x7fff_ffff {
             return Err(H2Error::InvalidStreamId(stream_id));
         }
-        let block = encode_request_headers(headers)?;
         self.write_frame(&headers_frame(stream_id, block, false, true))?;
         self.next_stream_id += 2;
         self.streams.insert(

@@ -14,6 +14,9 @@ use gudea_devtools::{
     data_from_source, overlay_html, DevToolsData, DevToolsKey, DevToolsState, SnapshotOptions,
     BUNDLED_BENCHMARK_JSON,
 };
+use gudea_platform::ipc::FrameCap;
+use gudea_platform::supervisor::SupervisorOptions;
+use gudea_security::SiteIsolationPolicy;
 
 use winit::dpi::PhysicalSize;
 use winit::event::{ElementState, Event, KeyEvent, WindowEvent};
@@ -32,6 +35,7 @@ use crate::options::{PageSource, UiOptions};
 use crate::palette::{Command, CommandPalette, PaletteAction, PaletteKey};
 use crate::panels::{load_panel_data, panel_html, PanelData, PanelKey, PanelKind, PanelState};
 use crate::pixels::{block_on, pad_rows, padded_row_bytes, ROW_ALIGNMENT};
+use crate::process_navigator::ProcessBackedNavigator;
 use crate::scripts::PrivacyStats;
 use crate::settings::{self, Settings};
 
@@ -132,6 +136,7 @@ fn map_code(code: KeyCode, text: Option<&str>, ctrl: bool) -> InputKey {
             KeyCode::KeyH => return InputKey::OpenHistory,
             KeyCode::KeyB => return InputKey::OpenBookmarks,
             KeyCode::KeyJ => return InputKey::OpenDownloads,
+            KeyCode::KeyP => return InputKey::ToggleProcessMode,
             KeyCode::Delete => return InputKey::ClearBrowsingData,
             KeyCode::Tab => return InputKey::NextTab,
             KeyCode::Digit1 | KeyCode::Numpad1 => return InputKey::TabNumber(1),
@@ -190,6 +195,7 @@ pub fn run(options: UiOptions) -> Result<(), String> {
         viewport,
         profile,
         app_settings,
+        options.process_backed,
     )?;
 
     event_loop
@@ -282,6 +288,11 @@ struct App {
     privacy_stats: Option<PrivacyStats>,
     /// Status line shown on the settings page after clearing browsing data.
     clear_status: Option<String>,
+    /// Opt-in process-backed navigation demonstration (off by default).
+    /// Children are NOT sandboxed; the child's hash is data only.
+    process_navigator: ProcessBackedNavigator,
+    /// Last process-backed dispatch/fallback status, for diagnostics.
+    process_status: Option<String>,
     /// One cached render per tab; `None` until that tab is first displayed.
     pages: Vec<Option<CachedPage>>,
     /// Unmodified HTML source per tab, kept so F3 can re-render without a
@@ -310,6 +321,7 @@ impl App {
         viewport: Viewport,
         profile: std::path::PathBuf,
         app_settings: Settings,
+        process_backed: bool,
     ) -> Result<Self, String> {
         let viewport_width = viewport.width.max(1.0) as u32;
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
@@ -422,6 +434,22 @@ impl App {
             std::fs::read_to_string(profile.join("blocklist.txt")).unwrap_or_default();
         let privacy_enabled = app_settings.privacy_mode.enabled();
 
+        // The supervisor re-runs this same executable in child mode. No OS
+        // sandbox is applied; the toggle only opts into the demonstrated IPC
+        // placement/hash path, and the parent keeps rendering locally.
+        let binary = std::env::current_exe()
+            .map_err(|error| format!("gudea-window: cannot locate child binary: {error}"))?;
+        let supervisor_options = SupervisorOptions {
+            // Page sources are sent as the request payload; allow up to the
+            // IPC hard maximum so ordinary documents are not rejected.
+            frame_cap: FrameCap::MAX,
+            ..SupervisorOptions::default()
+        };
+        let process_navigator =
+            ProcessBackedNavigator::new(binary, SiteIsolationPolicy::default(), supervisor_options)
+                .map_err(|error| format!("gudea-window: process supervisor unavailable: {error}"))?
+                .with_enabled(process_backed);
+
         let tabs = BrowserTabs::new(source_label(&source), source);
         let tab_count = tabs.len();
         let pages = vec![None; tab_count];
@@ -445,6 +473,8 @@ impl App {
             privacy_rules,
             privacy_stats: None,
             clear_status: None,
+            process_navigator,
+            process_status: None,
             pages,
             originals: vec![None; tab_count],
             chrome: RenderedChrome {
@@ -489,6 +519,9 @@ impl App {
         }
         if self.devtools[self.tabs.active_index()].is_open() {
             title.push_str(" [DevTools]");
+        }
+        if self.process_navigator.enabled() {
+            title.push_str(" [ProcessDemo]");
         }
         self.window.set_title(&title);
     }
@@ -710,6 +743,16 @@ impl App {
                 }
                 self.sync_chrome();
             }
+            InputAction::ToggleProcessMode => {
+                let enabled = !self.process_navigator.enabled();
+                self.process_navigator.set_enabled(enabled);
+                self.process_status = Some(format!(
+                    "process-backed demonstration {} (children are NOT sandboxed)",
+                    if enabled { "enabled" } else { "disabled" }
+                ));
+                eprintln!("{}", self.process_status.as_deref().unwrap_or(""));
+                self.sync_chrome();
+            }
             // Arrow keys only move the palette selection; in page mode they
             // are deliberately ignored. Panel cycling is handled by DevTools.
             InputAction::Up
@@ -795,6 +838,15 @@ impl App {
     /// The tab's reader state is preserved; F3 toggles it independently.
     fn navigate_active(&mut self, location: &str) -> Result<(), String> {
         let html = crate::navigation::load_location(location)?;
+        // Demonstration only: when enabled, place the navigation in a child
+        // across a site boundary and dispatch a typed render request. The
+        // response hash is recorded as data; the local render below is still
+        // the pixels shown on screen. A failure never blocks navigation.
+        if self.process_navigator.enabled() {
+            let outcome = self.process_navigator.navigate(location, &html);
+            self.process_status = Some(outcome.status_line());
+            eprintln!("{}", self.process_status.as_deref().unwrap_or(""));
+        }
         let index = self.tabs.active_index();
         self.tabs
             .set_reader_active_at(index, self.settings.reader_mode_default);
@@ -1238,6 +1290,18 @@ mod tests {
             InputKey::ClearBrowsingData
         );
         assert_eq!(map_code(KeyCode::Delete, None, false), InputKey::Other);
+    }
+
+    #[test]
+    fn ctrl_p_maps_to_the_process_mode_toggle() {
+        assert_eq!(
+            map_code(KeyCode::KeyP, None, true),
+            InputKey::ToggleProcessMode
+        );
+        assert_eq!(
+            map_code(KeyCode::KeyP, Some("p"), false),
+            InputKey::Char('p')
+        );
     }
 
     #[test]

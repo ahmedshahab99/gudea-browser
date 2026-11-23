@@ -1,9 +1,18 @@
 [package]
 name = "gudea-sync"
-description = "GUDEA Sync — deterministic, std-only change journal, last-writer-wins reconciliation, and an injected-transport sync engine. No network, no crypto, no unsafe."
+description = "GUDEA Sync — deterministic change journal, last-writer-wins reconciliation, injected transport, and caller-keyed authenticated encryption. No network, no unsafe."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+# Approved infrastructure per documentation/dependencies.md §3 (Cryptography).
+# Same two crates, same versions and minimal feature sets as gudea-storage.
+# Default features are OFF: `getrandom`/`rand_core` are disabled, so there is no
+# hidden RNG — every record nonce is derived deterministically from caller input.
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc"] }
+sha2 = { version = "0.10", default-features = false, features = ["std"] }
+# First-party passphrase -> key helper. `sha2` feature is needed for HMAC-SHA256;
+# `password-hash`, `phc`, `std`, `parallel` and `rand_core` stay disabled.
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac", "sha2"] }

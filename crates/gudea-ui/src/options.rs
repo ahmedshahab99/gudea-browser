@@ -33,6 +33,8 @@ pub struct UiOptions {
     pub window_height: u32,
     /// Print usage instead of opening a window.
     pub help: bool,
+    /// Opt in to the process-backed navigation demonstration (default off).
+    pub process_backed: bool,
 }
 
 impl Default for UiOptions {
@@ -43,6 +45,7 @@ impl Default for UiOptions {
             window_width: 1280,
             window_height: 800,
             help: false,
+            process_backed: false,
         }
     }
 }
@@ -54,6 +57,7 @@ pub fn parse_args(args: &[String]) -> Result<UiOptions, String> {
     while i < args.len() {
         match args[i].as_str() {
             "--help" | "-h" => out.help = true,
+            "--process-backed" => out.process_backed = true,
             "--width" => {
                 i += 1;
                 let raw = args.get(i).ok_or("gudea-window: --width needs a value")?;
@@ -96,6 +100,25 @@ pub fn parse_args(args: &[String]) -> Result<UiOptions, String> {
     Ok(out)
 }
 
+/// Detects the demonstration-child invocation before normal option parsing.
+///
+/// The supervisor launches `binary --child-mode <id>` (see
+/// `gudea_platform::supervisor::ChildSpec::argv`), so the marker is always the
+/// first argument. This is an argv marker only: it applies **no** OS sandbox.
+/// Returns `Ok(None)` for ordinary `gudea-window` invocations.
+pub fn parse_child_mode(args: &[String]) -> Result<Option<u64>, String> {
+    if args.first().map(String::as_str) != Some("--child-mode") {
+        return Ok(None);
+    }
+    if args.len() != 2 {
+        return Err("gudea-window: --child-mode needs exactly one id".to_string());
+    }
+    args[1]
+        .parse::<u64>()
+        .map(Some)
+        .map_err(|_| format!("gudea-window: invalid child id {:?}", args[1]))
+}
+
 /// The exact `gudea-window --help` text.
 pub fn usage() -> String {
     format!(
@@ -103,6 +126,13 @@ pub fn usage() -> String {
          \n\
          usage:\n\
          \x20 gudea-window [file.html|http://host/path] [--width N] [--height N]\n\
+         \n\
+         --process-backed opts into a demonstration that reuses/spawns a child\n\
+         across site boundaries and dispatches a typed IPC render request. The\n\
+         child is NOT sandboxed; it inherits the ordinary OS security context.\n\
+         Its pixel hash is data only — the parent still renders for display.\n\
+         --child-mode <id> is the internal child entry point: it serves one IPC\n\
+         request from stdin and writes a hash to stdout, with no window.\n\
          \n\
          With no argument, a built-in welcome page is displayed. An http(s)\n\
          URL is fetched with rustls-backed TLS; any other argument is a file.\n\
@@ -156,6 +186,37 @@ mod tests {
         assert_eq!(opts.viewport_width, 1280);
         assert_eq!(opts.window_height, 800);
         assert!(!opts.help);
+    }
+
+    #[test]
+    fn process_backed_mode_defaults_to_off_and_can_be_requested() {
+        assert!(!parse_args(&[]).unwrap().process_backed);
+        let opts = parse_args(&argv(&["--process-backed", "page.html"])).unwrap();
+        assert!(opts.process_backed);
+        assert_eq!(opts.source, PageSource::File(PathBuf::from("page.html")));
+    }
+
+    #[test]
+    fn child_mode_is_parsed_before_normal_options() {
+        assert_eq!(parse_child_mode(&argv(&["--child-mode", "7"])), Ok(Some(7)));
+        assert_eq!(parse_child_mode(&argv(&["--child-mode", "0"])), Ok(Some(0)));
+        assert_eq!(parse_child_mode(&argv(&["page.html"])), Ok(None));
+        assert_eq!(parse_child_mode(&[]), Ok(None));
+    }
+
+    #[test]
+    fn malformed_child_mode_invocations_are_rejected() {
+        assert!(parse_child_mode(&argv(&["--child-mode"])).is_err());
+        assert!(parse_child_mode(&argv(&["--child-mode", "x"])).is_err());
+        assert!(parse_child_mode(&argv(&["--child-mode", "1", "extra"])).is_err());
+    }
+
+    #[test]
+    fn usage_documents_the_demonstration_and_its_non_sandbox_scope() {
+        let text = usage();
+        assert!(text.contains("--process-backed"));
+        assert!(text.contains("--child-mode <id>"));
+        assert!(text.contains("NOT sandboxed"));
     }
 
     #[test]

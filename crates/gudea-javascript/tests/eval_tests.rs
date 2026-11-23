@@ -568,9 +568,9 @@ fn engine_errors_are_catchable_but_limitations_are_not() {
         s("var nm = ''; try { undefined.x; } catch (e) { nm = e.name; } nm"),
         "\"TypeError\""
     );
-    // engine limitation (generators) must NOT be swallowable by catch
-    let e = eval_program("try { var g = function*() {}; } catch (e) { var swallowed = 1; }")
-        .unwrap_err();
+    // engine limitation (`with`) must NOT be swallowable by catch
+    // (generators are supported now, so use a still-unsupported feature)
+    let e = eval_program("try { with ({}) {} } catch (e) { var swallowed = 1; }").unwrap_err();
     assert!(
         matches!(e.kind, JsErrorKind::Internal),
         "kind = {:?}",

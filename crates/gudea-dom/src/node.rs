@@ -38,6 +38,47 @@ pub struct Attribute {
     pub value: String,
 }
 
+/// The namespace an element belongs to.
+///
+/// HTML documents create elements in the HTML namespace by default. The HTML
+/// parser switches to the SVG or MathML namespace for foreign content
+/// (`<svg>`, `<math>` and their descendants) and records that choice here as
+/// data on the element node. This is a deliberately small model: only the
+/// three namespaces the parser can actually produce are represented. There is
+/// no attribute-namespace model; adjusted foreign attribute names (such as
+/// `xlink:href`) are stored verbatim in the element's attribute list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Namespace {
+    /// The HTML namespace (`http://www.w3.org/1999/xhtml`).
+    Html,
+    /// The SVG namespace (`http://www.w3.org/2000/svg`).
+    Svg,
+    /// The MathML namespace (`http://www.w3.org/1998/Math/MathML`).
+    MathMl,
+}
+
+impl Namespace {
+    /// The canonical namespace URI for this namespace.
+    pub fn uri(self) -> &'static str {
+        match self {
+            Namespace::Html => "http://www.w3.org/1999/xhtml",
+            Namespace::Svg => "http://www.w3.org/2000/svg",
+            Namespace::MathMl => "http://www.w3.org/1998/Math/MathML",
+        }
+    }
+
+    /// Whether this is one of the two foreign namespaces.
+    pub fn is_foreign(self) -> bool {
+        !matches!(self, Namespace::Html)
+    }
+}
+
+impl Default for Namespace {
+    fn default() -> Self {
+        Namespace::Html
+    }
+}
+
 /// The payload of a DOM node.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NodeData {
@@ -49,10 +90,14 @@ pub enum NodeData {
         public_id: String,
         system_id: String,
     },
-    /// An element with a tag name and an ordered attribute list.
+    /// An element with a tag name, an ordered attribute list and the namespace
+    /// it was created in. `namespace` is additive: HTML-created elements carry
+    /// [`Namespace::Html`], so existing code that only reads the tag name and
+    /// attributes is unaffected.
     Element {
         tag_name: String,
         attributes: Vec<Attribute>,
+        namespace: Namespace,
     },
     /// A text node.
     Text(String),
@@ -74,6 +119,14 @@ impl NodeData {
     /// Returns `true` for comment nodes.
     pub fn is_comment(&self) -> bool {
         matches!(self, NodeData::Comment(_))
+    }
+
+    /// Returns the namespace of an element node, or `None` for other nodes.
+    pub fn namespace(&self) -> Option<Namespace> {
+        match self {
+            NodeData::Element { namespace, .. } => Some(*namespace),
+            _ => None,
+        }
     }
 }
 

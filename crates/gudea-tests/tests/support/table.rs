@@ -17,10 +17,12 @@ use gudea_css::{
     Rule as CssRule, SelectorList, SimpleSelector,
 };
 use std::collections::HashMap;
+use std::io::{self, Read, Write};
 use std::net::IpAddr;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
-use gudea_dom::{Document, FormData, NodeData};
+use gudea_dom::{Document, FormData, Namespace, NodeData};
 use gudea_engine::animation::{CssName, TimingFunction, TransitionSpec};
 use gudea_engine::interpolation::{
     interpolate, is_animatable_property, AnimationClock, TransitionDriver,
@@ -29,19 +31,20 @@ use gudea_engine::matching::matches_selector_list;
 use gudea_engine::media::matches_media_query_list;
 use gudea_engine::style::StyleEngine;
 use gudea_engine::style::{
-    AlignItems, Color, ComputedStyle, DisplayMode, FlexDirection, FlexWrap, Float, JustifyContent,
-    SizeValue,
+    AlignItems, BorderColors, BreakValue, Color, ComputedStyle, DisplayMode, EdgeF32,
+    FlexDirection, FlexWrap, Float, JustifyContent, SizeValue,
 };
 use gudea_engine::Viewport;
 use gudea_font::{generic_preferences, FontBook};
 use gudea_html::parse as parse_html;
 use gudea_javascript::ast::{ExportDecl, Ident, ImportSpecifier, ModuleName, Stmt};
 use gudea_javascript::module::ModuleGraph;
+use gudea_javascript::promise::pending_microtask_count;
 use gudea_javascript::value::Value;
 use gudea_javascript::{
-    clear_microtasks, drain_microtasks, eval_program, parse_module, ProgramKind,
+    clear_microtasks, drain_microtasks, eval_program, parse_module, queue_microtask, ProgramKind,
 };
-use gudea_layout::{layout_document, FixedWidthMeasurer, StyleMap, TextMeasurer};
+use gudea_layout::{layout_document, paginate, FixedWidthMeasurer, Rect, StyleMap, TextMeasurer};
 use gudea_network::cache::store::StoredResponse;
 use gudea_network::cache::{current_age, freshness_lifetime, lookup, parse_cache_control};
 use gudea_network::dns::{
@@ -49,6 +52,10 @@ use gudea_network::dns::{
     SystemResolveError,
 };
 use gudea_network::fetch::{choose_initial_url, is_redirect, next_redirect, parse_url};
+use gudea_network::h2::{
+    data, decode_frame, encode_settings, headers, Frame as H2Frame, FrameType, H2Connection,
+    PeerSettings, Setting, DEFAULT_MAX_FRAME_SIZE,
+};
 use gudea_network::http::Response;
 use gudea_network::https_first::{self, Attempt, HttpsFirstMode};
 use gudea_network::websocket::{
@@ -56,17 +63,20 @@ use gudea_network::websocket::{
     FixedMask, Frame, MaskPolicy, OpCode,
 };
 use gudea_privacy::{Request, ResourceType, RuleSet};
+use gudea_renderer::gpu::{translate_to_quads, GpuQuadKind};
 use gudea_renderer::image::{decode_image, encode_png_compressed, encode_png_stored};
-use gudea_renderer::Canvas;
-use gudea_security::capability::{
-    Capability, CapabilityChecker, CheckResult, DenyReason, Operation, OriginScope,
-};
+use gudea_renderer::{Canvas, DisplayCommand, DisplayList, Transform};
+use gudea_security::capability::{CheckResult, DenyReason};
 use gudea_security::csp::{
     parse as parse_csp, CheckContext, Decision, ResourceSource, ResourceType as CspResourceType,
     ViolationReason,
 };
 use gudea_security::origin::{registrable_domain, same_origin, same_site, site_key, Origin};
-use gudea_security::{OpaqueReason, SiteInstance, SiteIsolationPolicy};
+use gudea_security::{
+    BrowsingContextGroup, Capability, CapabilityChecker, OpaqueReason, Operation, OriginScope,
+    SiteInstance, SiteIsolationPolicy,
+};
+// (Capability/CapabilityChecker/Operation/OriginScope come from this re-export.)
 use gudea_storage::downloads::Downloads;
 use gudea_storage::webstorage::{StorageArea, WebStorage};
 use gudea_sync::{reconcile, ChangeRecord, ConflictPolicy};
@@ -147,6 +157,22 @@ pub enum ScenarioKind {
     NetworkDecision,
     /// c102: security capability decision tables.
     SecurityDecision,
+    /// c103: host-driven microtask ordering (async/await itself is pending).
+    AsyncMicrotask,
+    /// c104: HTTP/2 frame / SETTINGS / fetch decisions.
+    H2Fetch,
+    /// c105: site-isolation browsing-context placement + capability transfer.
+    IsolationPlacement,
+    /// c106: display-list → GPU quad translation.
+    GpuQuad,
+    /// c107: MessagePort scheduling (not implemented in gudea-webapi).
+    MessagePort,
+    /// c108: fragmentation / pagination geometry (not in gudea-layout).
+    PaginationGeometry,
+    /// c109: SVG/MathML foreign-content tree shape (not in gudea-html).
+    ForeignTree,
+    /// c110: accessibility roles derived from the DOM (no a11y API yet).
+    A11yRole,
 }
 
 impl ScenarioKind {
@@ -208,6 +234,26 @@ impl ScenarioKind {
             "security" | "security-decision" | "security-decisions" | "capability" => {
                 Some(ScenarioKind::SecurityDecision)
             }
+            "async" | "async-microtask" | "microtask-ordering" | "async-microtask-ordering" => {
+                Some(ScenarioKind::AsyncMicrotask)
+            }
+            "h2" | "h2-fetch" | "http2" | "http2-fetch" | "h2-decision" => {
+                Some(ScenarioKind::H2Fetch)
+            }
+            "isolation-placement" | "site-placement" | "placement" | "browsing-context" => {
+                Some(ScenarioKind::IsolationPlacement)
+            }
+            "gpu" | "gpu-quad" | "gpu-quad-translation" | "quad" => Some(ScenarioKind::GpuQuad),
+            "messageport" | "message-port" | "message-channel" => Some(ScenarioKind::MessagePort),
+            "pagination" | "pagination-geometry" | "paged" | "fragmentation" => {
+                Some(ScenarioKind::PaginationGeometry)
+            }
+            "foreign-tree" | "svg" | "mathml" | "svg-mathml" | "foreign-content" => {
+                Some(ScenarioKind::ForeignTree)
+            }
+            "a11y" | "accessibility" | "accessibility-role" | "a11y-role" | "aria-role" => {
+                Some(ScenarioKind::A11yRole)
+            }
             _ => None,
         }
     }
@@ -247,6 +293,14 @@ impl ScenarioKind {
             ScenarioKind::TreeConstruction => "tree-construction",
             ScenarioKind::NetworkDecision => "network-decision",
             ScenarioKind::SecurityDecision => "security-decision",
+            ScenarioKind::AsyncMicrotask => "async-microtask",
+            ScenarioKind::H2Fetch => "h2-fetch",
+            ScenarioKind::IsolationPlacement => "isolation-placement",
+            ScenarioKind::GpuQuad => "gpu-quad",
+            ScenarioKind::MessagePort => "message-port",
+            ScenarioKind::PaginationGeometry => "pagination-geometry",
+            ScenarioKind::ForeignTree => "foreign-tree",
+            ScenarioKind::A11yRole => "a11y-role",
         }
     }
 }
@@ -716,6 +770,22 @@ fn verify_scenario(s: &TableScenario) -> ScenarioOutcome {
             "dom-tree" => check_dom_tree(row, &mut out),
             "cascade" => check_cascade(row, &mut out),
             "selector-match" => check_selector_match(row, &mut out),
+            // c103-c110 — this wave's decision tables. Every mode below calls
+            // a real public engine API; there are no mocked or echoed results.
+            "microtask-queue" => check_microtask_queue(row, &mut out),
+            "async-order" => match microtask_order_digest(row.input.trim()) {
+                Ok(got) => assert_row(row, &mut out, got),
+                Err(e) => row_fail(row, &mut out, e),
+            },
+            "h2-frame" => check_h2_frame(row, &mut out),
+            "h2-settings" => check_h2_settings(row, &mut out),
+            "h2-fetch" => check_h2_fetch(row, &mut out),
+            "placement-join" => check_placement_join(row, &mut out),
+            "placement-transfer" => check_placement_transfer(row, &mut out),
+            "quad-translate" => check_quad_translate(row, &mut out),
+            "message-port" => check_message_port(row, &mut out),
+            "pagination-geometry" => check_pagination_geometry(row, &mut out),
+            "foreign-tree" => check_foreign_tree(row, &mut out),
             other => {
                 out.checks += 1;
                 out.failures.push(format!(
@@ -2115,6 +2185,7 @@ pub fn form_controls_digest(html: &str) -> String {
         if let Some(NodeData::Element {
             tag_name,
             attributes,
+            ..
         }) = doc.data(id)
         {
             if FORM_TAGS.contains(&tag_name.as_str()) {
@@ -4102,4 +4173,819 @@ fn check_selector_match(row: &Row, out: &mut ScenarioOutcome) {
         Ok(got) => assert_row(row, out, got),
         Err(e) => row_fail(row, out, e),
     }
+}
+
+// ---------------------------------------------------------------------------
+// c103-c110 — this wave's decision tables.
+//
+// Everything below calls a real public engine API with values supplied by the
+// scenario. Nothing is mocked and no oracle is reverse-derived from the
+// engine's output: malformed input is an explicit `Err`, never a guessed answer.
+// ---------------------------------------------------------------------------
+
+/// c103: `name` or `name>child` job descriptions, comma separated.
+///
+/// Runs the real host microtask queue: seeds every job, records the pending
+/// count, drains with `drain_microtasks()` (jobs enqueued *during* the drain
+/// must join the same checkpoint at the back of the FIFO), then records the
+/// final count. The observed order is the oracle.
+pub fn microtask_queue_digest(input: &str) -> Result<String, String> {
+    fn enqueue_chain(log: &Arc<Mutex<Vec<String>>>, names: Vec<String>) {
+        let Some(name) = names.first().cloned() else {
+            return;
+        };
+        let rest = names[1..].to_vec();
+        let log = Arc::clone(log);
+        queue_microtask(move || {
+            log.lock().expect("microtask log mutex").push(name);
+            enqueue_chain(&log, rest);
+            Ok(())
+        });
+    }
+
+    clear_microtasks();
+    let log = Arc::new(Mutex::new(Vec::<String>::new()));
+    for spec in input
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "-")
+    {
+        let names: Vec<String> = spec
+            .split('>')
+            .map(|n| n.trim().to_string())
+            .filter(|n| !n.is_empty())
+            .collect();
+        if !names.is_empty() {
+            enqueue_chain(&log, names);
+        }
+    }
+    let before = pending_microtask_count();
+    let drained = match drain_microtasks() {
+        Ok(n) => n.to_string(),
+        Err(e) => format!("ERROR:{:?}", e.kind),
+    };
+    let after = pending_microtask_count();
+    let order = log.lock().expect("microtask log mutex").join(",");
+    Ok(format!(
+        "before={before};order={order};drained={drained};after={after}"
+    ))
+}
+
+fn check_microtask_queue(row: &Row, out: &mut ScenarioOutcome) {
+    match microtask_queue_digest(row.input.trim()) {
+        Ok(got) => assert_row(row, out, got),
+        Err(e) => row_fail(row, out, e),
+    }
+}
+
+/// A deterministic in-memory `Read + Write` byte pipe for the h2 connection
+/// state machine. Input is preloaded before construction, so the external
+/// crate needs no `pub(crate)` stream accessor.
+#[derive(Debug, Default)]
+struct H2TestStream {
+    input: Vec<u8>,
+    pos: usize,
+    output: Vec<u8>,
+}
+
+impl Read for H2TestStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let remaining = &self.input[self.pos..];
+        if remaining.is_empty() {
+            return Ok(0);
+        }
+        let n = buf.len().min(remaining.len());
+        buf[..n].copy_from_slice(&remaining[..n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+impl Write for H2TestStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.output.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn parse_h2_hex(s: &str) -> Result<Vec<u8>, String> {
+    let t = s.trim();
+    if t.len() % 2 != 0 {
+        return Err("hex input has odd length".to_string());
+    }
+    (0..t.len())
+        .step_by(2)
+        .map(|i| {
+            u8::from_str_radix(&t[i..i + 2], 16)
+                .map_err(|e| format!("bad hex at byte {}: {e}", i / 2))
+        })
+        .collect()
+}
+
+fn h2_frame_label(frame: &H2Frame) -> String {
+    FrameType::from_u8(frame.frame_type())
+        .map(|t| t.name().to_string())
+        .unwrap_or_else(|| format!("unknown({})", frame.frame_type()))
+}
+
+/// c104: `hex|max_frame_size` → a real strict `decode_frame` decision plus a
+/// re-encode round-trip check. `max` may be omitted (RFC default 16 KiB).
+pub fn h2_frame_digest(input: &str) -> Result<String, String> {
+    let spec: Vec<&str> = input.split('|').map(str::trim).collect();
+    if spec.is_empty() || spec.len() > 2 || spec[0].is_empty() {
+        return Err("h2-frame input needs hex[|max_frame_size]".to_string());
+    }
+    let max = if spec.len() == 2 {
+        spec[1]
+            .parse::<u32>()
+            .map_err(|e| format!("bad max frame size: {e}"))?
+    } else {
+        DEFAULT_MAX_FRAME_SIZE
+    };
+    let bytes = parse_h2_hex(spec[0])?;
+    Ok(match decode_frame(&bytes, max) {
+        Ok((frame, used)) => {
+            let reencoded = frame.encode().map_err(|e| format!("re-encode: {e:?}"))?;
+            format!(
+                "type={};sid={};len={};used={};roundtrip={}",
+                h2_frame_label(&frame),
+                frame.stream_id(),
+                frame.payload_len(),
+                used,
+                reencoded == bytes
+            )
+        }
+        Err(e) => format!("ERROR:{e:?}"),
+    })
+}
+
+fn check_h2_frame(row: &Row, out: &mut ScenarioOutcome) {
+    match h2_frame_digest(row.input.trim()) {
+        Ok(got) => assert_row(row, out, got),
+        Err(e) => row_fail(row, out, e),
+    }
+}
+
+/// c104: `key=value,...` SETTINGS → the real `PeerSettings::apply_frame`
+/// negotiation result. Keys: header-table, enable-push, max-streams,
+/// initial-window, max-frame, max-header-list. `-` means empty SETTINGS.
+pub fn h2_settings_digest(input: &str) -> Result<String, String> {
+    let mut entries = Vec::new();
+    if input.trim() != "-" {
+        for item in input
+            .trim()
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let (key, raw) = item
+                .split_once('=')
+                .ok_or_else(|| format!("bad setting {item:?}"))?;
+            let value = raw
+                .trim()
+                .parse::<u32>()
+                .map_err(|e| format!("bad setting value {raw:?}: {e}"))?;
+            entries.push(match key.trim() {
+                "header-table" => Setting::HeaderTableSize(value),
+                "enable-push" => Setting::EnablePush(value != 0),
+                "max-streams" => Setting::MaxConcurrentStreams(value),
+                "initial-window" => Setting::InitialWindowSize(value),
+                "max-frame" => Setting::MaxFrameSize(value),
+                "max-header-list" => Setting::MaxHeaderListSize(value),
+                other => return Err(format!("unknown setting {other:?}")),
+            });
+        }
+    }
+    let frame = encode_settings(&entries);
+    let mut peer = PeerSettings::new();
+    if let Err(e) = peer.apply_frame(&frame) {
+        return Ok(format!("ERROR:{e:?}"));
+    }
+    Ok(format!(
+        "table={};streams={};window={};frame={};entries={}",
+        peer.header_table_size(),
+        peer.max_concurrent_streams()
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "-".to_string()),
+        peer.initial_window_size(),
+        peer.max_frame_size(),
+        entries.len()
+    ))
+}
+
+fn check_h2_settings(row: &Row, out: &mut ScenarioOutcome) {
+    match h2_settings_digest(row.input.trim()) {
+        Ok(got) => assert_row(row, out, got),
+        Err(e) => row_fail(row, out, e),
+    }
+}
+
+/// A literal header field without indexing (valid HPACK for short fields).
+fn h2_literal(name: &str, value: &str) -> Vec<u8> {
+    assert!(name.len() < 128 && value.len() < 128);
+    let mut out = vec![0x00, name.len() as u8];
+    out.extend_from_slice(name.as_bytes());
+    out.push(value.len() as u8);
+    out.extend_from_slice(value.as_bytes());
+    out
+}
+
+/// c104: `status|body|extra` → a full real `H2Connection` fetch over an
+/// injected byte pipe: preface/SETTINGS handshake, GET, response assembly.
+/// `body` or `extra` may be `-`; `extra` is `name=value,...`.
+pub fn h2_fetch_digest(input: &str) -> Result<String, String> {
+    let spec: Vec<&str> = input.split('|').map(str::trim).collect();
+    if spec.len() != 3 {
+        return Err("h2-fetch input needs status|body|extra".to_string());
+    }
+    let status = spec[0]
+        .parse::<u16>()
+        .map_err(|e| format!("bad status: {e}"))?;
+    let body = if spec[1] == "-" { "" } else { spec[1] };
+    let mut block = h2_literal(":status", &status.to_string());
+    if spec[2] != "-" {
+        for pair in spec[2].split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let (name, value) = pair
+                .split_once('=')
+                .ok_or_else(|| format!("bad header {pair:?}"))?;
+            let (name, value) = (name.trim(), value.trim());
+            if name.is_empty() || name.len() >= 128 || value.len() >= 128 {
+                return Err(format!("header field too long or empty: {pair:?}"));
+            }
+            block.extend(h2_literal(name, value));
+        }
+    }
+    let mut wire = encode_settings(&[])
+        .encode()
+        .map_err(|e| format!("settings: {e:?}"))?;
+    wire.extend(
+        headers(1, block, body.is_empty(), true)
+            .encode()
+            .map_err(|e| format!("headers: {e:?}"))?,
+    );
+    if !body.is_empty() {
+        wire.extend(
+            data(1, body.as_bytes().to_vec(), true)
+                .encode()
+                .map_err(|e| format!("data: {e:?}"))?,
+        );
+    }
+    let stream = H2TestStream {
+        input: wire,
+        ..H2TestStream::default()
+    };
+    let mut conn = H2Connection::new(stream);
+    let fresh = format!("{:?}", conn.state());
+    conn.handshake().map_err(|e| format!("handshake: {e:?}"))?;
+    let hs = format!("{:?}", conn.state());
+    conn.await_settings()
+        .map_err(|e| format!("await-settings: {e:?}"))?;
+    let settings = format!("{:?}", conn.state());
+    let sid = conn
+        .send_get("example.test", "/index")
+        .map_err(|e| format!("send-get: {e:?}"))?;
+    let resp = conn
+        .receive_response(sid)
+        .map_err(|e| format!("receive-response: {e:?}"))?;
+    let hdrs = resp
+        .headers
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    Ok(format!(
+        "fresh={fresh};hs={hs};settings={settings};sid={sid};status={};body={};headers={hdrs};final={:?}",
+        resp.status,
+        String::from_utf8_lossy(&resp.body),
+        conn.state()
+    ))
+}
+
+fn check_h2_fetch(row: &Row, out: &mut ScenarioOutcome) {
+    match h2_fetch_digest(row.input.trim()) {
+        Ok(got) => assert_row(row, out, got),
+        Err(e) => row_fail(row, out, e),
+    }
+}
+
+/// Shared site parser for c105 (`https://...` or `opaque:<id>`).
+fn placement_site(input: &str) -> Result<SiteInstance, String> {
+    if let Some(id) = input.trim().strip_prefix("opaque:") {
+        let id = id
+            .parse::<u64>()
+            .map_err(|e| format!("bad opaque id: {e}"))?;
+        return Ok(SiteInstance::opaque(id, OpaqueReason::SandboxedDocument));
+    }
+    Ok(SiteInstance::for_origin(parse_origin(input)?))
+}
+
+/// c105: `policy|sites|candidate` → a real browsing-context-group placement
+/// decision. `sites` is a comma list; the first conflicting member wins.
+pub fn placement_join_digest(input: &str) -> Result<String, String> {
+    let spec: Vec<&str> = input.split('|').map(str::trim).collect();
+    if spec.len() != 3 {
+        return Err("placement-join input needs policy|sites|candidate".to_string());
+    }
+    let policy = parse_placement_policy(spec[0])?;
+    let mut group = BrowsingContextGroup::new(7);
+    for site in spec[1].split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        group.add(placement_site(site)?);
+    }
+    let candidate = placement_site(spec[2])?;
+    let decision = group.evaluate_join(&candidate, &policy);
+    Ok(format!(
+        "eval={decision:?};can={};members={}",
+        group.can_join(&candidate, &policy),
+        group.sites().len()
+    ))
+}
+
+fn parse_placement_policy(s: &str) -> Result<SiteIsolationPolicy, String> {
+    Ok(match s.trim() {
+        "strict" => SiteIsolationPolicy::strict(),
+        "permissive" => SiteIsolationPolicy::permissive(),
+        "cross-off" => SiteIsolationPolicy::strict().with_isolate_cross_site(false),
+        "origin-off" => SiteIsolationPolicy::strict().with_isolate_same_site_origins(false),
+        "sensitive-off" => SiteIsolationPolicy::strict().with_isolate_sensitive_schemes(false),
+        "opaque-off" => SiteIsolationPolicy::strict().with_isolate_opaque_origins(false),
+        other => return Err(format!("unknown policy {other:?}")),
+    })
+}
+
+fn check_placement_join(row: &Row, out: &mut ScenarioOutcome) {
+    match placement_join_digest(row.input.trim()) {
+        Ok(got) => assert_row(row, out, got),
+        Err(e) => row_fail(row, out, e),
+    }
+}
+
+/// c105: `policy|source|target|scope|ops|op` → a real capability-transfer
+/// decision across a navigation (process boundary checked before the token).
+pub fn placement_transfer_digest(input: &str) -> Result<String, String> {
+    let spec: Vec<&str> = input.split('|').map(str::trim).collect();
+    if spec.len() != 6 {
+        return Err("placement-transfer input needs policy|source|target|scope|ops|op".to_string());
+    }
+    let policy = parse_placement_policy(spec[0])?;
+    let source = placement_site(spec[1])?;
+    let target = placement_site(spec[2])?;
+    let scope = parse_scope_arg(spec[3])?;
+    let ops = parse_ops_arg(spec[4])?;
+    let op = parse_operation(spec[5]).ok_or_else(|| format!("bad operation {:?}", spec[5]))?;
+    let mut checker = CapabilityChecker::new();
+    checker.grant(Capability::new(7, scope, &ops));
+    let decision = policy.check_capability_transfer(&checker, 7, &source, &target, op);
+    Ok(format!("transfer={decision:?}"))
+}
+
+fn check_placement_transfer(row: &Row, out: &mut ScenarioOutcome) {
+    match placement_transfer_digest(row.input.trim()) {
+        Ok(got) => assert_row(row, out, got),
+        Err(e) => row_fail(row, out, e),
+    }
+}
+
+fn gpu_quad_kind(kind: &GpuQuadKind) -> &'static str {
+    match kind {
+        GpuQuadKind::Solid => "Solid",
+        GpuQuadKind::Image => "Image",
+        GpuQuadKind::Text { .. } => "Text",
+        GpuQuadKind::Gradient { .. } => "Gradient",
+        GpuQuadKind::Shadow { .. } => "Shadow",
+        GpuQuadKind::GroupBegin { .. } => "GroupBegin",
+        GpuQuadKind::GroupEnd { .. } => "GroupEnd",
+        GpuQuadKind::GroupComposite { .. } => "GroupComposite",
+    }
+}
+
+/// c106: `WxH|command;command;...` → real display-list → GPU-quad lowering.
+/// Commands: `fill=`, `border=`, `clip=`, `unclip`, `layer=`, `unlayer`,
+/// `transform=`, `untransform`, `text=`, `gradient=`, `shadow=`.
+pub fn gpu_quad_digest(input: &str) -> Result<String, String> {
+    let spec: Vec<&str> = input.split('|').map(str::trim).collect();
+    if spec.len() != 2 {
+        return Err("quad input needs WxH|commands".to_string());
+    }
+    let (w, h) = spec[0]
+        .split_once('x')
+        .ok_or_else(|| format!("bad surface size {:?}", spec[0]))?;
+    let width = w
+        .trim()
+        .parse::<u32>()
+        .map_err(|e| format!("bad width: {e}"))?;
+    let height = h
+        .trim()
+        .parse::<u32>()
+        .map_err(|e| format!("bad height: {e}"))?;
+
+    let mut list = DisplayList::new();
+    for raw in spec[1].split(';').map(str::trim).filter(|s| !s.is_empty()) {
+        let (cmd, args) = raw
+            .split_once('=')
+            .map(|(c, a)| (c.trim(), Some(a.trim())))
+            .unwrap_or((raw, None));
+        match cmd {
+            "unclip" => list.push(DisplayCommand::PopClip),
+            "unlayer" => list.push(DisplayCommand::PopLayer),
+            "untransform" => list.push(DisplayCommand::PopTransform),
+            "clip" | "fill" | "border" | "layer" | "transform" | "text" | "gradient" | "shadow" => {
+                let args = args.ok_or_else(|| format!("{cmd} needs arguments"))?;
+                let f: Vec<f32> = args
+                    .split(',')
+                    .map(|v| {
+                        v.trim()
+                            .parse::<f32>()
+                            .map_err(|e| format!("bad {cmd} argument {v:?}: {e}"))
+                    })
+                    .collect::<Result<_, _>>()?;
+                match cmd {
+                    "fill" => {
+                        if f.len() != 8 {
+                            return Err("fill needs x,y,w,h,r,g,b,a".to_string());
+                        }
+                        list.push(DisplayCommand::FillRect {
+                            rect: Rect::new(f[0], f[1], f[2], f[3]),
+                            color: Color {
+                                r: f[4] as u8,
+                                g: f[5] as u8,
+                                b: f[6] as u8,
+                                a: f[7] as u8,
+                            },
+                        });
+                    }
+                    "border" => {
+                        if f.len() != 12 {
+                            return Err("border needs x,y,w,h,r,g,b,a,t,r,b,l".to_string());
+                        }
+                        let color = Color {
+                            r: f[4] as u8,
+                            g: f[5] as u8,
+                            b: f[6] as u8,
+                            a: f[7] as u8,
+                        };
+                        list.push(DisplayCommand::DrawBorder {
+                            rect: Rect::new(f[0], f[1], f[2], f[3]),
+                            widths: EdgeF32 {
+                                top: f[8],
+                                right: f[9],
+                                bottom: f[10],
+                                left: f[11],
+                            },
+                            colors: BorderColors {
+                                top: color,
+                                right: color,
+                                bottom: color,
+                                left: color,
+                            },
+                        });
+                    }
+                    "clip" => {
+                        if f.len() != 4 {
+                            return Err("clip needs x,y,w,h".to_string());
+                        }
+                        list.push(DisplayCommand::PushClip {
+                            rect: Rect::new(f[0], f[1], f[2], f[3]),
+                        });
+                    }
+                    "layer" => {
+                        if f.len() != 1 {
+                            return Err("layer needs opacity".to_string());
+                        }
+                        list.push(DisplayCommand::PushLayer { opacity: f[0] });
+                    }
+                    "transform" => {
+                        if f.len() != 2 {
+                            return Err("transform needs dx,dy".to_string());
+                        }
+                        list.push(DisplayCommand::PushTransform {
+                            transform: Transform::translate(f[0], f[1]),
+                        });
+                    }
+                    "text" => {
+                        if f.len() != 2 {
+                            return Err("text needs x,y".to_string());
+                        }
+                        list.push(DisplayCommand::DrawText {
+                            x: f[0],
+                            y: f[1],
+                            text: "gpu-skipped".to_string(),
+                            font_size: 12.0,
+                            color: Color {
+                                r: 255,
+                                g: 255,
+                                b: 255,
+                                a: 255,
+                            },
+                        });
+                    }
+                    "gradient" => {
+                        if f.len() != 4 {
+                            return Err("gradient needs x,y,w,h".to_string());
+                        }
+                        list.push(DisplayCommand::FillGradient {
+                            rect: Rect::new(f[0], f[1], f[2], f[3]),
+                            gradient: gudea_renderer::Gradient::Linear(
+                                gudea_renderer::LinearGradient {
+                                    start: (f[0], f[1]),
+                                    end: (f[2], f[3]),
+                                    stops: Vec::new(),
+                                },
+                            ),
+                            opacity: 1.0,
+                        });
+                    }
+                    "shadow" => {
+                        if f.len() != 6 {
+                            return Err("shadow needs x,y,w,h,dx,dy".to_string());
+                        }
+                        list.push(DisplayCommand::DrawShadow {
+                            rect: Rect::new(f[0], f[1], f[2], f[3]),
+                            offset: (f[4], f[5]),
+                            blur: 0.0,
+                            spread: 0.0,
+                            color: Color {
+                                r: 0,
+                                g: 0,
+                                b: 0,
+                                a: 255,
+                            },
+                        });
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            other => return Err(format!("unknown quad command {other:?}")),
+        }
+    }
+
+    let quads = translate_to_quads(&list, width, height);
+    let rendered: Vec<String> = quads
+        .iter()
+        .map(|q| {
+            let r = q.rect;
+            let scissor = q
+                .scissor
+                .map(|s| format!("{},{}, {},{}", s.x, s.y, s.width, s.height))
+                .unwrap_or_else(|| "none".to_string());
+            format!(
+                "{}/{}/{}/{}/{}/{}/{}/{}",
+                gpu_quad_kind(&q.kind),
+                format_f32(r.x),
+                format_f32(r.y),
+                format_f32(r.width),
+                format_f32(r.height),
+                format_color(q.color),
+                format_f32(q.alpha),
+                scissor
+            )
+        })
+        .collect();
+    Ok(format!(
+        "count={};quads={}",
+        quads.len(),
+        rendered.join(";")
+    ))
+}
+
+fn check_quad_translate(row: &Row, out: &mut ScenarioOutcome) {
+    match gpu_quad_digest(row.input.trim()) {
+        Ok(got) => assert_row(row, out, got),
+        Err(e) => row_fail(row, out, e),
+    }
+}
+
+/// c107: `script|pumps` → real `MessageChannel` port state and FIFO delivery.
+/// The script runs against a real `WebRuntime` with `WorkerScheduler` bindings;
+/// only `pump_messages()` moves queued port messages to `onmessage` handlers.
+pub fn message_port_digest(input: &str) -> Result<String, String> {
+    let spec: Vec<&str> = input.split('|').collect();
+    if spec.len() != 2 {
+        return Err("message-port input needs script|pumps".to_string());
+    }
+    let pumps = spec[1]
+        .trim()
+        .parse::<usize>()
+        .map_err(|e| format!("bad pump count: {e}"))?;
+    let scheduler = WorkerScheduler::new();
+    let mut runtime = WebRuntime::new();
+    scheduler.install(&mut runtime);
+    runtime
+        .eval(spec[0].trim())
+        .map_err(|e| format!("eval: {e:?}"))?;
+    let count = scheduler.port_count();
+    let peer = format!("{:?}", scheduler.port_peer(0));
+    let started = format!(
+        "{}/{}",
+        scheduler.port_started(0),
+        scheduler.port_started(1)
+    );
+    let before = format!(
+        "{}/{}",
+        scheduler.port_pending(0),
+        scheduler.port_pending(1)
+    );
+    let mut delivered = Vec::new();
+    for _ in 0..pumps {
+        delivered.push(scheduler.pump_messages().to_string());
+    }
+    let after = format!(
+        "{}/{}",
+        scheduler.port_pending(0),
+        scheduler.port_pending(1)
+    );
+    Ok(format!(
+        "count={count};peer={peer};started={started};before={before};pumps={};after={after};console={}",
+        if delivered.is_empty() {
+            "-".to_string()
+        } else {
+            delivered.join(",")
+        },
+        console_digest(&runtime.console())
+    ))
+}
+
+fn check_message_port(row: &Row, out: &mut ScenarioOutcome) {
+    match message_port_digest(row.input.trim()) {
+        Ok(got) => assert_row(row, out, got),
+        Err(e) => row_fail(row, out, e),
+    }
+}
+
+fn parse_break_token(token: &str) -> Result<(BreakValue, BreakValue, BreakValue), String> {
+    let mut before = BreakValue::Auto;
+    let mut after = BreakValue::Auto;
+    let mut inside = BreakValue::Auto;
+    for part in token.split('+').map(str::trim).filter(|s| !s.is_empty()) {
+        let value = match part {
+            "ba" => BreakValue::Always,
+            "bp" => BreakValue::Page,
+            "bl" => BreakValue::Left,
+            "br" => BreakValue::Right,
+            "aa" => BreakValue::Always,
+            "ap" => BreakValue::Page,
+            "al" => BreakValue::Left,
+            "ar" => BreakValue::Right,
+            "ia" => BreakValue::Avoid,
+            "n" => BreakValue::Auto,
+            other => return Err(format!("unknown break token {other:?}")),
+        };
+        match part.chars().next() {
+            Some('b') => before = value,
+            Some('a') => after = value,
+            Some('i') => inside = value,
+            _ => return Err(format!("unknown break token {part:?}")),
+        }
+    }
+    Ok((before, after, inside))
+}
+
+/// c108: `pageWxpageH|h,h,...|break,...` → real `gudea_layout::paginate`
+/// output geometry: page count, one-based numbers, blank flags, source bands
+/// and the number of box fragments placed on each page.
+pub fn pagination_digest(input: &str) -> Result<String, String> {
+    let spec: Vec<&str> = input.split('|').map(str::trim).collect();
+    if spec.len() != 3 {
+        return Err("pagination input needs pageWxpageH|heights|breaks".to_string());
+    }
+    let (pw, ph) = spec[0]
+        .split_once('x')
+        .ok_or_else(|| format!("bad page size {:?}", spec[0]))?;
+    let page_w = pw
+        .trim()
+        .parse::<f32>()
+        .map_err(|e| format!("bad page width: {e}"))?;
+    let page_h = ph
+        .trim()
+        .parse::<f32>()
+        .map_err(|e| format!("bad page height: {e}"))?;
+    let heights: Vec<f32> = spec[1]
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            s.parse::<f32>()
+                .map_err(|e| format!("bad height {s:?}: {e}"))
+        })
+        .collect::<Result<_, _>>()?;
+    let breaks: Vec<&str> = spec[2]
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if heights.is_empty() || breaks.len() != heights.len() {
+        return Err("pagination needs one break token per height".to_string());
+    }
+
+    let mut doc = Document::new();
+    let root = doc.create_element("r");
+    doc.append_child(doc.root(), root).unwrap();
+    let container = doc.create_element("c");
+    doc.append_child(root, container).unwrap();
+    let kids: Vec<_> = (0..heights.len())
+        .map(|_| {
+            let id = doc.create_element("i");
+            doc.append_child(container, id).unwrap();
+            id
+        })
+        .collect();
+
+    let mut styles = StyleMap::new();
+    let mut root_style = ComputedStyle::default();
+    root_style.display = DisplayMode::Block;
+    root_style.width = SizeValue::Px(page_w);
+    styles.insert(root, root_style);
+    let mut container_style = ComputedStyle::default();
+    container_style.display = DisplayMode::Block;
+    container_style.width = SizeValue::Px(page_w);
+    styles.insert(container, container_style);
+    for (index, (&id, &height)) in kids.iter().zip(heights.iter()).enumerate() {
+        let (before, after, inside) = parse_break_token(breaks[index])?;
+        let mut style = ComputedStyle::default();
+        style.display = DisplayMode::Block;
+        style.width = SizeValue::Px(page_w);
+        style.height = SizeValue::Px(height);
+        style.break_before = before;
+        style.break_after = after;
+        style.break_inside = inside;
+        styles.insert(id, style);
+    }
+    let layout = match layout_document(
+        &doc,
+        container,
+        &styles,
+        &FixedWidthMeasurer::new(),
+        page_w,
+        page_h * 100.0,
+    ) {
+        Some(v) => v,
+        None => return Err("layout returned None".to_string()),
+    };
+    let pages = paginate(&layout, page_w, page_h);
+    let rendered: Vec<String> = pages
+        .iter()
+        .map(|p| {
+            format!(
+                "{}/{}/{}/{}-{}",
+                p.number,
+                p.blank,
+                p.boxes.len(),
+                format_f32(p.band.0),
+                format_f32(p.band.1)
+            )
+        })
+        .collect();
+    Ok(format!(
+        "pages={};pages_data={}",
+        pages.len(),
+        rendered.join(";")
+    ))
+}
+
+fn check_pagination_geometry(row: &Row, out: &mut ScenarioOutcome) {
+    match pagination_digest(row.input.trim()) {
+        Ok(got) => assert_row(row, out, got),
+        Err(e) => row_fail(row, out, e),
+    }
+}
+
+fn namespace_label(ns: Namespace) -> &'static str {
+    match ns {
+        Namespace::Html => "html",
+        Namespace::Svg => "svg",
+        Namespace::MathMl => "mathml",
+    }
+}
+
+/// c109: `html` → the element tree with each element's namespace and its
+/// stored (case-adjusted) tag name, from a real `gudea_html::parse`.
+pub fn foreign_tree_digest(html: &str) -> String {
+    fn walk(doc: &Document, id: gudea_dom::NodeId, depth: usize, out: &mut Vec<String>) {
+        if let Some(NodeData::Element { tag_name, .. }) = doc.data(id) {
+            out.push(format!(
+                "{}:{}:{}",
+                depth,
+                tag_name,
+                namespace_label(doc.namespace(id))
+            ));
+        }
+        for &child in doc.children(id) {
+            walk(doc, child, depth + 1, out);
+        }
+    }
+    let doc = parse_html(html).document;
+    let mut out = Vec::new();
+    walk(&doc, doc.root(), 0, &mut out);
+    if out.is_empty() {
+        "-".to_string()
+    } else {
+        out.join(";")
+    }
+}
+
+fn check_foreign_tree(row: &Row, out: &mut ScenarioOutcome) {
+    assert_row(row, out, foreign_tree_digest(row.input.trim()));
 }

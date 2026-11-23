@@ -118,9 +118,9 @@ use crate::animation::{
 };
 use crate::math::MathExpr;
 use crate::style::{
-    AlignItems, AlignSelf, BorderCollapse, BoxSizing, Clear, Color, DisplayMode, FlexDirection,
-    FlexWrap, Float, JustifyContent, OverflowMode, PositionMode, TableLayout, TextAlign,
-    VerticalAlign, WhiteSpaceMode,
+    AlignItems, AlignSelf, BorderCollapse, BoxSizing, BreakValue, Clear, Color, DisplayMode,
+    FlexDirection, FlexWrap, Float, JustifyContent, OverflowMode, PositionMode, TableLayout,
+    TextAlign, VerticalAlign, WhiteSpaceMode,
 };
 
 /// Initial (and root fallback) font size: CSS `medium` = 16px in GUDEA.
@@ -181,6 +181,10 @@ pub(crate) enum Property {
     GridRowEnd,
     Float,
     Clear,
+    // --- Fragmentation properties (additive, all non-inherited) ---
+    BreakBefore,
+    BreakAfter,
+    BreakInside,
     // --- CSS table properties (additive, all non-inherited) ---
     BorderCollapse,
     BorderSpacing,
@@ -203,7 +207,7 @@ pub(crate) enum Property {
 
 impl Property {
     /// Number of longhand properties (for array indexing).
-    pub(crate) const COUNT: usize = 66;
+    pub(crate) const COUNT: usize = 69;
 
     /// Index of this property in cascade candidate arrays.
     pub(crate) fn index(self) -> usize {
@@ -286,6 +290,9 @@ pub(crate) fn target_for(name: &str) -> Option<Target> {
         "position" => Long(Position),
         "float" => Long(Float),
         "clear" => Long(Clear),
+        "break-before" => Long(BreakBefore),
+        "break-after" => Long(BreakAfter),
+        "break-inside" => Long(BreakInside),
         "border-collapse" => Long(BorderCollapse),
         "border-spacing" => Long(BorderSpacing),
         "table-layout" => Long(TableLayout),
@@ -461,6 +468,7 @@ pub(crate) enum SpecValue {
     Position(PositionMode),
     Float(Float),
     Clear(Clear),
+    BreakValue(BreakValue),
     BorderCollapse(BorderCollapse),
     /// `border-spacing`: one length (both axes) or two (horizontal, vertical).
     BorderSpacing {
@@ -761,6 +769,24 @@ fn parse_clear(toks: &[Token]) -> Option<SpecValue> {
             "left" => Clear::Left,
             "right" => Clear::Right,
             "both" => Clear::Both,
+            _ => return None,
+        }))
+    })
+}
+
+/// `break-before` / `break-after` / `break-inside`. Only the six keywords
+/// shared by all three properties are accepted; the `column-*` values and
+/// `break-inside: page` etc. are invalid declarations (documented, never
+/// faked).
+fn parse_break_value(toks: &[Token]) -> Option<SpecValue> {
+    parse_ident(toks, |n| {
+        Some(SpecValue::BreakValue(match n {
+            "auto" => BreakValue::Auto,
+            "always" => BreakValue::Always,
+            "avoid" => BreakValue::Avoid,
+            "page" => BreakValue::Page,
+            "left" => BreakValue::Left,
+            "right" => BreakValue::Right,
             _ => return None,
         }))
     })
@@ -1298,6 +1324,7 @@ fn parse_value_inner(prop: Property, toks: &[Token]) -> Option<SpecValue> {
         Position => parse_position(toks),
         Float => parse_float(toks),
         Clear => parse_clear(toks),
+        BreakBefore | BreakAfter | BreakInside => parse_break_value(toks),
         BorderCollapse => parse_border_collapse(toks),
         BorderSpacing => parse_border_spacing(toks),
         TableLayout => parse_table_layout(toks),
@@ -1970,16 +1997,23 @@ impl Property {
             49 => GridRowEnd,
             50 => Float,
             51 => Clear,
-            52 => Transition,
-            53 => TransitionProperty,
-            54 => TransitionDuration,
-            55 => TransitionTimingFunction,
-            56 => TransitionDelay,
-            57 => Animation,
-            58 => AnimationName,
-            59 => AnimationDuration,
-            60 => AnimationTimingFunction,
-            61 => AnimationDelay,
+            52 => BreakBefore,
+            53 => BreakAfter,
+            54 => BreakInside,
+            55 => BorderCollapse,
+            56 => BorderSpacing,
+            57 => TableLayout,
+            58 => VerticalAlign,
+            59 => Transition,
+            60 => TransitionProperty,
+            61 => TransitionDuration,
+            62 => TransitionTimingFunction,
+            63 => TransitionDelay,
+            64 => Animation,
+            65 => AnimationName,
+            66 => AnimationDuration,
+            67 => AnimationTimingFunction,
+            68 => AnimationDelay,
             _ => panic!("property index out of range"),
         }
     }
@@ -1988,6 +2022,14 @@ impl Property {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn property_index_round_trips_for_every_property() {
+        // Guards the fixed-capacity cascade arrays after additive extensions.
+        for i in 0..Property::COUNT {
+            assert_eq!(Property::from_index(i).index(), i, "index {}", i);
+        }
+    }
 
     #[test]
     fn named_colors() {

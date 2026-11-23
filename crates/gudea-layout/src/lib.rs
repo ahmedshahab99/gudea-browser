@@ -123,6 +123,14 @@
 //!   from cell content; `border-collapse: collapse|separate` with
 //!   `border-spacing`; cell padding/border; `vertical-align:
 //!   top|middle|bottom`; nested tables and `inline-table` shrink-to-fit.
+//! * Paged media ([`pagination`], documented subset): [`paginate`] slices the
+//!   screen layout into [`PageBox`]es with page margins, repeats spanning
+//!   boxes/lines/fragments with page-local y offsets, honors forced
+//!   `break-before`/`break-after` (`always|page|left|right`, including blank
+//!   pages for left/right parity) and `break-inside: avoid` at block
+//!   boundaries. The screen layout path is unchanged. `@page` data is parsed
+//!   in `gudea-css` and bridged to [`gudea_engine::style::PageStyle`] in
+//!   `gudea_engine::page`.
 //!
 //! **Implemented but not fully tested**:
 //! * Shrink-to-fit widths (inline-block `width: auto`, absolute boxes with a
@@ -142,8 +150,8 @@
 //! * Full CSS 2.1 table layout (see [`table`] for the supported subset and
 //!   non-goals: no row/col spans without span data, no table caption,
 //!   no border merging in `collapse` mode, no vertical border-spacing
-//!   collapsing, no fragmentation). Baseline alignment, `wrap-reverse`,
-//!   intrinsic flex sizing and fragmentation (pagination/columns). Grid
+//!   collapsing, no table fragmentation). Baseline alignment, `wrap-reverse`,
+//!   intrinsic flex sizing and column fragmentation. Grid
 //!   non-goals (all unsupported,
 //!   never faked): implicit named lines/areas, `auto-fit`/`auto-fill`,
 //!   dense packing, subgrid, `justify-items`/`justify-self`/`align-content`,
@@ -160,8 +168,11 @@
 //!   metrics (the fixed-width measurer is a placeholder).
 //! * Line breaking at arbitrary script boundaries (UAX #14), `text-align:
 //!   justify`, bidirectional text.
-//! * Fragmentation (pagination/columns), scrollbars, `overflow: auto/scroll`
-//!   behavior (clip rects are recorded; scrolling is not implemented).
+//! * Column fragmentation, running headers/footers, page counters, widows/
+//!   orphans, table/float/flex/grid fragmentation beyond geometric slicing
+//!   (see [`pagination`] for the documented paged-media subset), scrollbars,
+//!   `overflow: auto/scroll` behavior (clip rects are recorded; scrolling is
+//!   not implemented).
 //! * `z-index` and painting order.
 //!
 //! **Blocked**: none.
@@ -172,6 +183,7 @@ pub mod constraints;
 pub mod geometry;
 pub mod image;
 pub mod model;
+pub mod pagination;
 pub mod style_source;
 pub mod text;
 
@@ -190,6 +202,7 @@ pub use image::{
     BROKEN_IMAGE_SIZE, DEFAULT_IMAGE_CACHE_CAP,
 };
 pub use model::{BoxKind, LayoutBox, LayoutResult, LineFragment, TextFragment};
+pub use pagination::{paginate, paginate_with_margins, paginate_with_style, PageBox};
 pub use style_source::{StyleMap, StyleSource};
 pub use text::{FixedWidthMeasurer, TextMeasurer};
 pub use tree::{build_box_tree, build_box_tree_with_images, MARKER_TEXT};

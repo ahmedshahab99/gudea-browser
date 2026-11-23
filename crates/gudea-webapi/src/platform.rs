@@ -1069,9 +1069,31 @@ fn make_blob(host: &HostRef, args: &[Value]) -> Result<Value, JsError> {
 // structuredClone
 // ---------------------------------------------------------------------------
 
+/// Optional interceptor for [`clone_value_with_hook`]. Returning `None` clones
+/// the object normally; `Some(value)` substitutes a different value and records
+/// it in the visited map (so cycles and shared references keep working).
+pub(crate) type CloneHook<'a> = dyn Fn(&ObjectRef) -> Result<Option<Value>, JsError> + 'a;
+
 pub(crate) fn clone_value(
     value: &Value,
     seen: &mut HashMap<usize, Value>,
+) -> Result<Value, JsError> {
+    clone_value_with_hook(
+        value,
+        seen,
+        &|_: &ObjectRef| -> Result<Option<Value>, JsError> { Ok(None) },
+    )
+}
+
+/// The structured-clone algorithm used by both `structuredClone` and the
+/// messaging/worker boundaries, with an optional per-object hook. The hook is
+/// consulted before cloning an object's properties, so a host object can be
+/// replaced by a wire marker (or rejected) without its native methods ever
+/// being visited.
+pub(crate) fn clone_value_with_hook(
+    value: &Value,
+    seen: &mut HashMap<usize, Value>,
+    hook: &CloneHook<'_>,
 ) -> Result<Value, JsError> {
     let obj = match value {
         Value::Object(o) => o.clone(),
@@ -1084,6 +1106,10 @@ pub(crate) fn clone_value(
     if let Some(existing) = seen.get(&ptr) {
         return Ok(existing.clone());
     }
+    if let Some(replacement) = hook(&obj)? {
+        seen.insert(ptr, replacement.clone());
+        return Ok(replacement);
+    }
     let source = obj.borrow();
     match &source.kind {
         ObjectKind::Array => {
@@ -1092,13 +1118,13 @@ pub(crate) fn clone_value(
             let mut elements = Vec::with_capacity(source.elements.len());
             for slot in &source.elements {
                 elements.push(match slot {
-                    Some(v) => Some(clone_value(v, seen)?),
+                    Some(v) => Some(clone_value_with_hook(v, seen, hook)?),
                     None => None,
                 });
             }
             let mut props = HashMap::new();
             for (key, prop) in &source.props {
-                props.insert(key.clone(), clone_property(prop, seen)?);
+                props.insert(key.clone(), clone_property_with_hook(prop, seen, hook)?);
             }
             {
                 let mut guard = cloned.borrow_mut();
@@ -1114,13 +1140,13 @@ pub(crate) fn clone_value(
             let mut elements = Vec::with_capacity(source.elements.len());
             for slot in &source.elements {
                 elements.push(match slot {
-                    Some(v) => Some(clone_value(v, seen)?),
+                    Some(v) => Some(clone_value_with_hook(v, seen, hook)?),
                     None => None,
                 });
             }
             let mut props = HashMap::new();
             for (key, prop) in &source.props {
-                props.insert(key.clone(), clone_property(prop, seen)?);
+                props.insert(key.clone(), clone_property_with_hook(prop, seen, hook)?);
             }
             {
                 let mut guard = cloned.borrow_mut();
@@ -1139,9 +1165,13 @@ pub(crate) fn clone_value(
     }
 }
 
-fn clone_property(prop: &Property, seen: &mut HashMap<usize, Value>) -> Result<Property, JsError> {
+fn clone_property_with_hook(
+    prop: &Property,
+    seen: &mut HashMap<usize, Value>,
+    hook: &CloneHook<'_>,
+) -> Result<Property, JsError> {
     match prop {
-        Property::Data(v) => Ok(Property::Data(clone_value(v, seen)?)),
+        Property::Data(v) => Ok(Property::Data(clone_value_with_hook(v, seen, hook)?)),
         Property::Accessor { .. } => Err(type_error(
             "structuredClone: accessor properties cannot be cloned",
         )),

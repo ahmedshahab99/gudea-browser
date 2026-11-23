@@ -6,6 +6,8 @@
 //! explicitly to request one. The software rasterizer remains the default
 //! rendering path in this crate.
 
+use gudea_font::{FontBook, TextStyle};
+
 use crate::display_list::DisplayList;
 
 use super::backend::{request_headless_device, GpuRasterizer};
@@ -33,6 +35,30 @@ impl GpuSurface {
     pub fn with_default_adapter() -> Result<Self, GpuError> {
         let (device, queue) = request_headless_device()?;
         Ok(Self::new(device, queue, DEFAULT_FORMAT))
+    }
+
+    /// Wraps injected GPU handles with a font engine for the GPU text path.
+    /// Coverage masks come from `gudea-font` and are uploaded as a bounded
+    /// glyph atlas; no text shaping/rasterization happens on the GPU.
+    pub fn with_fonts(
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        format: wgpu::TextureFormat,
+        book: FontBook,
+        style: TextStyle,
+    ) -> Self {
+        Self {
+            rasterizer: GpuRasterizer::with_fonts(device, queue, format, book, style),
+        }
+    }
+
+    /// Explicit adapter request plus a font engine (see [`Self::with_fonts`]).
+    pub fn with_default_adapter_and_fonts(
+        book: FontBook,
+        style: TextStyle,
+    ) -> Result<Self, GpuError> {
+        let (device, queue) = request_headless_device()?;
+        Ok(Self::with_fonts(device, queue, DEFAULT_FORMAT, book, style))
     }
 
     /// The injected target format.

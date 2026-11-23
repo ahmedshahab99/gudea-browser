@@ -455,6 +455,8 @@ fn env_binding_cycle_is_broken() {
             this: Value::Undefined,
             is_constructor: false,
             class: None,
+            is_async: false,
+            is_generator: false,
         })),
     );
     Env::declare(&env, "f", Value::Object(fun.clone()), BindingKind::Var);
@@ -493,6 +495,8 @@ fn function_captured_this_cycle_is_broken() {
             this: Value::Object(holder.clone()),
             is_constructor: false,
             class: None,
+            is_async: false,
+            is_generator: false,
         })),
     );
     holder

@@ -42,7 +42,7 @@
 //! not a preemptive instruction counter. Queue overflow is reported before a
 //! message is enqueued, so data is never silently dropped.
 
-use crate::platform::clone_value;
+use crate::messaging::{message_event, parse_transfer_list, MessageRegistry, WireMessage};
 use crate::runtime::{get_prop, native, set_accessor, set_data, type_error};
 use crate::Runtime;
 use gudea_javascript::ast::{CatchClause, Stmt, SwitchCase};
@@ -161,8 +161,11 @@ struct WorkerCore {
     id: u64,
     specifier: Option<String>,
     source: String,
-    inbound: RefCell<VecDeque<Value>>,
-    outbound: RefCell<VecDeque<Value>>,
+    inbound: RefCell<VecDeque<WireMessage>>,
+    outbound: RefCell<VecDeque<WireMessage>>,
+    /// Shared registry of host objects (message ports), so transfers use the
+    /// same structured-clone machinery on both sides of every boundary.
+    registry: MessageRegistry,
     /// Owner-side `worker.onmessage` callback.
     onmessage: RefCell<Option<Value>>,
     /// Worker-side `onmessage` / `self.onmessage` callback.
@@ -180,6 +183,8 @@ struct SchedulerInner {
     scripts: RefCell<HashMap<String, String>>,
     next_id: Cell<u64>,
     limits: WorkerLimits,
+    /// One messaging registry shared by the owner and all worker Runtimes.
+    messaging: MessageRegistry,
 }
 
 /// The injected, deterministic scheduler. It owns all worker records and is
@@ -215,6 +220,7 @@ impl WorkerScheduler {
                 scripts: RefCell::new(HashMap::new()),
                 next_id: Cell::new(1),
                 limits,
+                messaging: MessageRegistry::new(),
             }),
         }
     }
@@ -261,6 +267,9 @@ impl WorkerScheduler {
             Ok(make_owner_worker_value(&scheduler, core))
         });
         runtime.install_host_value("Worker", ctor);
+        let (channel, port_ctor) = self.inner.messaging.globals();
+        runtime.install_host_value("MessageChannel", channel);
+        runtime.install_host_value("MessagePort", port_ctor);
     }
 
     /// Install into a Runtime and return the same scheduler (builder style).
@@ -279,6 +288,49 @@ impl WorkerScheduler {
     /// Number of registered workers.
     pub fn worker_count(&self) -> usize {
         self.inner.workers.borrow().len()
+    }
+
+    // --- MessageChannel / MessagePort --------------------------------------
+
+    /// Create a fresh pair of linked port JS values from Rust (`port1`,
+    /// `port2`). The equivalent from a script is `new MessageChannel()`.
+    pub fn create_channel(&self) -> (Value, Value) {
+        let (a, b) = self.inner.messaging.create_channel();
+        (
+            self.inner.messaging.make_port_value(&a),
+            self.inner.messaging.make_port_value(&b),
+        )
+    }
+
+    /// Deliver all queued messages on started message ports. Returns the
+    /// number of `onmessage` invocations. Worker pumps also do this.
+    pub fn pump_messages(&self) -> usize {
+        self.inner.messaging.pump()
+    }
+
+    /// Number of live message ports created through this scheduler.
+    pub fn port_count(&self) -> usize {
+        self.inner.messaging.port_count()
+    }
+
+    /// Number of queued messages for port `id`.
+    pub fn port_pending(&self, id: u64) -> usize {
+        self.inner.messaging.port_pending(id)
+    }
+
+    /// Whether port `id` has been started (explicitly or by setting onmessage).
+    pub fn port_started(&self, id: u64) -> bool {
+        self.inner.messaging.port_started(id)
+    }
+
+    /// Whether port `id` has been closed.
+    pub fn port_closed(&self, id: u64) -> bool {
+        self.inner.messaging.port_closed(id)
+    }
+
+    /// The linked peer id of port `id`, if it has one.
+    pub fn port_peer(&self, id: u64) -> Option<u64> {
+        self.inner.messaging.port_peer(id)
     }
 
     fn core(&self, id: u64) -> Result<WorkerRef, WorkerError> {
@@ -329,8 +381,20 @@ impl WorkerScheduler {
     /// Structured-clone `value` into a worker's inbound queue from Rust.
     /// The JS-facing equivalent is `worker.postMessage(value)`.
     pub fn post_message(&self, id: u64, value: &Value) -> Result<(), WorkerError> {
+        self.post_message_with_transfer(id, value, &[])
+    }
+
+    /// As [`WorkerScheduler::post_message`], with named port handles to
+    /// transfer (for example `&["port:0"]`). The JS equivalent is
+    /// `worker.postMessage(value, ["port:0"])`.
+    pub fn post_message_with_transfer(
+        &self,
+        id: u64,
+        value: &Value,
+        transfer: &[String],
+    ) -> Result<(), WorkerError> {
         let core = self.core(id)?;
-        enqueue(&core, true, value)
+        enqueue(&core, true, value, transfer)
     }
 
     /// Terminate a worker from Rust (same sticky flag as `worker.terminate()`).
@@ -399,6 +463,7 @@ impl WorkerScheduler {
             source,
             inbound: RefCell::new(VecDeque::new()),
             outbound: RefCell::new(VecDeque::new()),
+            registry: self.inner.messaging.clone(),
             onmessage: RefCell::new(None),
             worker_handler: Rc::new(RefCell::new(None)),
             terminated: Cell::new(false),
@@ -465,7 +530,7 @@ impl WorkerScheduler {
                 Some(v) => v,
                 None => break,
             };
-            let data = match clone_value(&wire, &mut HashMap::new()) {
+            let (data, ports) = match core.registry.materialize(&wire) {
                 Ok(v) => v,
                 Err(e) => {
                     failure = Some(WorkerError::JavaScript(e));
@@ -473,7 +538,9 @@ impl WorkerScheduler {
                 }
             };
             if let Some(callback) = &handler {
-                if let Err(e) = call_raw(callback, Value::Undefined, vec![message_event(data)]) {
+                if let Err(e) =
+                    call_raw(callback, Value::Undefined, vec![message_event(data, ports)])
+                {
                     failure = Some(WorkerError::JavaScript(e));
                     break;
                 }
@@ -503,6 +570,9 @@ impl WorkerScheduler {
         }
         // A `close()` may have left replies queued; still deliver those.
         replies_delivered += deliver_replies(&core)?;
+        // Ports handed to this worker (or handed back) make progress in the
+        // same host-pumped step; no thread or timer is involved.
+        self.inner.messaging.pump();
 
         Ok(PumpResult {
             worker_id: id,
@@ -518,19 +588,21 @@ fn error_to_js(e: WorkerError) -> JsError {
     type_error(e.to_string())
 }
 
-fn message_event(data: Value) -> Value {
-    let obj = JsObject::ordinary(None);
-    set_data(&mut obj.borrow_mut(), "data", data);
-    Value::Object(obj)
-}
-
 /// Clone at a boundary and append to the chosen queue, enforcing bounds and
 /// the terminated flag. `to_worker == true` means owner → inbound.
-fn enqueue(core: &WorkerCore, to_worker: bool, value: &Value) -> Result<(), WorkerError> {
+fn enqueue(
+    core: &WorkerCore,
+    to_worker: bool,
+    value: &Value,
+    transfer: &[String],
+) -> Result<(), WorkerError> {
     if core.terminated.get() {
         return Err(WorkerError::Terminated(core.id));
     }
-    let copied = clone_value(value, &mut HashMap::new()).map_err(WorkerError::JavaScript)?;
+    let wire = core
+        .registry
+        .prepare_wire(value, transfer)
+        .map_err(WorkerError::JavaScript)?;
     let queue = if to_worker {
         &core.inbound
     } else {
@@ -545,20 +617,27 @@ fn enqueue(core: &WorkerCore, to_worker: bool, value: &Value) -> Result<(), Work
             limit: core.limits.max_queue,
         });
     }
-    guard.push_back(copied);
+    guard.push_back(wire);
     Ok(())
 }
 
 /// Move all outbound replies into the owner's `onmessage`. Each value is
 /// cloned again so the owner never shares object identity with worker state.
 fn deliver_replies(core: &WorkerCore) -> Result<usize, WorkerError> {
-    let replies: Vec<Value> = core.outbound.borrow_mut().drain(..).collect();
+    let replies: Vec<WireMessage> = core.outbound.borrow_mut().drain(..).collect();
     let mut delivered = 0;
     for wire in replies {
         if let Some(callback) = core.onmessage.borrow().clone() {
-            let data = clone_value(&wire, &mut HashMap::new()).map_err(WorkerError::JavaScript)?;
-            call_raw(&callback, Value::Undefined, vec![message_event(data)])
+            let (data, ports) = core
+                .registry
+                .materialize(&wire)
                 .map_err(WorkerError::JavaScript)?;
+            call_raw(
+                &callback,
+                Value::Undefined,
+                vec![message_event(data, ports)],
+            )
+            .map_err(WorkerError::JavaScript)?;
             delivered += 1;
         }
     }
@@ -572,7 +651,8 @@ fn make_owner_worker_value(scheduler: &WorkerScheduler, core: WorkerRef) -> Valu
     let post_core = core.clone();
     let post = native("Worker.postMessage", move |_, args| {
         let value = args.first().cloned().unwrap_or(Value::Undefined);
-        enqueue(&post_core, true, &value).map_err(error_to_js)?;
+        let transfer = parse_transfer_list(args.get(1))?;
+        enqueue(&post_core, true, &value, &transfer).map_err(error_to_js)?;
         Ok(Value::Undefined)
     });
 
@@ -640,7 +720,8 @@ fn worker_globals(core: &WorkerRef) -> Vec<(String, Value)> {
     let post_core = core.clone();
     let post = native("postMessage", move |_, args| {
         let value = args.first().cloned().unwrap_or(Value::Undefined);
-        enqueue(&post_core, false, &value).map_err(error_to_js)?;
+        let transfer = parse_transfer_list(args.get(1))?;
+        enqueue(&post_core, false, &value, &transfer).map_err(error_to_js)?;
         Ok(Value::Undefined)
     });
 
@@ -668,6 +749,9 @@ fn worker_globals(core: &WorkerRef) -> Vec<(String, Value)> {
     });
 
     let console = make_worker_console(core.console.clone());
+    // The worker shares the owner's messaging registry, so port handles and
+    // transfer semantics are identical on both sides of the boundary.
+    let (channel, port_ctor) = core.registry.globals();
 
     let self_obj = JsObject::ordinary(None);
     let self_value = Value::Object(self_obj.clone());
@@ -692,6 +776,8 @@ fn worker_globals(core: &WorkerRef) -> Vec<(String, Value)> {
         // Replaced after evaluation with the handler registered by the script.
         ("onmessage".to_string(), Value::Null),
         ("console".to_string(), console),
+        ("MessageChannel".to_string(), channel),
+        ("MessagePort".to_string(), port_ctor),
     ]
 }
 

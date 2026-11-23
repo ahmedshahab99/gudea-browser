@@ -103,7 +103,18 @@
 //!   ignored entirely — attributes and all (the standard ignores it in the
 //!   body, and browsers drop it; verified against Edge).
 //! * **Self-closing syntax** (`<div/>`) on a non-void HTML element records a
-//!   [`ParseError`]; the tag is processed as a plain start tag.
+//!   [`ParseError`]; the tag is processed as a plain start tag. In foreign
+//!   content the slash is acknowledged: `<circle/>` creates an empty element
+//!   that is not pushed on the open-element stack.
+//! * **Foreign content (SVG/MathML)** — `<svg>` and `<math>` insert elements
+//!   in the SVG and MathML namespaces (recorded as [`Namespace`] data on
+//!   `NodeData::Element`). Descendants inherit that namespace, adjusted tag
+//!   and attribute names are applied from the documented tables, and a
+//!   self-closing slash closes the element. `foreignObject`/`desc`/`title`
+//!   in SVG and `annotation-xml` with an HTML `encoding` are HTML integration
+//!   points whose children use the HTML rules. HTML breakout tags close
+//!   foreign content, and `</svg>`/`</math>` pop back to HTML. See
+//!   `tests/foreign_content.rs`.
 //!
 //! [`parse`] reports tree-construction errors only. Recoverable tokenizer
 //! errors are available through [`crate::Tokenizer::errors`] and
@@ -133,8 +144,15 @@
 //!   adoption agency itself still uses the element immediately below the
 //!   formatting element as its common ancestor.
 //! * Table sub-elements placed by the table-family modes follow the standard
-//!   implied `tbody`/`tr` rules; foreign content, template and frameset are
-//!   still outside this builder's subset.
+//!   implied `tbody`/`tr` rules; template and frameset are still outside this
+//!   builder's subset.
+//! * Foreign content is a documented subset (see below), not the full
+//!   insertion-mode machinery: there are no SVG `script`/`style` elements, no
+//!   full MathML token/operator dictionary, and no CSS or
+//!   presentation-attribute integration. End-tag matching is ASCII
+//!   case-insensitive so an end tag can close a case-adjusted element such as
+//!   `foreignObject`. Foreign content is not combined with the table-family
+//!   modes: a `<svg>` token dispatches before table dispatch.
 //! * `script` is treated as a body-level element (it is not in the
 //!   milestone's head-only list), so a leading `<script>` goes into `body`.
 //! * The "after body"/"after after body" modes do not pop the open-element
@@ -166,9 +184,10 @@
 //! tested**, **Partially implemented**, **Planned**, **Blocked**.
 //!
 //! *Testing status (honest snapshot):* `cargo test -p gudea-html` passes all
-//! 155 tests: 3 unit tests, 42 tests in `tests/table_modes.rs`, 32 tests in
-//! `tests/parsing.rs`, 29 tests in `tests/tokenizer.rs`, 28 tests in
-//! `tests/adoption_agency.rs`, 20 tests in `tests/forms.rs` and 1 doc test.
+//! 198 tests: 3 unit tests, 43 tests in `tests/foreign_content.rs`, 42 tests
+//! in `tests/table_modes.rs`, 32 tests in `tests/parsing.rs`, 29 tests in
+//! `tests/tokenizer.rs`, 28 tests in `tests/adoption_agency.rs`, 20 tests in
+//! `tests/forms.rs` and 1 doc test.
 //! The earlier note that the tokenizer panicked with `unimplemented!()` was
 //! true only when the first parsing suite was written; it is no longer the
 //! case. Labels below describe what is actually exercised by those tests.
@@ -240,12 +259,29 @@
 //!   and is treated as a plain start tag — **Implemented but not fully tested**.
 //! * Serialization round-trip stability (`serialize(parse(x))` reaches a fixed
 //!   point in one round for the covered grammar) — **Implemented but not fully tested**.
+//! * SVG foreign content: `<svg>` roots, nested `svg`/`g`/shapes, the SVG
+//!   tag-name and attribute case-adjustment tables, `xlink`/`xml` qualified
+//!   attributes, acknowledged self-closing syntax, `foreignObject`/`desc`/
+//!   `title` HTML integration points, HTML breakout tags and `</svg>` exit —
+//!   **Implemented and tested** in `tests/foreign_content.rs`.
+//! * MathML foreign content: `<math>` roots, `mi`/`mo`/`mn`/`ms`/`mtext`
+//!   token text, `definitionURL` adjustment and `annotation-xml` with an HTML
+//!   `encoding` as an HTML integration point — **Implemented and tested** in
+//!   `tests/foreign_content.rs`.
+//! * Foreign serialization: adjusted attribute case, camelCase tag names and
+//!   self-closing form for childless foreign elements; parse-serialize-parse
+//!   fixed points for the supported subset — **Implemented and tested** in
+//!   `tests/foreign_content.rs`.
 //!
 //! ### Explicitly unsupported
 //!
-//! * **Foreign content (SVG/MathML)** — **Planned**. No integration-breakout,
-//!   adjustment, or foreign-element insertion rules; SVG/MathML markup is
-//!   parsed as ordinary (unknown) HTML elements.
+//! * **Full foreign content** — **Partially implemented**. Only the
+//!   documented SVG/MathML subset above exists. There are no SVG `script` or
+//!   `style` elements, no full MathML token/operator support, no
+//!   presentation-attribute or CSS integration, and no foreign-content
+//!   interaction with the table-family modes. Unsupported foreign markup is
+//!   still inserted deterministically as an element in the current foreign
+//!   namespace rather than being faked.
 //! * **Full foster-parenting coverage** — **Partially implemented**. Text,
 //!   comments (at the current node, as specified) and misplaced start/end tags
 //!   are handled by the table-family modes; the template-specific foster
@@ -272,7 +308,7 @@
 
 use crate::token::{Attribute, Token, TokenizeError};
 use crate::tokenizer::Tokenizer;
-use gudea_dom::{Document, NodeId};
+use gudea_dom::{Document, Namespace, NodeId};
 
 /// A recoverable tree-construction error.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -720,6 +756,235 @@ fn is_html_whitespace(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\n' | '\u{000C}' | '\r')
 }
 
+// ---- foreign content (SVG / MathML) ---------------------------------------
+
+/// HTML start tags that break out of foreign content (the WHATWG "in foreign
+/// content" breakout list). A `<font>` breaks out only when it carries a
+/// `color`, `face` or `size` attribute in the standard; here `font` is always
+/// a breakout tag — a documented, deterministic simplification.
+const FOREIGN_BREAKOUT_ELEMENTS: &[&str] = &[
+    "b",
+    "big",
+    "blockquote",
+    "body",
+    "br",
+    "center",
+    "code",
+    "dd",
+    "div",
+    "dl",
+    "dt",
+    "em",
+    "embed",
+    "font",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "head",
+    "hr",
+    "i",
+    "img",
+    "li",
+    "listing",
+    "menu",
+    "meta",
+    "nobr",
+    "ol",
+    "p",
+    "pre",
+    "ruby",
+    "s",
+    "small",
+    "span",
+    "strong",
+    "strike",
+    "sub",
+    "sup",
+    "table",
+    "tt",
+    "u",
+    "ul",
+    "var",
+];
+
+/// SVG tag-name adjustments (WHATWG "adjust SVG tag names"). The tokenizer
+/// lowercases tag names, so the left column is the lowercase form it emits.
+const SVG_TAG_NAME_ADJUSTMENTS: &[(&str, &str)] = &[
+    ("altglyph", "altGlyph"),
+    ("altglyphdef", "altGlyphDef"),
+    ("altglyphitem", "altGlyphItem"),
+    ("animatecolor", "animateColor"),
+    ("animatemotion", "animateMotion"),
+    ("animatetransform", "animateTransform"),
+    ("clippath", "clipPath"),
+    ("feblend", "feBlend"),
+    ("fecolormatrix", "feColorMatrix"),
+    ("fecomponenttransfer", "feComponentTransfer"),
+    ("fecomposite", "feComposite"),
+    ("feconvolvematrix", "feConvolveMatrix"),
+    ("fediffuselighting", "feDiffuseLighting"),
+    ("fedisplacementmap", "feDisplacementMap"),
+    ("fedistantlight", "feDistantLight"),
+    ("fedropshadow", "feDropShadow"),
+    ("feflood", "feFlood"),
+    ("fefunca", "feFuncA"),
+    ("fefuncb", "feFuncB"),
+    ("fefuncg", "feFuncG"),
+    ("fefuncr", "feFuncR"),
+    ("fegaussianblur", "feGaussianBlur"),
+    ("feimage", "feImage"),
+    ("femerge", "feMerge"),
+    ("femergenode", "feMergeNode"),
+    ("femorphology", "feMorphology"),
+    ("feoffset", "feOffset"),
+    ("fepointlight", "fePointLight"),
+    ("fespecularlighting", "feSpecularLighting"),
+    ("fespotlight", "feSpotLight"),
+    ("fetile", "feTile"),
+    ("feturbulence", "feTurbulence"),
+    ("foreignobject", "foreignObject"),
+    ("glyphref", "glyphRef"),
+    ("lineargradient", "linearGradient"),
+    ("radialgradient", "radialGradient"),
+    ("textpath", "textPath"),
+];
+
+/// SVG attribute case adjustments (WHATWG "adjust SVG attributes"). The
+/// tokenizer emits lowercase attribute names, so the left column is the
+/// lowercase spelling and the right column is the adjusted camelCase spelling
+/// stored on the DOM node and emitted by the serializer.
+const SVG_ATTRIBUTE_ADJUSTMENTS: &[(&str, &str)] = &[
+    ("attributename", "attributeName"),
+    ("attributetype", "attributeType"),
+    ("basefrequency", "baseFrequency"),
+    ("baseprofile", "baseProfile"),
+    ("calcmode", "calcMode"),
+    ("clippathunits", "clipPathUnits"),
+    ("diffuseconstant", "diffuseConstant"),
+    ("edgemode", "edgeMode"),
+    ("filterunits", "filterUnits"),
+    ("glyphref", "glyphRef"),
+    ("gradienttransform", "gradientTransform"),
+    ("gradientunits", "gradientUnits"),
+    ("kernelmatrix", "kernelMatrix"),
+    ("kernelunitlength", "kernelUnitLength"),
+    ("keypoints", "keyPoints"),
+    ("keysplines", "keySplines"),
+    ("keytimes", "keyTimes"),
+    ("lengthadjust", "lengthAdjust"),
+    ("limitingconeangle", "limitingConeAngle"),
+    ("markerheight", "markerHeight"),
+    ("markerunits", "markerUnits"),
+    ("markerwidth", "markerWidth"),
+    ("maskcontentunits", "maskContentUnits"),
+    ("maskunits", "maskUnits"),
+    ("numoctaves", "numOctaves"),
+    ("pathlength", "pathLength"),
+    ("patterncontentunits", "patternContentUnits"),
+    ("patterntransform", "patternTransform"),
+    ("patternunits", "patternUnits"),
+    ("pointsatx", "pointsAtX"),
+    ("pointsaty", "pointsAtY"),
+    ("pointsatz", "pointsAtZ"),
+    ("preservealpha", "preserveAlpha"),
+    ("preserveaspectratio", "preserveAspectRatio"),
+    ("primitiveunits", "primitiveUnits"),
+    ("refx", "refX"),
+    ("refy", "refY"),
+    ("repeatcount", "repeatCount"),
+    ("repeatdur", "repeatDur"),
+    ("requiredextensions", "requiredExtensions"),
+    ("requiredfeatures", "requiredFeatures"),
+    ("specularconstant", "specularConstant"),
+    ("specularexponent", "specularExponent"),
+    ("spreadmethod", "spreadMethod"),
+    ("startoffset", "startOffset"),
+    ("stddeviation", "stdDeviation"),
+    ("stitchtiles", "stitchTiles"),
+    ("surfacescale", "surfaceScale"),
+    ("systemlanguage", "systemLanguage"),
+    ("tablevalues", "tableValues"),
+    ("targetx", "targetX"),
+    ("targety", "targetY"),
+    ("textlength", "textLength"),
+    ("viewbox", "viewBox"),
+    ("viewtarget", "viewTarget"),
+    ("xchannelselector", "xChannelSelector"),
+    ("ychannelselector", "yChannelSelector"),
+    ("zoomandpan", "zoomAndPan"),
+];
+
+/// Foreign attributes with a prefix/namespace (WHATWG "adjust foreign
+/// attributes"). Attribute namespaces are not modelled separately; the
+/// qualified name is stored verbatim on the element.
+const FOREIGN_ATTRIBUTE_ADJUSTMENTS: &[(&str, &str)] = &[
+    ("xlink:actuate", "xlink:actuate"),
+    ("xlink:arcrole", "xlink:arcrole"),
+    ("xlink:href", "xlink:href"),
+    ("xlink:role", "xlink:role"),
+    ("xlink:show", "xlink:show"),
+    ("xlink:title", "xlink:title"),
+    ("xlink:type", "xlink:type"),
+    ("xml:base", "xml:base"),
+    ("xml:lang", "xml:lang"),
+    ("xml:space", "xml:space"),
+    ("xmlns", "xmlns"),
+    ("xmlns:xlink", "xmlns:xlink"),
+];
+
+/// MathML attribute adjustments (WHATWG "adjust MathML attributes").
+const MATHML_ATTRIBUTE_ADJUSTMENTS: &[(&str, &str)] = &[("definitionurl", "definitionURL")];
+
+/// MathML text integration points: character data is inserted directly and
+/// is not subject to active-formatting reconstruction.
+const MATHML_TEXT_INTEGRATION_ELEMENTS: &[&str] = &["mi", "mo", "mn", "ms", "mtext"];
+
+/// SVG elements whose children are parsed as HTML (HTML integration points).
+const SVG_HTML_INTEGRATION_ELEMENTS: &[&str] = &["foreignobject", "desc", "title"];
+
+/// Applies the SVG tag-name adjustment table to a lowercased tag name.
+fn adjust_svg_tag_name(name: &str) -> String {
+    SVG_TAG_NAME_ADJUSTMENTS
+        .iter()
+        .find(|(from, _)| *from == name)
+        .map_or_else(|| name.to_string(), |(_, to)| (*to).to_string())
+}
+
+/// Applies the foreign-attribute adjustment tables to a token's attributes.
+/// HTML attributes are lowercased as usual; foreign attributes keep the case
+/// prescribed by the relevant adjustment table.
+fn adjust_foreign_attributes(namespace: Namespace, attributes: &[Attribute]) -> Vec<Attribute> {
+    attributes
+        .iter()
+        .map(|attr| {
+            let lower = attr.name.to_ascii_lowercase();
+            let name = if let Some((_, adjusted)) = FOREIGN_ATTRIBUTE_ADJUSTMENTS
+                .iter()
+                .find(|(from, _)| *from == lower)
+            {
+                (*adjusted).to_string()
+            } else {
+                let table = match namespace {
+                    Namespace::Svg => SVG_ATTRIBUTE_ADJUSTMENTS,
+                    Namespace::MathMl => MATHML_ATTRIBUTE_ADJUSTMENTS,
+                    Namespace::Html => &[],
+                };
+                table
+                    .iter()
+                    .find(|(from, _)| *from == lower)
+                    .map_or(lower.clone(), |(_, to)| (*to).to_string())
+            };
+            Attribute {
+                name,
+                value: attr.value.clone(),
+            }
+        })
+        .collect()
+}
+
 /// Stack-based tree builder feeding a [`gudea_dom::Document`].
 struct TreeBuilder {
     document: Document,
@@ -800,6 +1065,151 @@ impl TreeBuilder {
         });
     }
 
+    // ---- foreign content helpers ------------------------------------------
+
+    /// Whether `id` is an HTML integration point: its children are parsed with
+    /// the ordinary HTML rules even though the element itself is foreign.
+    fn is_html_integration_point(&self, id: NodeId) -> bool {
+        let tag = self.document.tag_name(id).unwrap_or("");
+        match self.document.namespace(id) {
+            Namespace::Svg => SVG_HTML_INTEGRATION_ELEMENTS
+                .iter()
+                .any(|name| tag.eq_ignore_ascii_case(name)),
+            Namespace::MathMl => {
+                tag.eq_ignore_ascii_case("annotation-xml")
+                    && self
+                        .document
+                        .attribute(id, "encoding")
+                        .map_or(false, |value| {
+                            value.eq_ignore_ascii_case("text/html")
+                                || value.eq_ignore_ascii_case("application/xhtml+xml")
+                        })
+            }
+            Namespace::Html => false,
+        }
+    }
+
+    /// Whether `id` is a MathML text integration point (`mi`, `mo`, `mn`,
+    /// `ms`, `mtext`). Their character data is inserted directly at the
+    /// current node instead of going through the HTML formatting rules.
+    fn is_mathml_text_integration_point(&self, id: NodeId) -> bool {
+        self.document.namespace(id) == Namespace::MathMl
+            && self.document.tag_name(id).map_or(false, |tag| {
+                MATHML_TEXT_INTEGRATION_ELEMENTS
+                    .iter()
+                    .any(|name| tag.eq_ignore_ascii_case(name))
+            })
+    }
+
+    /// Whether character data at the current insertion location is inserted
+    /// directly, with no active-formatting reconstruction. This is true in
+    /// all foreign content, including the MathML text integration points.
+    fn text_is_foreign(&self) -> bool {
+        let current = self.current_node();
+        self.foreign_content_namespace().is_some() || self.is_mathml_text_integration_point(current)
+    }
+
+    /// The namespace in which a token at the current insertion location is
+    /// processed. `None` means the HTML insertion rules apply: either the
+    /// current node is an HTML element, or it is an HTML integration point.
+    /// MathML text integration points (`mi`, `mo`, …) stay foreign for
+    /// start-tag namespace purposes, as in the standard.
+    fn foreign_content_namespace(&self) -> Option<Namespace> {
+        let current = self.current_node();
+        let namespace = self.document.namespace(current);
+        if namespace == Namespace::Html || self.is_html_integration_point(current) {
+            None
+        } else {
+            Some(namespace)
+        }
+    }
+
+    /// Inserts a foreign element in `namespace`, applying the case-adjustment
+    /// tables. The element is appended at the current insertion location
+    /// (honouring foster parenting when active) but is not pushed on the open
+    /// stack here; callers decide whether the token was self-closing.
+    fn insert_foreign_element(
+        &mut self,
+        tag_name: &str,
+        attributes: &[Attribute],
+        namespace: Namespace,
+    ) -> NodeId {
+        let mut adjusted = adjust_foreign_attributes(namespace, attributes);
+        // The standard lowercases the `encoding` value on MathML
+        // `annotation-xml` so the HTML-integration-point test is stable.
+        if namespace == Namespace::MathMl && tag_name.eq_ignore_ascii_case("annotation-xml") {
+            for attr in &mut adjusted {
+                if attr.name.eq_ignore_ascii_case("encoding") {
+                    attr.value = attr.value.to_ascii_lowercase();
+                }
+            }
+        }
+        let el = self.document.create_element_ns(tag_name, namespace);
+        for attr in &adjusted {
+            if let Err(e) = self.document.set_attribute(el, &attr.name, &attr.value) {
+                self.error(format!("attribute {:?} rejected: {e}", attr.name));
+            }
+        }
+        let parent = self.current_node();
+        self.append(parent, el);
+        el
+    }
+
+    /// Inserts a foreign start tag. `namespace` is the namespace of the
+    /// insertion location (the current foreign namespace for descendants,
+    /// SVG/MathML for a root `<svg>`/`<math>` token). A self-closing slash is
+    /// acknowledged: the element is created empty and never pushed on the
+    /// stack, which is what makes `<circle/>` serialize back to `<circle/>`.
+    fn insert_foreign_start(
+        &mut self,
+        name: &str,
+        attributes: &[Attribute],
+        self_closing: bool,
+        namespace: Namespace,
+    ) {
+        let tag_name = if namespace == Namespace::Svg {
+            adjust_svg_tag_name(name)
+        } else {
+            name.to_string()
+        };
+        let el = self.insert_foreign_element(&tag_name, attributes, namespace);
+        if !self_closing {
+            self.open.push(el);
+        }
+    }
+
+    /// Pops foreign elements until the current node is an HTML element or an
+    /// integration point, then reprocesses the breakout token in HTML mode.
+    fn break_out_of_foreign(&mut self, name: &str) {
+        self.error(format!(
+            "start tag <{name}> broke out of foreign content (parse error)"
+        ));
+        while self.foreign_content_namespace().is_some() {
+            self.open.pop();
+        }
+    }
+
+    /// End tags in foreign content: pop through the nearest open element in
+    /// the current foreign namespace with a matching tag name. Tag names are
+    /// compared ASCII case-insensitively because the tokenizer lowercases
+    /// end-tag names (the adjusted SVG spelling cannot be recovered there).
+    fn handle_end_in_foreign(&mut self, name: &str) {
+        let namespace = self.foreign_content_namespace().unwrap();
+        if let Some(pos) = self.open.iter().rposition(|&id| {
+            self.document.namespace(id) == namespace
+                && self
+                    .document
+                    .tag_name(id)
+                    .map_or(false, |tag| tag.eq_ignore_ascii_case(name))
+        }) {
+            self.open.truncate(pos);
+        } else {
+            self.error(format!(
+                "stray </{name}> end tag ignored in foreign content"
+            ));
+        }
+    }
+
     // ---- token dispatch ---------------------------------------------------
 
     fn process(&mut self, token: &Token, tokenizer: &mut Tokenizer) {
@@ -864,6 +1274,27 @@ impl TreeBuilder {
         let name = raw_name.to_ascii_lowercase();
         // A start tag resumes content after </body>/</html> ("in body" again).
         self.after_body = false;
+        // Foreign content is dispatched before the HTML self-closing
+        // diagnostic: in SVG/MathML the slash genuinely closes the element.
+        if let Some(namespace) = self.foreign_content_namespace() {
+            if FOREIGN_BREAKOUT_ELEMENTS.contains(&name.as_str()) {
+                self.break_out_of_foreign(&name);
+            } else {
+                let ns = namespace;
+                self.insert_foreign_start(&name, attributes, self_closing, ns);
+                return;
+            }
+        } else if name == "svg" || name == "math" {
+            // A root foreign element switches the parser into foreign content.
+            self.ensure_body();
+            let namespace = if name == "svg" {
+                Namespace::Svg
+            } else {
+                Namespace::MathMl
+            };
+            self.insert_foreign_start(&name, attributes, self_closing, namespace);
+            return;
+        }
         if self_closing && !is_void(&name) {
             self.error(format!(
                 "self-closing syntax on non-void element <{name}/> treated as a plain start tag"
@@ -1208,6 +1639,13 @@ impl TreeBuilder {
 
     fn handle_end_tag(&mut self, raw_name: &str, tokenizer: &mut Tokenizer) {
         let name = raw_name.to_ascii_lowercase();
+        // Foreign end tags (including </svg> / </math>) close the nearest
+        // matching foreign element. HTML integration points are excluded by
+        // foreign_content_namespace(), so their end tags use the HTML rules.
+        if self.foreign_content_namespace().is_some() {
+            self.handle_end_in_foreign(&name);
+            return;
+        }
         // End tags inside a select are governed by the "in select" rules;
         // formatting end tags there are ignored rather than run through the
         // adoption agency algorithm.
@@ -1311,11 +1749,11 @@ impl TreeBuilder {
                 // Any other end tag resumes content ("in body") after
                 // </body>/</html>, as in the standard.
                 self.after_body = false;
-                if let Some(pos) = self
-                    .open
-                    .iter()
-                    .rposition(|&id| self.document.tag_name(id).map_or(false, |t| t == name))
-                {
+                if let Some(pos) = self.open.iter().rposition(|&id| {
+                    self.document
+                        .tag_name(id)
+                        .map_or(false, |t| t.eq_ignore_ascii_case(&name))
+                }) {
                     self.open.truncate(pos);
                     if matches!(
                         name.as_str(),
@@ -1334,6 +1772,15 @@ impl TreeBuilder {
 
     fn insert_text(&mut self, text: &str) {
         if text.is_empty() {
+            return;
+        }
+        // Foreign content inserts character data directly at the current
+        // node; there is no active-formatting reconstruction or table-family
+        // foster parenting inside SVG/MathML. MathML text integration points
+        // (mi/mo/mn/ms/mtext) therefore keep their text verbatim.
+        if self.text_is_foreign() {
+            let parent = self.current_node();
+            self.append_text(parent, text);
             return;
         }
         // Table-family modes shape character data before the generic in-body
@@ -2327,11 +2774,14 @@ impl TreeBuilder {
     /// The "any other end tag" fallback used by the adoption agency when no
     /// active formatting element matches the end tag.
     fn generic_end_tag(&mut self, name: &str) {
-        if let Some(pos) = self
-            .open
-            .iter()
-            .rposition(|&id| self.document.tag_name(id) == Some(name))
-        {
+        // Comparison is ASCII case-insensitive so that an end tag can close
+        // an adjusted foreign element such as `foreignObject`, whose stored
+        // name is camelCase while the tokenizer lowercases end-tag names.
+        if let Some(pos) = self.open.iter().rposition(|&id| {
+            self.document
+                .tag_name(id)
+                .map_or(false, |t| t.eq_ignore_ascii_case(&name))
+        }) {
             self.open.truncate(pos);
         } else {
             self.error(format!("stray </{name}> end tag ignored"));

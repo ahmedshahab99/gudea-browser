@@ -4,7 +4,7 @@ use crate::error::DomError;
 use crate::mutation::{
     MutationObserverOptions, MutationRecord, ObserverEntry, ObserverId, ObserverRegistry,
 };
-use crate::node::{Attribute, Node, NodeData, NodeId};
+use crate::node::{Attribute, Namespace, Node, NodeData, NodeId};
 use crate::walk::DomWalk;
 
 /// An independent DOM document backed by a node arena.
@@ -77,15 +77,54 @@ impl Document {
         id.index() < self.nodes.len()
     }
 
-    /// Creates a detached element node with the given tag name.
+    /// Creates a detached element node with the given tag name in the HTML
+    /// namespace.
     ///
     /// The name is stored verbatim; HTML parsing is responsible for the
-    /// ASCII lowercasing that HTML documents require.
+    /// ASCII lowercasing that HTML documents require. Use
+    /// [`Document::create_element_ns`] for foreign (SVG/MathML) elements.
     pub fn create_element(&mut self, tag_name: &str) -> NodeId {
+        self.create_element_ns(tag_name, Namespace::Html)
+    }
+
+    /// Creates a detached element node with the given tag name and namespace.
+    ///
+    /// Foreign tag names are stored exactly as adjusted by the HTML parser
+    /// (for example `viewBox`-style camel case is already baked into the tag
+    /// and attribute names), so this method stores `tag_name` verbatim.
+    pub fn create_element_ns(&mut self, tag_name: &str, namespace: Namespace) -> NodeId {
         self.alloc(NodeData::Element {
             tag_name: tag_name.to_string(),
             attributes: Vec::new(),
+            namespace,
         })
+    }
+
+    /// Returns the namespace of `id`, or [`Namespace::Html`] for non-elements
+    /// and unknown nodes.
+    pub fn namespace(&self, id: NodeId) -> Namespace {
+        self.data(id)
+            .and_then(NodeData::namespace)
+            .unwrap_or(Namespace::Html)
+    }
+
+    /// Overwrites the namespace of an element node.
+    ///
+    /// Returns [`DomError::NotAnElement`] for non-elements and
+    /// [`DomError::UnknownNode`] for unknown nodes.
+    pub fn set_namespace(&mut self, id: NodeId, namespace: Namespace) -> Result<(), DomError> {
+        match self.nodes.get_mut(id.index()) {
+            None => Err(DomError::UnknownNode(id)),
+            Some(node) => match &mut node.data {
+                NodeData::Element {
+                    namespace: slot, ..
+                } => {
+                    *slot = namespace;
+                    Ok(())
+                }
+                _ => Err(DomError::NotAnElement(id)),
+            },
+        }
     }
 
     /// Creates a detached text node.

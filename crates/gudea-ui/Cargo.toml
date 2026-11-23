@@ -21,6 +21,11 @@ gudea-dom = { path = "../gudea-dom" }
 gudea-extensions = { path = "../gudea-extensions" }
 gudea-html = { path = "../gudea-html" }
 gudea-network = { path = "../gudea-network" }
+# Intra-workspace path dependencies only: the process-backed demonstration
+# navigator reuses the existing supervisor/IPC and site-isolation/attestation
+# data models. No third-party dependency is added here.
+gudea-platform = { path = "../gudea-platform" }
+gudea-security = { path = "../gudea-security" }
 gudea-storage = { path = "../gudea-storage" }
 winit = "0.29.15"
 wgpu = { version = "0.19.4", default-features = false, features = [

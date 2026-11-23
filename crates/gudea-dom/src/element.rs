@@ -69,6 +69,11 @@ impl<'a> Element<'a> {
         self.doc.attributes(self.id)
     }
 
+    /// The namespace this element was created in.
+    pub fn namespace(&self) -> crate::Namespace {
+        self.doc.namespace(self.id)
+    }
+
     /// Parent node, if any.
     pub fn parent(&self) -> Option<NodeId> {
         self.doc.parent(self.id)

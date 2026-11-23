@@ -606,6 +606,7 @@ pub fn actual_outline(doc: &Document) -> Vec<OutlineNode> {
             Some(NodeData::Element {
                 tag_name,
                 attributes,
+                ..
             }) => OutlineKind::Element {
                 tag: tag_name.to_ascii_lowercase(),
                 attrs: attributes

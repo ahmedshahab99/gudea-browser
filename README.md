@@ -123,6 +123,7 @@ repository cites no benchmark numbers; run `bench` yourself to obtain them.
     ├── gudea-sync/          # change journal, LWW reconciliation (data only)
     ├── gudea-extensions/    # permissioned extension manifest/registry model
     ├── gudea-devtools/      # DOM/style/layout/display-list inspectors + dashboards
+    ├── gudea-a11y/          # accessibility tree from DOM + layout
     ├── gudea-ui/            # native window (winit + wgpu presentation only)
     ├── gudea-browser/       # CLI front end (`gudea`: parse/tokens/render/bench)
     └── gudea-tests/         # cross-crate integration tests + conformance harness

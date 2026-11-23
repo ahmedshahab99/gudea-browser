@@ -5,11 +5,14 @@
 //! [`ManualTransport`] is an in-memory test double: it keeps records in a
 //! `Vec` inside the same process and opens no sockets or files.
 //!
-//! Encryption is a **trait only**. [`Encryptor`] is injected and applied at
-//! the transport boundary (values are decrypted after fetch and encrypted
-//! before push). [`PlaintextEncryptor`] is the identity function and is
-//! explicitly **NOT SECURE**; no cryptographic primitive is implemented in
-//! this crate.
+//! Encryption is an injected seam. [`Encryptor`] is applied at the transport
+//! boundary (values are decrypted after fetch and encrypted before push).
+//! [`PlaintextEncryptor`] is the identity function and is explicitly
+//! **NOT SECURE**. A real AEAD implementation lives in
+//! [`crate::crypto::AeadEncryptor`], and
+//! [`crate::EncryptedTransport`] wraps any `Transport` so that a wrong key or
+//! a tampered payload is surfaced as [`SyncError::Encryption`] instead of
+//! returning plaintext.
 
 use std::cell::RefCell;
 use std::fmt;
@@ -48,6 +51,16 @@ impl SyncState {
 pub enum TransportError {
     Fetch(String),
     Push(String),
+    /// A wrapping transport could not decrypt/encrypt a payload. `SyncEngine`
+    /// maps this variant to [`SyncError::Encryption`] so callers see a typed
+    /// sync error rather than a generic transport failure.
+    Crypto(EncryptError),
+}
+
+impl From<EncryptError> for TransportError {
+    fn from(error: EncryptError) -> Self {
+        TransportError::Crypto(error)
+    }
 }
 
 impl fmt::Display for TransportError {
@@ -55,18 +68,29 @@ impl fmt::Display for TransportError {
         match self {
             TransportError::Fetch(message) => write!(f, "fetch failed: {}", message),
             TransportError::Push(message) => write!(f, "push failed: {}", message),
+            TransportError::Crypto(error) => write!(f, "transport crypto error: {}", error),
         }
     }
 }
 
 impl std::error::Error for TransportError {}
 
-/// Failure returned by an [`Encryptor`]. `PlaintextEncryptor` never returns
-/// one; a real implementation may.
+/// Failure returned by an [`Encryptor`]. [`PlaintextEncryptor`] never returns
+/// one; [`crate::crypto::AeadEncryptor`] distinguishes malformed framing from
+/// a failed authentication tag.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EncryptError {
+    /// The operation is not supported by this encryptor.
     Unsupported,
+    /// Legacy generic invalid-ciphertext error (kept for injected encryptors).
     InvalidCiphertext,
+    /// AEAD verification failed: wrong key, tampered bytes, or AAD/nonce
+    /// mismatch. No plaintext is produced.
+    AuthenticationFailed,
+    /// The blob framing, magic, version or length is invalid.
+    MalformedCiphertext,
+    /// A nonce was repeated; encrypted records must use a fresh nonce per key.
+    NonceReused,
 }
 
 impl fmt::Display for EncryptError {
@@ -74,6 +98,9 @@ impl fmt::Display for EncryptError {
         match self {
             EncryptError::Unsupported => f.write_str("encryption operation unsupported"),
             EncryptError::InvalidCiphertext => f.write_str("invalid ciphertext"),
+            EncryptError::AuthenticationFailed => f.write_str("ciphertext failed authentication"),
+            EncryptError::MalformedCiphertext => f.write_str("malformed ciphertext framing"),
+            EncryptError::NonceReused => f.write_str("nonce reuse rejected"),
         }
     }
 }
@@ -110,15 +137,25 @@ pub trait Transport {
     fn push(&mut self, changes: &[ChangeRecord]) -> Result<(), TransportError>;
 }
 
-/// A **NOT SECURE** identity encryptor.
+/// # NOT SECURE — test double only. DO NOT USE WITH REAL DATA.
 ///
-/// This performs no cryptography whatsoever: `encrypt` and `decrypt` return
-/// their input unchanged. It exists only so the [`Encryptor`] interface can be
-/// exercised without pulling in crypto dependencies. It provides **zero**
-/// confidentiality, integrity, or authenticity and must never be used for
-/// real user data.
+/// **This is the identity function. It performs no encryption at all.**
+/// `encrypt` and `decrypt` return their input unchanged, so every payload is
+/// stored and transported in cleartext with **zero** confidentiality,
+/// integrity, or authenticity. It exists only so the [`Encryptor`] interface
+/// can be exercised by tests and so callers can opt out explicitly.
+///
+/// For real payloads use [`crate::crypto::AeadEncryptor`] together with
+/// [`crate::EncryptedTransport`]. Supplying this type in a sync configuration
+/// is an explicit statement that payload secrecy is not required.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PlaintextEncryptor;
+
+impl PlaintextEncryptor {
+    /// Compile-time reminder carried by the type itself.
+    pub const NOT_SECURE: &'static str =
+        "PlaintextEncryptor is the identity function: zero confidentiality, zero integrity";
+}
 
 impl Encryptor for PlaintextEncryptor {
     fn encrypt(&self, value: &[u8]) -> Result<Vec<u8>, EncryptError> {
@@ -332,10 +369,13 @@ impl SyncEngine {
     /// Runs one sync pass. Transport and encryption errors are returned, never
     /// panicked, and leave `last_pushed_version` unchanged so a retry is safe.
     pub fn sync(&mut self) -> Result<SyncReport, SyncError> {
-        let raw_remote = self
-            .transport
-            .fetch_since(self.last_pushed_version)
-            .map_err(SyncError::Transport)?;
+        let raw_remote = match self.transport.fetch_since(self.last_pushed_version) {
+            Ok(records) => records,
+            // A wrapping EncryptedTransport reports a bad key or tampered
+            // ciphertext here; surface it as a typed encryption error.
+            Err(TransportError::Crypto(error)) => return Err(SyncError::Encryption(error)),
+            Err(error) => return Err(SyncError::Transport(error)),
+        };
         let mut remote = Vec::with_capacity(raw_remote.len());
         for mut record in raw_remote {
             record.value = self
@@ -386,7 +426,11 @@ impl SyncEngine {
                 .map_err(SyncError::Encryption)?;
             wire.push(wire_record);
         }
-        self.transport.push(&wire).map_err(SyncError::Transport)?;
+        match self.transport.push(&wire) {
+            Ok(()) => {}
+            Err(TransportError::Crypto(error)) => return Err(SyncError::Encryption(error)),
+            Err(error) => return Err(SyncError::Transport(error)),
+        }
 
         if let Some(max_id) = pending.iter().map(|record| record.id).max() {
             self.last_pushed_version = self.last_pushed_version.max(max_id);

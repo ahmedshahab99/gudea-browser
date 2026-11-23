@@ -114,11 +114,24 @@
 //!   `then`/`catch`/`finally` prototype methods, thenable assimilation,
 //!   once-only settle, self-resolution `TypeError`, and a **host-driven** FIFO
 //!   microtask queue ([`queue_microtask`], [`drain_microtasks`]) that is never
-//!   drained implicitly by [`eval_program`]. Non-goals: `async`/`await` syntax,
-//!   real I/O/timers, unhandled-rejection reporting.
-//! - **Generators/`yield`, async/`await`, `for await`** — **Planned**
-//!   (parse-only today; evaluating them raises a non-catchable engine error —
-//!   never faked).
+//!   drained implicitly by [`eval_program`]. Non-goals: real I/O/timers and
+//!   unhandled-rejection reporting.
+//! - **`async`/`await` and generators** — **Implemented and tested**:
+//!   `async function` / `async` arrows / async methods return a Promise
+//!   immediately; `await` suspends a coroutine and resumes from a FIFO
+//!   microtask (a rejected await throws catchably at the await expression).
+//!   `function*` functions/methods return an iterator with `next(value)`,
+//!   `return(value)` and `throw(value)` producing `{value, done}`; `yield*`
+//!   and `for...of` work over arrays, strings and generators. Resumption uses
+//!   deterministic **execution-trace replay** (memoized step results so side
+//!   effects happen once); it is single-threaded, std-only and `unsafe`-free.
+//!   Non-goals: top-level `await` (including module top level), runtime
+//!   `for await` / async iterators (parse-only, honest engine error),
+//!   `async function*`, a `finally` block running *at the instant* of
+//!   suspension (it runs when replay completes normally), re-entering a
+//!   `yield*` node from a loop, and loops whose *update expression* has side
+//!   effects (e.g. `for (let i = 0; i < n; i++) { await ... }`) — the memoized
+//!   update is skipped on replay, so such loops do not advance correctly.
 //! - **Module evaluation/resolution/loading** — **Implemented and tested**
 //!   ([`module`]): host-driven linking/evaluation with live bindings,
 //!   re-export forwarding, deterministic cycle detection, module scope

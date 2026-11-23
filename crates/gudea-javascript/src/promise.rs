@@ -38,8 +38,8 @@
 //!
 //! # Non-goals (never faked)
 //!
-//! `async`/`await` syntax, timers/real I/O integration, unhandled-rejection
-//! reporting, symbol-based `Symbol.toStringTag`, `AggregateError` as a real
+//! timers/real I/O integration, unhandled-rejection reporting,
+//! symbol-based `Symbol.toStringTag`, `AggregateError` as a real
 //! builtin constructor (a named error object is produced for `Promise.any`),
 //! and iterable protocols beyond arrays/strings/array-likes.
 
@@ -965,4 +965,50 @@ fn make_combinator(kind: &'static str, proto: &ObjectRef, source: &str) -> Value
         }
         Ok(result)
     })
+}
+
+// ---------------------------------------------------------------------------
+// Coroutine support (used by async/await in `interp`). Kept crate-private so
+// the public Promise surface stays small; semantics are the same as the
+// regular constructor/statics above.
+// ---------------------------------------------------------------------------
+
+/// A fresh pending promise using the installed `Promise.prototype`.
+pub(crate) fn new_pending() -> Value {
+    new_promise(&promise_proto_global())
+}
+
+/// Fulfill a promise directly (no thenable assimilation).
+pub(crate) fn fulfill(p: &Value, value: Value) {
+    settle_fulfilled(p, value);
+}
+
+/// Reject a promise with `reason`.
+pub(crate) fn reject(p: &Value, reason: Value) {
+    settle_rejected(p, reason);
+}
+
+/// Resolve a promise with full thenable assimilation / once-only settle.
+pub(crate) fn resolve(p: &Value, value: Value, source: &str) {
+    resolve_promise(p, value, source);
+}
+
+/// `p.then(on_fulfilled, on_rejected)` at the internal level.
+pub(crate) fn then(
+    p: &Value,
+    on_fulfilled: Option<Value>,
+    on_rejected: Option<Value>,
+    source: &str,
+) -> Value {
+    promise_then_raw(p, on_fulfilled, on_rejected, source)
+}
+
+/// Equivalent to `Promise.resolve(x)` (identity for our promises).
+pub(crate) fn resolve_to_promise(x: Value, source: &str) -> Value {
+    promise_resolve_value(x, &promise_proto_global(), source)
+}
+
+/// Convert a catchable engine error into a rejection reason value.
+pub(crate) fn error_to_reason(e: &JsError) -> Value {
+    error_to_value(e.clone())
 }

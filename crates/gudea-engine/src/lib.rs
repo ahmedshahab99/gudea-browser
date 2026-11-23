@@ -48,6 +48,7 @@ pub mod interpolation;
 pub mod matching;
 pub mod math;
 pub mod media;
+pub mod page;
 pub mod style;
 pub mod values;
 
@@ -67,4 +68,5 @@ pub use interpolation::{
 };
 pub use math::{eval_math, MathAxis, MathBasis, MathError, MathExpr, MathUnit, MAX_MATH_NODES};
 pub use media::Viewport;
-pub use style::{ComputedStyle, DisplayMode, StyleEngine};
+pub use page::{page_style, page_style_from_rule, resolve_length};
+pub use style::{BreakValue, ComputedStyle, DisplayMode, PageMargins, PageStyle, StyleEngine};

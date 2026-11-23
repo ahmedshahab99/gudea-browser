@@ -1,8 +1,10 @@
 //! HTML serialization of DOM subtrees.
 //!
 //! Implements the HTML fragment serialization algorithm for the DOM subset
-//! supported by this crate: elements (including void elements), attributes,
-//! text, comments, and doctypes.
+//! supported by this crate: elements (including HTML void elements),
+//! attributes, text, comments, and doctypes. Foreign (SVG/MathML) elements
+//! keep their case-adjusted tag and attribute names verbatim and use the
+//! self-closing form when they have no children.
 
 use crate::node::{NodeData, NodeId};
 use crate::Document;
@@ -132,7 +134,9 @@ pub(crate) fn serialize_node(
         Some(NodeData::Element {
             tag_name,
             attributes,
+            namespace,
         }) => {
+            let foreign = namespace.is_foreign();
             indent(out, pretty, depth);
             out.push('<');
             out.push_str(tag_name);
@@ -143,11 +147,20 @@ pub(crate) fn serialize_node(
                 out.push_str(&escape_attribute(&attr.value));
                 out.push('"');
             }
+            let children = doc.children(id);
+            // HTML fragment serialization: a foreign (SVG/MathML) element
+            // with no children is emitted with a self-closing solidus. Tag
+            // and attribute names are written verbatim: the parser already
+            // applied the SVG/MathML case-adjustment tables when it created
+            // the node, so no lowercasing happens here.
+            if foreign && children.is_empty() {
+                out.push_str("/>");
+                return;
+            }
             out.push('>');
             if is_void(tag_name) {
                 return;
             }
-            let children = doc.children(id);
             // HTML fragment serialization: a `pre`, `textarea` or `listing`
             // whose first child text node starts with LF gets one extra LF.
             // Together with the tree builder's "ignore a leading LF" rule

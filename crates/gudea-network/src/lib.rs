@@ -37,10 +37,12 @@
 //!   SETTINGS negotiation (capped limits, ACKs, flow-control bookkeeping),
 //!   a static-table/literal HPACK subset, a single-stream GET connection
 //!   state machine, and a multiplexer with per-stream state, flow control and
-//!   error isolation over an injected `Read + Write`. **Status: Partially
+//!   error isolation over an injected `Read + Write`, plus a fetch-facing
+//!   `H2FetchSession` and an opt-in HTTP/2 transport factory on
+//!   [`fetch::FetchSession`] (default remains HTTP/1.1). **Status: Partially
 //!   implemented (documented subset)** — see [`h2`] for explicit non-goals
-//!   (no Huffman, no dynamic HPACK table, no push, no priority tree, no TLS
-//!   integration). HTTP/1.1 and fetch code is unchanged.
+//!   (no Huffman, no dynamic HPACK table, no push, no priority tree, no
+//!   ALPN automation, h2c upgrade or HTTP/3).
 //! * [`websocket`] — RFC 6455 client subset: first-party Base64/SHA-1, the
 //!   GET upgrade handshake and response validation, strict masked frame
 //!   codec with configurable caps, fragmentation reassembly, automatic pongs
@@ -142,10 +144,12 @@
 //! ### Partially implemented (honest scope)
 //!
 //! * **HTTP/2** ([`h2`]): frames, preface/SETTINGS, a static-table HPACK
-//!   subset and a single-stream GET exchange are implemented and tested.
-//!   Huffman coding, the HPACK dynamic table, multiplexed streams, server
-//!   push, DATA bodies and TLS/ALPN integration remain **Planned** and are
-//!   documented in the module.
+//!   subset, a single-stream GET exchange, multiplexed streams with flow
+//!   control, and a fetch-facing GET/POST session (typed responses from
+//!   HEADERS + DATA, protocol-preference decisions) are implemented and
+//!   tested. Huffman coding, the HPACK dynamic table, server push, priority
+//!   scheduling, TLS/ALPN automation, h2c upgrade and HTTP/3 are non-goals
+//!   and are documented in the module.
 //! * **WebSocket** ([`websocket`]): handshake, frame codec, masking,
 //!   fragmentation, pong replies and close handshake are implemented and
 //!   tested over in-memory streams. TLS wrapping (supply a rustls stream

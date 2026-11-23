@@ -42,6 +42,8 @@ pub enum InputKey {
     OpenBookmarks,
     /// Ctrl+J: open/toggle the downloads panel.
     OpenDownloads,
+    /// Ctrl+P: toggle the process-backed navigation demonstration (default off).
+    ToggleProcessMode,
     Other,
 }
 
@@ -76,6 +78,8 @@ pub enum InputAction {
     OpenBookmarks,
     /// Ctrl+J: open/toggle the downloads panel.
     OpenDownloads,
+    /// Toggle process-backed mode (children are NOT sandboxed).
+    ToggleProcessMode,
 }
 
 /// The typed address buffer. Printable characters append, Backspace pops one
@@ -149,6 +153,7 @@ impl AddressInput {
             InputKey::OpenHistory => InputAction::OpenHistory,
             InputKey::OpenBookmarks => InputAction::OpenBookmarks,
             InputKey::OpenDownloads => InputAction::OpenDownloads,
+            InputKey::ToggleProcessMode => InputAction::ToggleProcessMode,
             InputKey::Other => InputAction::None,
         }
     }
@@ -423,6 +428,17 @@ mod tests {
         );
         assert_eq!(input.process(InputKey::Up), InputAction::Up);
         assert_eq!(input.process(InputKey::Down), InputAction::Down);
+        assert_eq!(input.buffer(), "a");
+    }
+
+    #[test]
+    fn process_mode_toggle_maps_to_its_action_without_touching_the_url_buffer() {
+        let mut input = AddressInput::new();
+        input.push_char('a');
+        assert_eq!(
+            input.process(InputKey::ToggleProcessMode),
+            InputAction::ToggleProcessMode
+        );
         assert_eq!(input.buffer(), "a");
     }
 

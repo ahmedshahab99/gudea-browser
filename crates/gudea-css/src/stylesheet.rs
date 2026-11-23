@@ -132,6 +132,10 @@ pub struct AtRule {
     /// parse error is recorded) must never be treated as "matches all".
     /// Serialization always uses `prelude`.
     pub container: Option<ContainerCondition>,
+    /// Structured [`crate::page::PageRule`], present only for `@page` rules
+    /// whose `size`/`margin` descriptors were recognized as data. Additive:
+    /// serialization always uses `prelude` and `block` verbatim.
+    pub page: Option<crate::page::PageRule>,
     /// The block, if any.
     pub block: AtRuleBlock,
 }
@@ -202,6 +206,42 @@ impl Stylesheet {
         let mut seen = HashSet::new();
         collect_layer_rules(&self.rules, &mut order, &mut seen);
         order
+    }
+
+    /// Structured `@page` rules in source order (top-level and nested inside
+    /// other at-rule blocks), in the same order the stylesheet serializes.
+    /// This exposes parsed `size`/`margin` **data**; it does not apply any
+    /// cascade or page selection.
+    pub fn page_rules(&self) -> Vec<&crate::page::PageRule> {
+        let mut out = Vec::new();
+        collect_page_rules(&self.rules, &mut out);
+        out
+    }
+}
+
+fn collect_page_at<'a>(at: &'a AtRule, out: &mut Vec<&'a crate::page::PageRule>) {
+    if at.name.eq_ignore_ascii_case("page") {
+        if let Some(p) = &at.page {
+            out.push(p);
+        }
+    }
+    if let AtRuleBlock::Rules(rules) = &at.block {
+        collect_page_rules(rules, out);
+    }
+}
+
+fn collect_page_rules<'a>(rules: &'a [Rule], out: &mut Vec<&'a crate::page::PageRule>) {
+    for rule in rules {
+        match rule {
+            Rule::At(at) => collect_page_at(at, out),
+            Rule::Qualified(style) => {
+                for nested in &style.nested_rules {
+                    if let NestedRule::At(at) = nested {
+                        collect_page_at(at, out);
+                    }
+                }
+            }
+        }
     }
 }
 

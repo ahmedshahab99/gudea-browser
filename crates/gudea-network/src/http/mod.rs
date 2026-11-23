@@ -4,7 +4,8 @@
 //! **Status: Implemented and tested** for HTTP/1.1 message parsing,
 //! serialization, body framing (`Content-Length`, `chunked`,
 //! connection-close), trailers, and connection-persistence metadata.
-//! **Planned:** HTTP/2, HTTP/3, TLS, transfer codings other than `chunked`.
+//! HTTP/2 lives in [`crate::h2`] (not here); HTTP/3, TLS in this module and
+//! transfer codings other than `chunked` remain **Planned**.
 //!
 //! # Coverage
 //!

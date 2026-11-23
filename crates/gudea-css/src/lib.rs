@@ -146,6 +146,7 @@ pub mod layer;
 pub mod math;
 pub mod media;
 pub mod nesting;
+pub mod page;
 pub mod parser;
 pub mod selector;
 pub mod stylesheet;
@@ -169,6 +170,7 @@ pub use media::{
     MediaModifier, MediaParseError, MediaQuery, MediaQueryList, MediaType, MediaValue,
 };
 pub use nesting::expand_selector_list;
+pub use page::{parse_page_rule, PageMargin, PageRule, PageSize};
 pub use parser::{parse_stylesheet, ParsedStylesheet};
 pub use selector::{
     parse_selectors, AttrOp, CaseFlag, Combinator, CompoundSelector, NsPrefix, PseudoClass,

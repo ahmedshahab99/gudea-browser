@@ -48,8 +48,12 @@
 //!
 //! - Bytecode compiler + VM (b04/b05). Cycle collection is implemented in
 //!   [`crate::gc`] but is explicit/host-driven by design.
-//! - `yield`/generators, `await`/`async`, `for await` — **Planned**
-//!   (raising a non-catchable engine error at runtime, never faked).
+//! - `async`/`await` and generators — **Implemented and tested** via a
+//!   deterministic execution-trace replay driver (see the coroutine trace
+//!   section in this module). `for await`, async generators and top-level
+//!   `await` remain **Planned** (honest engine / syntax errors). Loops with
+//!   side-effecting update expressions around a suspension are a documented
+//!   limitation of replay.
 //! - Modules: `import`/`export` items are handled by [`crate::module`]
 //!   (linking + evaluation with live bindings) — **Implemented and tested**.
 //!   `import.meta` and dynamic `import()` remain parse-only / **Planned**.
@@ -92,7 +96,7 @@ use crate::ast::{
     ObjectProp, Pattern, Program, PropKey, Stmt, TemplateExpr, VarDecl, VarKind,
 };
 use crate::env::{BindingKind, Env, EnvRef};
-use crate::error::{JsError, JsErrorKind};
+use crate::error::{JsError, JsErrorKind, SuspendKind, SuspendSignal};
 use crate::gc::{GcArena, GcRoots, GcStats};
 use crate::regexp::RegExpData;
 use crate::span::Span;
@@ -100,11 +104,13 @@ use crate::value::{
     find_property_raw, number_to_js_string, parse_array_index, parse_number_literal, ClassInfo,
     FuncBody, JsFunction, JsObject, NativeFn, ObjectKind, ObjectRef, Property, Value,
 };
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
 /// Statement completion: normal (with an optional completion value) or an
 /// abrupt completion. Thrown errors travel as `Err(JsError)`.
+#[derive(Debug, Clone)]
 pub(crate) enum Flow {
     /// Normal completion; `Some(v)` produced a completion value.
     Normal(Option<Value>),
@@ -117,6 +123,7 @@ pub(crate) enum Flow {
 }
 
 /// Per-call evaluation context: `this`, `new.target`, `super` home.
+#[derive(Clone)]
 pub(crate) struct Ctx {
     pub this: Value,
     pub new_target: Value,
@@ -131,6 +138,226 @@ impl Default for Ctx {
             super_info: None,
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Coroutine execution traces
+// ---------------------------------------------------------------------------
+//
+// The evaluator is a synchronous AST walker. To suspend it at `await`/`yield`
+// without threads or `unsafe`, we record a **deterministic execution trace**:
+// every statement/expression evaluation is a numbered step whose completed
+// result is memoized. When a coroutine suspends, the caller keeps the trace and
+// the live environment/context. On resumption the body is evaluated again from
+// the top, but every recorded step returns its memoized result without
+// re-executing (so side effects happen exactly once). Steps before the
+// suspension are skipped this way; the suspended step receives the injected
+// value (or a thrown/returned completion) and new steps are recorded normally.
+//
+// This is honest about its cost: replay is O(n) in the number of steps already
+// executed, and it relies on the program being deterministic across replay
+// (which it is for this single-threaded evaluator: conditions and callees are
+// themselves memoized steps). It is deliberately *not* a native stackful
+// coroutine, and no such claim is made.
+
+#[derive(Clone, Debug)]
+enum StepResult {
+    Value(Value),
+    Flow(Flow),
+}
+
+/// State of one active `yield*` delegation (keyed by the yielding node id).
+#[derive(Clone)]
+struct DelegateState {
+    iterator: Value,
+    /// Cached `next()` results: (yielded/return value, done, return value).
+    cache: Vec<(Value, bool, Value)>,
+    /// How many cached results have already been consumed by replay.
+    cursor: usize,
+}
+
+/// What the driver injects at the suspended step when a coroutine resumes.
+#[derive(Clone, Debug)]
+pub(crate) enum Inject {
+    /// `next(v)` / a fulfilled `await` — the expression evaluates to `v`.
+    Value(Value),
+    /// `throw(e)` / a rejected `await` — the expression throws `e`.
+    Throw(Value),
+    /// `return(v)` — the coroutine completes abruptly with `v`.
+    Return(Value),
+}
+
+#[derive(Clone)]
+pub(crate) struct Trace {
+    /// Total number of step ids ever assigned.
+    next_id: usize,
+    /// Replay position: the next step id to be visited.
+    cursor: usize,
+    /// Memoized results of completed steps.
+    results: HashMap<usize, StepResult>,
+    /// Number of descendant step ids consumed while each step ran. Used on
+    /// replay to jump over a memoized step's whole subtree in one move.
+    subtree_len: HashMap<usize, usize>,
+    /// The step id at which the coroutine is currently suspended.
+    target: usize,
+    /// Injection to apply when `target` is reached again.
+    inject: Option<Inject>,
+    /// Active `yield*` delegations.
+    delegates: HashMap<usize, DelegateState>,
+}
+
+impl Trace {
+    fn new() -> Trace {
+        Trace {
+            next_id: 0,
+            cursor: 0,
+            results: HashMap::new(),
+            subtree_len: HashMap::new(),
+            target: 0,
+            inject: None,
+            delegates: HashMap::new(),
+        }
+    }
+
+    /// Peek at the next step id without consuming it.
+    fn begin(&self) -> (usize, bool) {
+        (self.cursor, self.cursor < self.next_id)
+    }
+
+    /// We are about to really execute step `id`.
+    fn advance(&mut self, id: usize) {
+        self.cursor = id + 1;
+    }
+
+    /// Skip a memoized step (and its recorded subtree) on replay.
+    fn skip(&mut self, id: usize) -> Option<StepResult> {
+        let result = self.results.get(&id).cloned()?;
+        let len = self.subtree_len.get(&id).copied().unwrap_or(0);
+        self.cursor = id + 1 + len;
+        Some(result)
+    }
+
+    fn complete(&mut self, id: usize, result: StepResult) {
+        let len = self.cursor.saturating_sub(id + 1);
+        self.subtree_len.insert(id, len);
+        self.results.insert(id, result);
+        if self.cursor > self.next_id {
+            self.next_id = self.cursor;
+        }
+    }
+
+    /// Mark `id` as the suspension point (its result is intentionally absent).
+    fn note_suspend(&mut self, id: usize) {
+        self.target = id;
+        if self.cursor > self.next_id {
+            self.next_id = self.cursor;
+        }
+    }
+
+    /// Prepare a replay from the beginning with `inject` at the target step.
+    fn set_inject(&mut self, inject: Inject) {
+        self.inject = Some(inject);
+        self.cursor = 0;
+    }
+}
+
+thread_local! {
+    /// Active coroutine trace, if any. Ordinary function calls temporarily
+    /// remove it so their (uncoroutine) steps are not recorded — otherwise a
+    /// replay would skip them and step ids would drift.
+    static ACTIVE_TRACE: RefCell<Option<Trace>> = RefCell::new(None);
+    /// Step id currently being evaluated (set by the traced wrappers).
+    static CURRENT_STEP: Cell<usize> = const { Cell::new(0) };
+}
+
+fn trace_begin() -> (Option<usize>, bool) {
+    ACTIVE_TRACE.with(|t| {
+        let b = t.borrow();
+        match b.as_ref() {
+            Some(tr) => {
+                let (id, replay) = tr.begin();
+                (Some(id), replay)
+            }
+            None => (None, false),
+        }
+    })
+}
+
+fn trace_skip(id: usize) -> Option<StepResult> {
+    ACTIVE_TRACE.with(|t| {
+        let mut b = t.borrow_mut();
+        b.as_mut().and_then(|tr| tr.skip(id))
+    })
+}
+
+fn trace_advance(id: usize) {
+    ACTIVE_TRACE.with(|t| {
+        if let Some(tr) = t.borrow_mut().as_mut() {
+            tr.advance(id);
+        }
+    });
+}
+
+fn trace_complete(id: usize, result: StepResult) {
+    ACTIVE_TRACE.with(|t| {
+        if let Some(tr) = t.borrow_mut().as_mut() {
+            tr.complete(id, result);
+        }
+    });
+}
+
+fn trace_note_suspend(id: usize) {
+    ACTIVE_TRACE.with(|t| {
+        if let Some(tr) = t.borrow_mut().as_mut() {
+            tr.note_suspend(id);
+        }
+    });
+}
+
+fn trace_set_current(id: usize) -> usize {
+    CURRENT_STEP.with(|c| c.replace(id))
+}
+
+fn trace_restore_current(old: usize) {
+    CURRENT_STEP.with(|c| c.set(old));
+}
+
+fn trace_current() -> usize {
+    CURRENT_STEP.with(|c| c.get())
+}
+
+fn trace_take_inject(id: usize) -> Option<Inject> {
+    ACTIVE_TRACE.with(|t| {
+        let mut b = t.borrow_mut();
+        match b.as_mut() {
+            Some(tr) if tr.target == id => tr.inject.take(),
+            _ => None,
+        }
+    })
+}
+
+fn trace_take() -> Option<Trace> {
+    ACTIVE_TRACE.with(|t| t.borrow_mut().take())
+}
+
+fn trace_install(tr: Trace) {
+    ACTIVE_TRACE.with(|t| *t.borrow_mut() = Some(tr));
+}
+
+fn trace_delegate(id: usize) -> Option<DelegateState> {
+    ACTIVE_TRACE.with(|t| {
+        t.borrow()
+            .as_ref()
+            .and_then(|tr| tr.delegates.get(&id).cloned())
+    })
+}
+
+fn trace_set_delegate(id: usize, state: DelegateState) {
+    ACTIVE_TRACE.with(|t| {
+        if let Some(tr) = t.borrow_mut().as_mut() {
+            tr.delegates.insert(id, state);
+        }
+    });
 }
 
 /// The AST-walking interpreter (see module docs).
@@ -757,7 +984,35 @@ impl Interp {
         Ok(())
     }
 
+    /// Traced entry point for statement execution (see coroutine trace docs).
     fn exec_stmt(&mut self, stmt: &Stmt, env: &EnvRef, ctx: &mut Ctx) -> Result<Flow, JsError> {
+        let (id, replay) = trace_begin();
+        match id {
+            None => self.exec_stmt_inner(stmt, env, ctx),
+            Some(id) => {
+                if replay {
+                    if let Some(StepResult::Flow(f)) = trace_skip(id) {
+                        return Ok(f);
+                    }
+                }
+                trace_advance(id);
+                let old = trace_set_current(id);
+                let result = self.exec_stmt_inner(stmt, env, ctx);
+                trace_restore_current(old);
+                if let Ok(flow) = &result {
+                    trace_complete(id, StepResult::Flow(flow.clone()));
+                }
+                result
+            }
+        }
+    }
+
+    fn exec_stmt_inner(
+        &mut self,
+        stmt: &Stmt,
+        env: &EnvRef,
+        ctx: &mut Ctx,
+    ) -> Result<Flow, JsError> {
         self.exec_stmt_with_labels(stmt, env, ctx, &[])
     }
 
@@ -1340,7 +1595,35 @@ enum Ref {
 }
 
 impl Interp {
+    /// Traced entry point for expression evaluation.
     fn eval_expr(&mut self, expr: &Expr, env: &EnvRef, ctx: &mut Ctx) -> Result<Value, JsError> {
+        let (id, replay) = trace_begin();
+        match id {
+            None => self.eval_expr_inner(expr, env, ctx),
+            Some(id) => {
+                if replay {
+                    if let Some(StepResult::Value(v)) = trace_skip(id) {
+                        return Ok(v);
+                    }
+                }
+                trace_advance(id);
+                let old = trace_set_current(id);
+                let result = self.eval_expr_inner(expr, env, ctx);
+                trace_restore_current(old);
+                if let Ok(v) = &result {
+                    trace_complete(id, StepResult::Value(v.clone()));
+                }
+                result
+            }
+        }
+    }
+
+    fn eval_expr_inner(
+        &mut self,
+        expr: &Expr,
+        env: &EnvRef,
+        ctx: &mut Ctx,
+    ) -> Result<Value, JsError> {
         match expr {
             Expr::Ident(id) => match Env::try_get(env, &id.name).map_err(|e| self.wrap(e))? {
                 Some(v) => Ok(v),
@@ -1378,11 +1661,54 @@ impl Interp {
                     ObjectKind::RegExp(Rc::new(std::cell::RefCell::new(data))),
                 )))
             }
-            Expr::Yield { span, .. } => {
-                Err(self.ierr("generators/`yield` are not supported (Planned)", *span))
+            Expr::Yield {
+                argument,
+                delegate,
+                span,
+            } => {
+                let id = trace_current();
+                let value = match argument {
+                    Some(a) => self.eval_expr(a, env, ctx)?,
+                    None => Value::Undefined,
+                };
+                let injected = trace_take_inject(id);
+                if *delegate {
+                    // The coroutine driver already forwarded the resume value
+                    // to the delegated iterator before replaying this node.
+                    let _ = injected;
+                } else if let Some(inj) = injected {
+                    return self.apply_injection(inj, *span);
+                }
+                if *delegate {
+                    return self.eval_yield_star(value, id, *span);
+                }
+                trace_note_suspend(id);
+                Err(JsError::new(
+                    JsErrorKind::Suspend(SuspendSignal {
+                        kind: SuspendKind::Yield,
+                        value,
+                        node_id: id,
+                    }),
+                    "coroutine yield",
+                    *span,
+                ))
             }
-            Expr::Await { span, .. } => {
-                Err(self.ierr("async/`await` are not supported (Planned)", *span))
+            Expr::Await { argument, span } => {
+                let id = trace_current();
+                let awaited = self.eval_expr(argument, env, ctx)?;
+                if let Some(inj) = trace_take_inject(id) {
+                    return self.apply_injection(inj, *span);
+                }
+                trace_note_suspend(id);
+                Err(JsError::new(
+                    JsErrorKind::Suspend(SuspendSignal {
+                        kind: SuspendKind::Await,
+                        value: awaited,
+                        node_id: id,
+                    }),
+                    "coroutine await",
+                    *span,
+                ))
             }
             Expr::Spread(s) => Err(self.ierr("spread in this position is not supported", s.span)),
             Expr::Template(t) => self.eval_template(t, env, ctx),
@@ -2222,6 +2548,8 @@ impl Interp {
                 this_mode: crate::value::ThisMode::Lexical,
                 this: ctx.this.clone(),
                 is_constructor: false,
+                is_async: a.is_async,
+                is_generator: false,
                 class: None,
             })),
         )))
@@ -2715,6 +3043,28 @@ impl Interp {
         new_target: Value,
         span: Span,
     ) -> Result<Value, JsError> {
+        // A nested call is not part of the *current* coroutine's replay trace:
+        // on replay the enclosing call expression is itself memoized, so the
+        // nested steps must not consume step ids. Save and clear the trace.
+        let saved_trace = trace_take();
+        let result = self.call_value_inner(f, this, args, new_target, span);
+        // A coroutine started by this call must have restored the outer trace
+        // to `None` before returning; be defensive and never leak one.
+        let _leaked = trace_take();
+        if let Some(tr) = saved_trace {
+            trace_install(tr);
+        }
+        result
+    }
+
+    fn call_value_inner(
+        &mut self,
+        f: &Value,
+        this: Value,
+        args: Vec<Value>,
+        new_target: Value,
+        span: Span,
+    ) -> Result<Value, JsError> {
         let _gc_guard = crate::gc::enter_arena(&self.arena);
         let callee = match f {
             Value::Object(o) => {
@@ -2740,7 +3090,20 @@ impl Interp {
                 }
                 self.wrap(e)
             }),
-            Callee::User(fun) => self.call_user_function(&fun, this, args, new_target, span),
+            Callee::User(fun) => {
+                if fun.is_async && fun.is_generator {
+                    Err(self.ierr(
+                        "async generator functions are not supported (Planned)",
+                        span,
+                    ))
+                } else if fun.is_async {
+                    self.call_async(&fun, this, args, span)
+                } else if fun.is_generator {
+                    self.make_generator(&fun, this, args, span)
+                } else {
+                    self.call_user_function(&fun, this, args, new_target, span)
+                }
+            }
         }
     }
 
@@ -2840,12 +3203,12 @@ impl Interp {
         })
     }
 
-    /// Build a function value from a declaration/expression. Async and
-    /// generator functions are rejected honestly (**Planned**).
+    /// Build a function value from a declaration/expression. `async` and
+    /// generator functions are real callables with dedicated call paths.
     fn make_function(&mut self, f: &Function, env: &EnvRef) -> Result<Value, JsError> {
-        if f.is_async || f.is_generator {
+        if f.is_async && f.is_generator {
             return Err(self.ierr(
-                "async functions and generators are not supported (Planned)",
+                "async generator functions are not supported (Planned)",
                 f.span,
             ));
         }
@@ -2860,6 +3223,8 @@ impl Interp {
                 this_mode: crate::value::ThisMode::Bound,
                 this: Value::Undefined,
                 is_constructor: true,
+                is_async: f.is_async,
+                is_generator: f.is_generator,
                 class: None,
             })),
         ));
@@ -2876,9 +3241,9 @@ impl Interp {
         env: &EnvRef,
         class: Option<Rc<ClassInfo>>,
     ) -> Result<Value, JsError> {
-        if m.is_async || m.is_generator {
+        if m.is_async && m.is_generator {
             return Err(self.ierr(
-                "async methods and generators are not supported (Planned)",
+                "async generator methods are not supported (Planned)",
                 m.span,
             ));
         }
@@ -2907,6 +3272,8 @@ impl Interp {
                 this_mode: crate::value::ThisMode::Bound,
                 this: Value::Undefined,
                 is_constructor: m.kind == MethodKind::Constructor,
+                is_async: m.is_async,
+                is_generator: m.is_generator,
                 class,
             })),
         )))
@@ -3119,10 +3486,21 @@ impl Interp {
         }
     }
 
-    /// Minimal iteration values: arrays (holes → `undefined`) and strings
-    /// (code points). User-defined iterators (`Symbol.iterator`) —
-    /// **Planned**.
+    /// Minimal iteration values: arrays (holes → `undefined`), strings
+    /// (code points) and iterators produced by generator functions.
+    /// User-defined `Symbol.iterator` — **Planned**.
     fn iter_values(&mut self, v: &Value, span: Span) -> Result<Vec<Value>, JsError> {
+        if is_generator_iterator(v) {
+            let mut out = Vec::new();
+            loop {
+                let r = self.iterator_next(v, Value::Undefined, span)?;
+                if r.1 {
+                    break;
+                }
+                out.push(r.0);
+            }
+            return Ok(out);
+        }
         match v {
             Value::Object(o) => {
                 let obj = o.borrow();
@@ -3134,7 +3512,7 @@ impl Interp {
                         .collect()),
                     _ => Err(self.terr(
                         format!(
-                            "{} is not iterable (arrays and strings supported)",
+                            "{} is not iterable (arrays, strings and generators supported)",
                             v.to_debug_string()
                         ),
                         span,
@@ -3144,7 +3522,7 @@ impl Interp {
             Value::String(s) => Ok(s.chars().map(|c| Value::str(c.to_string())).collect()),
             _ => Err(self.terr(
                 format!(
-                    "{} is not iterable (arrays and strings supported)",
+                    "{} is not iterable (arrays, strings and generators supported)",
                     v.to_debug_string()
                 ),
                 span,
@@ -3165,9 +3543,9 @@ impl Interp {
                     return Err(self.ierr("static blocks are not supported (Planned)", *span))
                 }
                 ClassMember::Method(md) => {
-                    if md.is_async || md.is_generator {
+                    if md.is_async && md.is_generator {
                         return Err(self.ierr(
-                            "async/generator methods are not supported (Planned)",
+                            "async generator methods are not supported (Planned)",
                             md.span,
                         ));
                     }
@@ -3221,6 +3599,8 @@ impl Interp {
                         this_mode: crate::value::ThisMode::Bound,
                         this: Value::Undefined,
                         is_constructor: true,
+                        is_async: false,
+                        is_generator: false,
                         class: Some(info.clone()),
                     })),
                 ))
@@ -3258,5 +3638,487 @@ impl Interp {
         }
         let _ = ctx;
         Ok(ctor_val)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// async / await and generators
+// ---------------------------------------------------------------------------
+
+const GENERATOR_MARKER: &str = "__gudeaGenerator";
+const ARRAY_ITERATOR_MARKER: &str = "__gudeaArrayIterator";
+
+fn is_generator_iterator(v: &Value) -> bool {
+    matches!(
+        find_property_raw(v, GENERATOR_MARKER),
+        Some(Property::Data(Value::Bool(true)))
+    )
+}
+
+fn is_array_iterator(v: &Value) -> bool {
+    matches!(
+        find_property_raw(v, ARRAY_ITERATOR_MARKER),
+        Some(Property::Data(Value::Bool(true)))
+    )
+}
+
+fn iterator_result(value: Value, done: bool) -> Value {
+    let v = Value::Object(JsObject::ordinary(None));
+    crate::builtins::set_prop(&v, "value", value);
+    crate::builtins::set_prop(&v, "done", Value::Bool(done));
+    v
+}
+
+fn flow_value(flow: Flow) -> Value {
+    match flow {
+        Flow::Return(v) | Flow::Normal(Some(v)) => v,
+        _ => Value::Undefined,
+    }
+}
+
+/// Live state of an async function invocation, carried across microtasks.
+struct AsyncState {
+    interp: Interp,
+    fun: Rc<JsFunction>,
+    env: EnvRef,
+    ctx: Ctx,
+    trace: Trace,
+    promise: Value,
+    source: Rc<str>,
+}
+
+impl Interp {
+    /// An independent interpreter sharing this interpreter's global
+    /// environment, prototypes and GC arena. Used by coroutines so their
+    /// resumption microtasks own their evaluator while still seeing exactly
+    /// the same JavaScript globals as the call site.
+    fn fork(&self) -> Interp {
+        Interp {
+            source: self.source.clone(),
+            global: self.global.clone(),
+            global_this: self.global_this.clone(),
+            regexp_proto: self.regexp_proto.clone(),
+            function_proto: self.function_proto.clone(),
+            error_protos: self.error_protos.clone(),
+            module_strict: self.module_strict,
+            arena: self.arena.clone(),
+            gc_roots: self.gc_roots.clone(),
+            gc_env_roots: self.gc_env_roots.clone(),
+        }
+    }
+
+    /// Shared prologue of every user call: resolve `this`, create the scope,
+    /// bind parameters (including defaults) and build the context.
+    fn prepare_call_env(
+        &mut self,
+        fun: &JsFunction,
+        this: Value,
+        args: &[Value],
+    ) -> Result<(EnvRef, Ctx), JsError> {
+        let this = if fun.this_mode == crate::value::ThisMode::Lexical {
+            fun.this.clone()
+        } else {
+            this
+        };
+        let call_env = Env::function_scope(&fun.env);
+        if fun.this_mode == crate::value::ThisMode::Bound {
+            Env::declare(&call_env, "arguments", make_array(args), BindingKind::Var);
+        }
+        let mut ctx = Ctx {
+            this,
+            new_target: Value::Undefined,
+            super_info: fun.class.clone(),
+        };
+        self.bind_params(&fun.params, args, &call_env, &mut ctx)?;
+        Ok((call_env, ctx))
+    }
+
+    /// Run a coroutine body with the active trace. The body may complete,
+    /// throw, or suspend with a [`SuspendSignal`] unwound to this driver.
+    fn run_coroutine_body(
+        &mut self,
+        fun: &JsFunction,
+        env: &EnvRef,
+        ctx: &mut Ctx,
+    ) -> Result<Flow, JsError> {
+        match &fun.body {
+            FuncBody::Block(stmts) => self.exec_stmt_list(stmts, env, ctx),
+            FuncBody::Expr(e) => Ok(Flow::Normal(Some(self.eval_expr(e, env, ctx)?))),
+            FuncBody::DefaultCtor { .. } => Ok(Flow::Normal(None)),
+        }
+    }
+
+    /// An `async` call: install a fresh trace, run until the first `await`
+    /// (or completion), and return the promise immediately.
+    fn call_async(
+        &mut self,
+        fun: &Rc<JsFunction>,
+        this: Value,
+        args: Vec<Value>,
+        _span: Span,
+    ) -> Result<Value, JsError> {
+        let (env, ctx) = self.prepare_call_env(fun, this, &args)?;
+        let promise = crate::promise::new_pending();
+        let state = AsyncState {
+            interp: self.fork(),
+            fun: fun.clone(),
+            env,
+            ctx,
+            trace: Trace::new(),
+            promise: promise.clone(),
+            source: self.source.clone(),
+        };
+        drive_async_state(state, None)?;
+        Ok(promise)
+    }
+
+    /// A generator call: do **not** run the body. Return an iterator whose
+    /// `next`/`return`/`throw` methods drive it.
+    fn make_generator(
+        &mut self,
+        fun: &Rc<JsFunction>,
+        this: Value,
+        args: Vec<Value>,
+        _span: Span,
+    ) -> Result<Value, JsError> {
+        let (env, ctx) = self.prepare_call_env(fun, this, &args)?;
+        let state = Rc::new(RefCell::new(GeneratorState {
+            interp: self.fork(),
+            fun: fun.clone(),
+            env,
+            ctx,
+            trace: Trace::new(),
+            done: false,
+            pending_kind: None,
+        }));
+        let iter = Value::Object(JsObject::ordinary(None));
+        set_own_data(&iter, GENERATOR_MARKER, Value::Bool(true))?;
+        for (name, mode) in [("next", 0u8), ("return", 1), ("throw", 2)] {
+            let s = state.clone();
+            let method = crate::builtins::native_named(name, move |_, a| {
+                let arg = a.first().cloned().unwrap_or(Value::Undefined);
+                let inject = match mode {
+                    0 => Inject::Value(arg),
+                    1 => Inject::Return(arg),
+                    _ => Inject::Throw(arg),
+                };
+                drive_generator(&s, inject)
+            });
+            set_own_data(&iter, name, method)?;
+        }
+        Ok(iter)
+    }
+
+    /// Injection -> expression result / abrupt completion.
+    fn apply_injection(&self, inject: Inject, span: Span) -> Result<Value, JsError> {
+        match inject {
+            Inject::Value(v) => Ok(v),
+            Inject::Throw(v) => Err(self.thrown(v, span)),
+            Inject::Return(v) => Err(JsError::new(
+                JsErrorKind::CoroutineReturn(v),
+                "coroutine return",
+                span,
+            )),
+        }
+    }
+
+    /// `yield*` over an array, string or generator iterator. Delegation state
+    /// (including cached `next()` results) lives in the trace so replay never
+    /// advances the delegated iterator twice.
+    fn eval_yield_star(&mut self, value: Value, id: usize, span: Span) -> Result<Value, JsError> {
+        let mut ds = match trace_delegate(id) {
+            Some(d) => d,
+            None => {
+                let iterator = if is_generator_iterator(&value) || is_array_iterator(&value) {
+                    value.clone()
+                } else {
+                    self.make_array_iterator(&value, span)?
+                };
+                let d = DelegateState {
+                    iterator,
+                    cache: Vec::new(),
+                    cursor: 0,
+                };
+                trace_set_delegate(id, d.clone());
+                d
+            }
+        };
+        loop {
+            if ds.cursor + 1 < ds.cache.len() {
+                // A delegation step from an earlier replay whose resume was
+                // already delivered: advance without suspending again.
+                ds.cursor += 1;
+                trace_set_delegate(id, ds.clone());
+                continue;
+            }
+            if ds.cursor < ds.cache.len() {
+                // The driver pushed exactly one fresh `next()` result before
+                // starting this replay; deliver (or complete with) that one.
+                let (val, done, ret) = ds.cache[ds.cursor].clone();
+                ds.cursor += 1;
+                trace_set_delegate(id, ds.clone());
+                if done {
+                    return Ok(ret);
+                }
+                trace_note_suspend(id);
+                return Err(JsError::new(
+                    JsErrorKind::Suspend(SuspendSignal {
+                        kind: SuspendKind::YieldDelegate,
+                        value: val,
+                        node_id: id,
+                    }),
+                    "coroutine yield*",
+                    span,
+                ));
+            }
+            let r = self.iterator_next(&ds.iterator, Value::Undefined, span)?;
+            let entry = if r.1 {
+                (r.0.clone(), true, r.0.clone())
+            } else {
+                (r.0.clone(), false, Value::Undefined)
+            };
+            ds.cache.push(entry);
+            ds.cursor += 1;
+            trace_set_delegate(id, ds.clone());
+            if r.1 {
+                return Ok(r.0);
+            }
+            trace_note_suspend(id);
+            return Err(JsError::new(
+                JsErrorKind::Suspend(SuspendSignal {
+                    kind: SuspendKind::YieldDelegate,
+                    value: r.0,
+                    node_id: id,
+                }),
+                "coroutine yield*",
+                span,
+            ));
+        }
+    }
+
+    /// Wrap an array/string in a tiny native iterator for `yield*`.
+    fn make_array_iterator(&self, value: &Value, span: Span) -> Result<Value, JsError> {
+        let values: Vec<Value> = match value {
+            Value::Object(o) if matches!(o.borrow().kind, ObjectKind::Array) => o
+                .borrow()
+                .elements
+                .iter()
+                .map(|s| s.clone().unwrap_or(Value::Undefined))
+                .collect(),
+            Value::String(s) => s.chars().map(|c| Value::str(c.to_string())).collect(),
+            _ => {
+                return Err(self.terr(
+                    format!(
+                        "{} is not iterable (arrays, strings and generators supported)",
+                        value.to_debug_string()
+                    ),
+                    span,
+                ))
+            }
+        };
+        let idx = Rc::new(std::cell::RefCell::new(0usize));
+        let iter = Value::Object(JsObject::ordinary(None));
+        set_own_data(&iter, ARRAY_ITERATOR_MARKER, Value::Bool(true))?;
+        let next = {
+            let i = idx.clone();
+            crate::builtins::native_named("next", move |_, _| {
+                let mut n = i.borrow_mut();
+                let out = if *n < values.len() {
+                    iterator_result(values[*n].clone(), false)
+                } else {
+                    iterator_result(Value::Undefined, true)
+                };
+                *n += 1;
+                Ok(out)
+            })
+        };
+        set_own_data(&iter, "next", next)?;
+        Ok(iter)
+    }
+
+    /// Advance an iterator via its `next` method and decode `{value, done}`.
+    fn iterator_next(
+        &mut self,
+        iter: &Value,
+        arg: Value,
+        span: Span,
+    ) -> Result<(Value, bool, Value), JsError> {
+        if !is_generator_iterator(iter) && !is_array_iterator(iter) {
+            return Err(self.terr("value is not an iterator", span));
+        }
+        let next = self.get_property(iter, "next", span)?;
+        let r = self.call_value(&next, iter.clone(), vec![arg], Value::Undefined, span)?;
+        if !r.is_object() {
+            return Err(self.terr("iterator.next() did not return an object", span));
+        }
+        let value = self.get_property(&r, "value", span)?;
+        let done = self.get_property(&r, "done", span)?.to_boolean();
+        Ok((value.clone(), done, value))
+    }
+}
+
+/// Run (or resume) one async coroutine step.
+fn drive_async_state(mut st: AsyncState, inject: Option<Inject>) -> Result<Value, JsError> {
+    let promise = st.promise.clone();
+    let source = st.source.clone();
+    if let Some(inj) = inject {
+        st.trace.set_inject(inj);
+    }
+    let trace = std::mem::replace(&mut st.trace, Trace::new());
+    trace_install(trace);
+    let result = st.interp.run_coroutine_body(&st.fun, &st.env, &mut st.ctx);
+    st.trace = trace_take().unwrap_or_else(Trace::new);
+
+    match result {
+        Err(e) => match e.kind {
+            JsErrorKind::Suspend(sig) => {
+                if sig.kind == SuspendKind::Await {
+                    let cell = Rc::new(RefCell::new(Some(st)));
+                    schedule_await_resume(&cell, sig.value, &source);
+                }
+                Ok(promise)
+            }
+            JsErrorKind::CoroutineReturn(v) => {
+                crate::promise::fulfill(&promise, v);
+                Ok(promise)
+            }
+            _ if e.is_catchable() => {
+                crate::promise::reject(&promise, crate::promise::error_to_reason(&e));
+                Ok(promise)
+            }
+            _ => Err(e),
+        },
+        Ok(flow) => {
+            crate::promise::resolve(&promise, flow_value(flow), &source);
+            Ok(promise)
+        }
+    }
+}
+
+/// Attach `then` handlers to the awaited value so the coroutine continues from
+/// a FIFO microtask in either direction (fulfillment or rejection).
+fn schedule_await_resume(cell: &Rc<RefCell<Option<AsyncState>>>, awaited: Value, source: &str) {
+    let p = crate::promise::resolve_to_promise(awaited, source);
+    let on_ok = {
+        let c = cell.clone();
+        crate::builtins::native_named("await-resume", move |_, args| {
+            let v = args.first().cloned().unwrap_or(Value::Undefined);
+            let cell = c.clone();
+            crate::promise::queue_microtask(move || {
+                if let Some(st) = cell.borrow_mut().take() {
+                    let _ = drive_async_state(st, Some(Inject::Value(v)))?;
+                }
+                Ok(())
+            });
+            Ok(Value::Undefined)
+        })
+    };
+    let on_err = {
+        let c = cell.clone();
+        crate::builtins::native_named("await-reject", move |_, args| {
+            let reason = args.first().cloned().unwrap_or(Value::Undefined);
+            let cell = c.clone();
+            crate::promise::queue_microtask(move || {
+                if let Some(st) = cell.borrow_mut().take() {
+                    let _ = drive_async_state(st, Some(Inject::Throw(reason)))?;
+                }
+                Ok(())
+            });
+            Ok(Value::Undefined)
+        })
+    };
+    crate::promise::then(&p, Some(on_ok), Some(on_err), source);
+}
+
+/// Live state of a generator invocation.
+struct GeneratorState {
+    interp: Interp,
+    fun: Rc<JsFunction>,
+    env: EnvRef,
+    ctx: Ctx,
+    trace: Trace,
+    done: bool,
+    pending_kind: Option<SuspendKind>,
+}
+
+/// Run the generator body to the next `yield`, completion or error.
+fn drive_generator(state: &Rc<RefCell<GeneratorState>>, inject: Inject) -> Result<Value, JsError> {
+    let mut st = state.borrow_mut();
+    if st.done {
+        return Ok(iterator_result(Value::Undefined, true));
+    }
+    if st.pending_kind == Some(SuspendKind::YieldDelegate) {
+        let target = st.trace.target;
+        let delegate = st.trace.delegates.get(&target).cloned();
+        match (&inject, delegate) {
+            (Inject::Value(v), Some(ds)) => {
+                let r = st
+                    .interp
+                    .iterator_next(&ds.iterator, v.clone(), Span::default())?;
+                if let Some(entry) = st.trace.delegates.get_mut(&target) {
+                    entry.cache.push(if r.1 {
+                        (r.0.clone(), true, r.0.clone())
+                    } else {
+                        (r.0.clone(), false, Value::Undefined)
+                    });
+                }
+            }
+            (Inject::Return(v) | Inject::Throw(v), Some(ds)) => {
+                let is_return = matches!(inject, Inject::Return(_));
+                let finish = st.interp.get_property(
+                    &ds.iterator,
+                    if is_return { "return" } else { "throw" },
+                    Span::default(),
+                )?;
+                if finish.is_callable() {
+                    let _ = st.interp.call_value(
+                        &finish,
+                        ds.iterator.clone(),
+                        vec![v.clone()],
+                        Value::Undefined,
+                        Span::default(),
+                    );
+                }
+                st.done = true;
+                return Ok(iterator_result(v.clone(), true));
+            }
+            _ => {}
+        }
+    }
+    st.trace.set_inject(inject);
+    let trace = std::mem::replace(&mut st.trace, Trace::new());
+    trace_install(trace);
+    let result = {
+        let state = &mut *st;
+        let GeneratorState {
+            interp,
+            fun,
+            env,
+            ctx,
+            ..
+        } = state;
+        interp.run_coroutine_body(fun, env, ctx)
+    };
+    st.trace = trace_take().unwrap_or_else(Trace::new);
+    match result {
+        Err(e) => match e.kind {
+            JsErrorKind::Suspend(sig) => {
+                st.pending_kind = Some(sig.kind);
+                Ok(iterator_result(sig.value, false))
+            }
+            JsErrorKind::CoroutineReturn(v) => {
+                st.done = true;
+                Ok(iterator_result(v, true))
+            }
+            _ if e.is_catchable() => {
+                st.done = true;
+                Err(e)
+            }
+            _ => Err(e),
+        },
+        Ok(flow) => {
+            st.done = true;
+            Ok(iterator_result(flow_value(flow), true))
+        }
     }
 }

@@ -212,6 +212,7 @@ fn build_view(
         NodeData::Element {
             tag_name: tag,
             attributes: attrs,
+            ..
         } => {
             node_type = NodeTypeView::Element;
             tag_name = Some(tag.clone());

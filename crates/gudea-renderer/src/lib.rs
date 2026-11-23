@@ -101,12 +101,15 @@
 //!
 //! **Optional GPU back end** ([`gpu`], wgpu 0.19.4, native features only,
 //! no `webgpu`): opt-in via [`GpuSurface`] with injected device/queue/format or
-//! an explicit [`GpuSurface::with_default_adapter`]. It lowers `FillRect`,
-//! `DrawBorder`, clips, layers, transforms and `DrawImage` to quads and reads
-//! back RGBA8. **Documented non-goals**: no text shaping/rasterization on GPU,
-//! no gradients or shadows on GPU, transforms are bounding-box
-//! approximations, group opacity is approximated as per-draw alpha, and no
-//! window/surface/swap-chain integration lives here. See [`gpu`] for details.
+//! an explicit [`GpuSurface::with_default_adapter`]. The wgpu-free translation
+//! layer lowers every command to testable quads; the wgpu emitter reads back
+//! RGBA8. Text uses CPU coverage masks from `gudea-font` uploaded as a bounded
+//! glyph atlas ([`GpuSurface::with_fonts`]), gradients use a small sRGB WGSL
+//! shader, shadows upload the CPU box-blurred coverage mask, and group opacity
+//! is a real offscreen pass composited once at pop. **Documented non-goals**:
+//! no GPU text shaping/rasterization or GPU blur, no linear-light gradients or
+//! color management, no perspective transforms (bounding-box approximation
+//! only), and no window/surface/swap-chain integration. See [`gpu`] for details.
 //!
 //! **Planned** (unsupported — not faked):
 //! * Variable-font instances beyond the default, color fonts, hinting,
@@ -140,7 +143,13 @@ pub use display_list::{
     ColorStop, DisplayCommand, DisplayList, Gradient, ImageFilter, LinearGradient, RadialGradient,
     Transform,
 };
-pub use gpu::{GpuError, GpuQuad, GpuRasterizer, GpuSurface, PixelRect, QuadSink};
+pub use gpu::{
+    build_gpu_passes, group_quads, lower_glyphs, translate_display_list,
+    translate_display_list_with_fonts, translate_to_quads, translate_to_quads_with_fonts,
+    FontContext, GlyphAtlas, GlyphKey, GpuDraw, GpuError, GpuFrame, GpuNode, GpuPass, GpuQuad,
+    GpuQuadKind, GpuRasterizer, GpuSurface, PixelRect, PlacedGlyph, QuadSink, GLYPH_ATLAS_HEIGHT,
+    GLYPH_ATLAS_WIDTH, MAX_GRADIENT_STOPS,
+};
 pub use gudea_engine::style::{Color, EdgeF32};
 pub use gudea_font::{CoverageMask, FontBook, FontError, ShapedGlyph, TextStyle, UsedFace};
 pub use gudea_layout::Rect;
@@ -148,7 +157,7 @@ pub use image::{
     decode_image, placeholder_image, render_to_canvas, render_to_file, write_png, write_ppm,
     DecodedImage, ImageError, RgbaImage,
 };
-pub use raster::{Canvas, Rasterizer};
+pub use raster::{shadow_mask, Canvas, Rasterizer, ShadowMask};
 
 #[cfg(test)]
 mod tests;

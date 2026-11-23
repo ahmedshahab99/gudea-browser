@@ -109,6 +109,32 @@ impl std::error::Error for SyntaxError {}
 
 use crate::value::Value;
 
+/// Why a coroutine suspended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SuspendKind {
+    /// An `await` expression; resumption is scheduled as a microtask.
+    Await,
+    /// A plain `yield` expression; resumption is driven by `iterator.next()`.
+    Yield,
+    /// A `yield*` delegation step; the driver advances the delegated iterator.
+    YieldDelegate,
+}
+
+/// Control-flow payload carried by a coroutine suspension.
+///
+/// This is an *internal* signal: it unwinds the AST-walking evaluator to the
+/// coroutine driver, which stores the execution trace and arranges a resumption.
+/// It is never exposed as a JavaScript error and is never catchable.
+#[derive(Debug, Clone)]
+pub struct SuspendSignal {
+    /// Which construct suspended.
+    pub kind: SuspendKind,
+    /// The value to deliver to the caller (`await` operand / yielded value).
+    pub value: Value,
+    /// Execution-trace step id of the suspending expression node.
+    pub node_id: usize,
+}
+
 /// Category of a runtime [`JsError`].
 ///
 /// `Thrown` is a user `throw` of **any** value and is fully catchable. The
@@ -116,7 +142,8 @@ use crate::value::Value;
 /// interpreter turns them into error objects with `name`/`message` inside
 /// `catch`). `Internal` marks engine limitations (unsupported, **Planned**
 /// features) and is deliberately **not catchable** — `try`/`catch` can never
-/// silently swallow a missing engine feature.
+/// silently swallow a missing engine feature. `Suspend` and `CoroutineReturn`
+/// are *internal coroutine control flow*, never visible to JavaScript.
 #[derive(Debug, Clone)]
 pub enum JsErrorKind {
     /// User `throw <value>` — the value is preserved verbatim.
@@ -131,6 +158,10 @@ pub enum JsErrorKind {
     SyntaxError,
     /// Unsupported feature / engine limitation (**not** catchable).
     Internal,
+    /// Internal: a coroutine suspended at `await`/`yield` (not catchable).
+    Suspend(SuspendSignal),
+    /// Internal: generator `.return(v)` abrupt completion (not catchable).
+    CoroutineReturn(Value),
 }
 
 /// A runtime JavaScript error: message + source location + kind.
@@ -223,7 +254,10 @@ impl JsError {
 
     /// True when `try`/`catch` may catch this error.
     pub fn is_catchable(&self) -> bool {
-        !matches!(self.kind, JsErrorKind::Internal)
+        !matches!(
+            self.kind,
+            JsErrorKind::Internal | JsErrorKind::Suspend(_) | JsErrorKind::CoroutineReturn(_)
+        )
     }
 
     /// Error name as it appears on the error object (`catch (e)` values).
@@ -235,6 +269,7 @@ impl JsError {
             JsErrorKind::RangeError => "RangeError",
             JsErrorKind::SyntaxError => "SyntaxError",
             JsErrorKind::Internal => "InternalError",
+            JsErrorKind::Suspend(_) | JsErrorKind::CoroutineReturn(_) => "InternalError",
         }
     }
 

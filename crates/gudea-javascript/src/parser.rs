@@ -1835,9 +1835,10 @@ impl<'a> Parser<'a> {
         Ok((expr, false))
     }
 
-    /// `await` is allowed in async functions/arrows and at module top level.
+    /// `await` is only allowed inside async functions/arrows. Top-level await
+    /// (including module top level) is a documented non-goal.
     fn allow_await(&self) -> bool {
-        self.in_async || (self.in_module && !self.in_function)
+        self.in_async
     }
 
     // ---- call/member chains and primaries -------------------------
@@ -2262,6 +2263,12 @@ impl<'a> Parser<'a> {
                     let nxt = self.lookahead2(LexGoal::RegExp, LexGoal::Div)?;
                     if !nxt.newline_before() {
                         match &nxt.kind {
+                            // `async function (...) { ... }` expression.
+                            TokenKind::Keyword(Keyword::Function) => {
+                                self.advance(LexGoal::RegExp)?; // `async`
+                                let f = self.parse_function(true, false)?;
+                                return Ok(Expr::Function(Box::new(f)));
+                            }
                             TokenKind::Punctuator(Punct::LParen) => {
                                 self.advance(LexGoal::RegExp)?; // `async`
                                 let (items, _) = self.parse_paren_cover()?;

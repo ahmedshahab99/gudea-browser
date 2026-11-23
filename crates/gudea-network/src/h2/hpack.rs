@@ -242,6 +242,48 @@ pub fn encode_request_headers(headers: &[(&str, &str)]) -> Result<Vec<u8>, H2Err
     Ok(out)
 }
 
+/// Encode additional request fields with the same HPACK primitives as
+/// [`encode_request_headers`].
+///
+/// This is deliberately a *separate* function so the strict six-name request
+/// subset enforced by [`encode_request_headers`] stays unchanged. It emits
+/// *literal header field without indexing* representations, using a static
+/// name index when one exists and a literal name otherwise. Names must be
+/// lowercase RFC 7230 tokens and must not start with `:` (pseudo-headers are
+/// produced by the caller of this API, not here). Values are emitted verbatim
+/// but CR, LF and NUL are rejected.
+///
+/// The returned bytes are a valid HPACK block fragment and can be appended to
+/// the output of [`encode_request_headers`].
+pub fn encode_extra_request_headers(headers: &[(&str, &str)]) -> Result<Vec<u8>, H2Error> {
+    let mut out = Vec::new();
+    for (name, value) in headers {
+        const EXTRA_NAME_BYTES: &[u8] = b"-_.:!#$%&'*+.^_`|~";
+        if name.is_empty()
+            || name.starts_with(':')
+            || !name.bytes().all(|b| {
+                b.is_ascii_lowercase() || b.is_ascii_digit() || EXTRA_NAME_BYTES.contains(&b)
+            })
+        {
+            return Err(H2Error::UnsupportedHeader((*name).to_string()));
+        }
+        if value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+            return Err(H2Error::UnsupportedHeader((*name).to_string()));
+        }
+        match static_name_index(name) {
+            Some(index) => encode_integer(usize::from(index), 4, 0x00, &mut out),
+            None => {
+                // Literal field without indexing, new name (index 0):
+                // 0000 pattern + 4-bit zero, then a literal name string.
+                encode_integer(0, 4, 0x00, &mut out);
+                encode_string(name, &mut out);
+            }
+        }
+        encode_string(value, &mut out);
+    }
+    Ok(out)
+}
+
 /// Decode a whole HPACK header block.
 ///
 /// The block is self-contained: no dynamic-table context is kept between
