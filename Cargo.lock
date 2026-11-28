@@ -962,9 +962,6 @@ dependencies = [
 [[package]]
 name = "gudea-security"
 version = "0.1.0"
-dependencies = [
- "gudea-platform",
-]
 
 [[package]]
 name = "gudea-storage"

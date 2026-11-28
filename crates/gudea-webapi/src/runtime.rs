@@ -1937,7 +1937,20 @@ impl Runtime {
         storage: StorageHandle,
         fetch: FetchSession,
     ) -> Self {
-        let host = Host::new(doc, document_url.to_string(), storage, fetch);
+        Self::from_host(Host::new(doc, document_url.to_string(), storage, fetch))
+    }
+
+    /// A separate JavaScript global environment over the **same** host state.
+    ///
+    /// The document, console, timers, event registry, storage and fetch session
+    /// are shared through `Rc<Host>`; only the interpreter's globals and call
+    /// stack are fresh. This is a distinct global environment, **not** a
+    /// security realm, isolated world in the spec sense, or sandbox.
+    pub fn isolated_from(&self) -> Self {
+        Self::from_host(self.host.clone())
+    }
+
+    fn from_host(host: HostRef) -> Self {
         let (
             document,
             console,

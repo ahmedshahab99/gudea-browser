@@ -21,6 +21,12 @@ for how measurements are produced.
   microtask queue, preserving dependency-first ordering. Synchronous
   `evaluate` reports a clear error for such graphs. No new dependency, no
   implicit event loop, no JIT — JIT remains Planned.
+- **Separate content-script global environment**: `Runtime::isolated_from`
+  builds a fresh interpreter over shared host state; `ContentScriptRunner`
+  gains `World::Shared` (default) and `World::Isolated`, giving each extension
+  its own globals while sharing the DOM, console, timers and storage. This is
+  **not** a JS realm, sandbox or privilege boundary. 6 new tests. No new
+  dependency.
 - **Lint hygiene**: unused imports relocated into the test module that uses
   them; test-support `dead_code` and per-target `unused_crate_dependencies`
   warnings annotated with justification. No test behaviour changed.

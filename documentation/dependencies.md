@@ -107,6 +107,11 @@ ok, licenses ok, sources ok** (two documented unmaintained exceptions in
 Wayland decorations). Both tools were run locally on the committed lockfile.
 Workspace metadata: edition 2021, `rust-version = "1.88"`, license MIT.
 
+Wave 17 added **no dependency**: module top-level `await`, the content-script
+separate-global-environment API and the LF checkout rule are implemented with
+the existing crates only. QUIC/HTTP/3, accessibility and any future sandbox
+binding still require a new §3 row and an ADR before adoption.
+
 ## 3. Approved future infrastructure crates
 
 These are permitted (and only these categories), each requiring the listed

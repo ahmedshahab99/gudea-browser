@@ -47,7 +47,7 @@ measurement behind it; where a number would go and none exists, the note says
 | CLI front end | `gudea-browser` | **Implemented and tested** | `gudea` parse/tokens/bench/render/run/eval/script/forms, privacy policy, images, visible form controls, viewport-aware rendering. 132 tests |
 | DevTools | `gudea-devtools` | **Implemented and tested** | DOM/style/layout/display-list inspectors, benchmark dashboards and an overlay model for the native window. 86 tests. No live protocol/mouse inspection |
 | Accessibility | `gudea-a11y` | **Implemented and tested** | DOM+layout → AX tree with ARIA roles/states/names, hidden pruning and bounds. 49 tests. No platform accessibility bindings |
-| Extensions platform | `gudea-extensions` | **Implemented and tested** (data model) | Manifest JSON, permissions, host matching, deny-by-default registry, audited content-script execution in the page realm. 113 tests. No isolated world |
+| Extensions platform | `gudea-extensions` | **Implemented and tested** (data model + separate globals) | Manifest JSON, permissions, host matching, deny-by-default registry, audited content-script execution. `World::Isolated` gives each extension fresh globals over the shared DOM. 119 tests. Not a security realm or sandbox |
 | Sync engine | `gudea-sync` | **Implemented and tested** | Change journal, LWW/conflict reconciliation, ChaCha20-Poly1305 encrypted transport and PBKDF2 key derivation; no key exchange/server auth. 99 tests. No network I/O |
 | Benchmark harness | `gudea-benchmarks` | **Implemented and tested** | 16 live-measured stages, text/JSON reports. 51 tests. See [benchmarks.md](benchmarks.md) |
 | Cross-crate tests + conformance | `gudea-tests` | **Implemented and tested** | Fuzz robustness, test262-style JS, WPT-style contracts, wave 13–16 decision tables; real run: 110 files, 414 scenarios, 403 verified, 1 allowlisted (pre-existing c18 token line), 0 failing, 10 pending (documented non-goals/unreconciled oracles); 170 newer scenarios / 868 checks. 302 tests |
@@ -200,7 +200,7 @@ agency, table modes, forms and SVG/MathML foreign content are implemented.
 
 | Feature | Crate | Status | Notes |
 | --- | --- | --- | --- |
-| Extensions platform | `gudea-extensions` | **Implemented and tested** (data model) | Manifest JSON, permissions, host matching, deny-by-default registry, audited content-script execution in the shared page realm (113 tests). Isolated world and permissioned API surface Planned |
+| Extensions platform | `gudea-extensions` | **Implemented and tested** (data model + separate global environment) | Manifest JSON, permissions, host matching, deny-by-default registry, audited content-script execution (113 tests). `World::Isolated` gives each extension a fresh interpreter over the shared DOM via `Runtime::isolated_from` (6 tests). This is **not** a security realm or OS sandbox; permissioned API surface Planned |
 
 ## Security
 

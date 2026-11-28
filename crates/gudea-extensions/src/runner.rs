@@ -6,29 +6,21 @@
 //! provider for each file's JavaScript, and evaluates it with
 //! [`Runtime::eval`].
 //!
-//! # Shared runtime — **no isolated world** (important, non-goal)
+//! # Shared and separate global environments (important, non-goal)
 //!
-//! Scripts are evaluated in the **same** [`gudea_webapi::Runtime`] instance as
-//! the page — the very same `Interp`, `Document`, `window`, `console`, timers,
-//! storage and event registry. There is **no separate JavaScript realm**, no
-//! isolated/wrapped world, no copying of globals and no capability gate on the
-//! JS bindings. Consequences, stated plainly:
+//! By default scripts are evaluated in the **same** [`gudea_webapi::Runtime`]
+//! instance as the page, so top-level declarations share one global
+//! environment. [`World::Isolated`] instead gives each extension a fresh
+//! interpreter via [`Runtime::isolated_from`] over the same shared DOM,
+//! console, timers, storage and event registry. This avoids global-name
+//! collisions between page and extension scripts.
 //!
-//! * An extension script sees and mutates the page's real DOM; page scripts
-//!   see DOM mutations made by extension scripts.
-//! * Top-level `var` / `function` declarations persist across evaluations in
-//!   the shared runtime (see [`Runtime::eval`]), so extension globals and page
-//!   globals share one environment and can collide.
-//! * There is no privilege separation between an extension script and page
-//!   script once evaluation starts. The permission decision made here is a
-//!   **host-side gate**: it decides *whether* a script is injected at all. It
-//!   does not sandbox the script after injection.
-//! * No `chrome.*` / `browser.*` extension API objects are installed.
-//!
-//! These are intentional non-goals of this crate; see the module docs and the
-//! `gudea-webapi` non-goals. If an isolated world is ever required it must be
-//! introduced by a future engine change (a second interpreter with bridged
-//! DOM), not by this module.
+//! Even in isolated mode this is **not** a JavaScript realm or a security
+//! boundary: wrapper objects, console, timers, events and storage are shared,
+//! and DOM mutations remain visible to the page. The permission decision made
+//! here is a **host-side gate** deciding *whether* a script is injected; it
+//! does not sandbox the script after injection. No `chrome.*` / `browser.*`
+//! extension API objects are installed.
 //!
 //! # Permissions and auditing
 //!
@@ -172,7 +164,16 @@ impl RunReport {
     }
 }
 
-/// Executes permissioned content scripts in a caller-supplied shared runtime.
+/// Where an extension's content scripts are evaluated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum World {
+    /// The page's own interpreter (legacy behaviour; default).
+    Shared,
+    /// A fresh interpreter per extension over the shared host state.
+    Isolated,
+}
+
+/// Executes permissioned content scripts in a caller-supplied runtime.
 ///
 /// The runner remembers which `(url, extension, file)` triples it has already
 /// executed so a second `run` for the same page does not inject them again.
@@ -181,6 +182,7 @@ impl RunReport {
 #[derive(Clone, Debug)]
 pub struct ContentScriptRunner {
     current_script_hint: bool,
+    world: World,
     executed: BTreeSet<ExecutionKey>,
 }
 
@@ -188,6 +190,7 @@ impl Default for ContentScriptRunner {
     fn default() -> Self {
         Self {
             current_script_hint: true,
+            world: World::Shared,
             executed: BTreeSet::new(),
         }
     }
@@ -208,6 +211,18 @@ impl ContentScriptRunner {
     /// Whether the current-script data hint is enabled.
     pub fn current_script_hint(&self) -> bool {
         self.current_script_hint
+    }
+
+    /// Choose the global environment used for content-script evaluation.
+    /// Defaults to [`World::Shared`].
+    pub fn with_world(mut self, world: World) -> Self {
+        self.world = world;
+        self
+    }
+
+    /// The configured evaluation environment.
+    pub fn world(&self) -> World {
+        self.world
     }
 
     /// Forget every recorded execution, allowing all scripts to run again.
@@ -236,9 +251,11 @@ impl ContentScriptRunner {
     /// Selects, authorizes and evaluates content scripts for `url`.
     ///
     /// `registry` is mutable because each authorization decision is audited.
-    /// `runtime` is the **same** runtime used by the page; scripts are not run
-    /// in a fresh realm. `source` maps a manifest-relative script path to its
-    /// JavaScript text (return `None` when the source is unavailable).
+    /// `runtime` is the page runtime. In [`World::Isolated`] mode each
+    /// extension gets a fresh interpreter over the same host state (see
+    /// [`Runtime::isolated_from`]); this is not a security realm. `source`
+    /// maps a manifest-relative script path to its JavaScript text (return
+    /// `None` when the source is unavailable).
     pub fn run<F>(
         &mut self,
         registry: &mut ExtensionRegistry,
@@ -260,6 +277,17 @@ impl ContentScriptRunner {
             }
         }
         let matched = matcher.match_url(url);
+
+        // One separate global environment per extension, created from the
+        // page runtime so the host state (DOM, console, timers, storage) stays
+        // shared. Built up front so the evaluation loop needs no borrow of
+        // `runtime` while choosing its target.
+        let mut worlds: BTreeMap<ExtensionId, Runtime> = BTreeMap::new();
+        if self.world == World::Isolated {
+            for id in registry.ids() {
+                worlds.insert(id, runtime.isolated_from());
+            }
+        }
 
         let mut report = RunReport {
             url: url.to_string(),
@@ -317,10 +345,16 @@ impl ContentScriptRunner {
                 self.executed.insert(key);
 
                 let console_before = runtime.console().len();
+                let target = match self.world {
+                    World::Shared => &mut *runtime,
+                    World::Isolated => worlds
+                        .get_mut(&extension)
+                        .expect("isolated world was not created for a matched extension"),
+                };
                 if self.current_script_hint {
-                    let _ = runtime.eval(&install_hint(extension, &file, url));
+                    let _ = target.eval(&install_hint(extension, &file, url));
                 }
-                let result = runtime.eval(&text);
+                let result = target.eval(&text);
                 let console_after = runtime.console();
                 let console = if console_after.len() > console_before {
                     console_after[console_before..].to_vec()
@@ -1217,6 +1251,153 @@ mod tests {
         let src = source_map(&[("a.js", "console.log(typeof chrome, typeof browser);")]);
         ContentScriptRunner::new().run(&mut registry, PAGE, &mut rt, src);
         assert_eq!(rt.console(), vec!["undefined undefined"]);
+    }
+
+    // ---- 8b. isolated global environments (not a security realm) ---------
+
+    #[test]
+    fn world_defaults_to_shared() {
+        assert_eq!(ContentScriptRunner::new().world(), World::Shared);
+        assert_eq!(
+            ContentScriptRunner::new()
+                .with_world(World::Isolated)
+                .world(),
+            World::Isolated
+        );
+    }
+
+    #[test]
+    fn isolated_script_does_not_see_page_globals() {
+        let mut registry = ExtensionRegistry::new();
+        install(
+            &mut registry,
+            "[\"https://example.com/*\"]",
+            "[\"a.js\"]",
+            true,
+        );
+        let mut rt = Runtime::new();
+        rt.eval("var pageValue = 'from-page';").unwrap();
+        let src = source_map(&[("a.js", "console.log(typeof pageValue);")]);
+        let report = ContentScriptRunner::new().with_world(World::Isolated).run(
+            &mut registry,
+            PAGE,
+            &mut rt,
+            src,
+        );
+        assert_eq!(report.error_count(), 0);
+        assert_eq!(rt.console(), vec!["undefined"]);
+    }
+
+    #[test]
+    fn isolated_globals_do_not_leak_to_later_page_scripts() {
+        let mut registry = ExtensionRegistry::new();
+        install(
+            &mut registry,
+            "[\"https://example.com/*\"]",
+            "[\"a.js\"]",
+            true,
+        );
+        let mut rt = Runtime::new();
+        let src = source_map(&[("a.js", "var injectedByExtension = 42;")]);
+        ContentScriptRunner::new().with_world(World::Isolated).run(
+            &mut registry,
+            PAGE,
+            &mut rt,
+            src,
+        );
+        assert_eq!(
+            debug(&mut rt, "typeof injectedByExtension"),
+            "\"undefined\""
+        );
+    }
+
+    #[test]
+    fn isolated_script_still_sees_and_mutates_the_shared_dom() {
+        let mut registry = ExtensionRegistry::new();
+        install(
+            &mut registry,
+            "[\"https://example.com/*\"]",
+            "[\"a.js\"]",
+            true,
+        );
+        let mut rt = Runtime::new();
+        {
+            let mut doc = rt.document_mut();
+            let root = doc.root();
+            let html = doc.create_element("html");
+            doc.append_child(root, html).unwrap();
+            let body = doc.create_element("body");
+            doc.append_child(html, body).unwrap();
+        }
+        rt.eval("document.body.innerHTML = '<div id=\"target\">old</div>';")
+            .unwrap();
+        let src = source_map(&[(
+            "a.js",
+            "document.getElementById('target').textContent = 'new';",
+        )]);
+        ContentScriptRunner::new().with_world(World::Isolated).run(
+            &mut registry,
+            PAGE,
+            &mut rt,
+            src,
+        );
+        assert_eq!(
+            debug(&mut rt, "document.getElementById('target').textContent"),
+            "\"new\""
+        );
+    }
+
+    #[test]
+    fn two_extensions_get_independent_global_environments() {
+        let mut registry = ExtensionRegistry::new();
+        install(
+            &mut registry,
+            "[\"https://example.com/*\"]",
+            "[\"a.js\"]",
+            true,
+        );
+        install(
+            &mut registry,
+            "[\"https://example.com/*\"]",
+            "[\"b.js\"]",
+            true,
+        );
+        let mut rt = Runtime::new();
+        let src = source_map(&[
+            ("a.js", "var onlyA = 7;"),
+            ("b.js", "console.log(typeof onlyA);"),
+        ]);
+        let report = ContentScriptRunner::new().with_world(World::Isolated).run(
+            &mut registry,
+            PAGE,
+            &mut rt,
+            src,
+        );
+        assert_eq!(report.error_count(), 0);
+        assert_eq!(rt.console(), vec!["undefined"]);
+    }
+
+    #[test]
+    fn isolated_world_keeps_console_attribution() {
+        let mut registry = ExtensionRegistry::new();
+        install(
+            &mut registry,
+            "[\"https://example.com/*\"]",
+            "[\"a.js\"]",
+            true,
+        );
+        let mut rt = Runtime::new();
+        let src = source_map(&[("a.js", "console.log('isolated-line');")]);
+        let report = ContentScriptRunner::new().with_world(World::Isolated).run(
+            &mut registry,
+            PAGE,
+            &mut rt,
+            src,
+        );
+        assert_eq!(
+            report.console_by_extension().get(&ExtensionId::from_u64(1)),
+            Some(&vec!["isolated-line".to_string()])
+        );
     }
 
     // ---- 9. per-extension console ----------------------------------------

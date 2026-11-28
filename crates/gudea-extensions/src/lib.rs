@@ -104,4 +104,4 @@ pub use registry::{
     AuditAction, AuditEntry, Decision, DenyCause, ExtensionId, ExtensionRegistry,
     InstalledExtension, RegistryError, SyncAccessError,
 };
-pub use runner::{ContentScriptRunner, RunReport, ScriptOutcome, ScriptRun};
+pub use runner::{ContentScriptRunner, RunReport, ScriptOutcome, ScriptRun, World};
