@@ -1,0 +1,13 @@
+# Keep text files with LF line endings in the working tree on every platform.
+# Without this, Git for Windows (core.autocrlf=true) converts fixtures to CRLF
+# and the byte-exact conformance tests in gudea-tests fail.
+* text=auto eol=lf
+
+# Binary assets must never be normalized.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.ico binary
+*.bin binary

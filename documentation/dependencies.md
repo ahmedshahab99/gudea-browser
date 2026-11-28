@@ -105,7 +105,7 @@ allowed *unmaintained* warnings; `cargo deny check` — **advisories ok, bans
 ok, licenses ok, sources ok** (two documented unmaintained exceptions in
 `deny.toml`: `paste` via wgpu's macOS-only backend, `ttf-parser` via winit's
 Wayland decorations). Both tools were run locally on the committed lockfile.
-Workspace metadata: edition 2021, `rust-version = "1.74"`, license MIT.
+Workspace metadata: edition 2021, `rust-version = "1.88"`, license MIT.
 
 ## 3. Approved future infrastructure crates
 

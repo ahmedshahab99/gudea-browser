@@ -32,7 +32,7 @@
 //!
 //! # Non-goals (explicitly not implemented)
 //!
-//! - No `import()` (dynamic import), no top-level `await`, no `import.meta`
+//! - No `import()` (dynamic import), no `import.meta`
 //!   evaluation, no real URL/path resolution, no loader caching by URL, no
 //!   import attributes, no frozen namespace objects, no `Symbol.toStringTag`.
 //! - Assignment to an import binding is a runtime `TypeError` (the spec's
@@ -50,7 +50,7 @@ use crate::interp::Interp;
 use crate::parser::parse_module;
 use crate::span::Span;
 use crate::value::{JsObject, NativeCallback, NativeFn, ObjectKind, Property, Value};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::rc::Rc;
@@ -501,6 +501,19 @@ impl<'a> ModuleGraph<'a> {
         Ok(namespaces.into_iter().next().unwrap())
     }
 
+    /// Evaluate the graph, driving module top-level `await` to completion.
+    ///
+    /// Microtasks are pumped explicitly until each suspended module body
+    /// settles; no implicit event loop or timer is involved.
+    pub fn evaluate_async(&mut self) -> Result<ModuleNamespace, JsError> {
+        let root = *self
+            .roots
+            .first()
+            .ok_or_else(|| Self::graph_error("No root module was added"))?;
+        let namespaces = self.evaluate_indices_async(&[root])?;
+        Ok(namespaces.into_iter().next().unwrap())
+    }
+
     /// Evaluate a module by specifier. The whole graph is evaluated in
     /// post-order (module evaluation is a graph-wide operation).
     pub fn evaluate_module(&mut self, specifier: &str) -> Result<ModuleNamespace, JsError> {
@@ -903,7 +916,30 @@ impl<'a> ModuleGraph<'a> {
         Ok(result)
     }
 
-    fn instantiate(&mut self) -> Result<(), JsError> {
+    fn evaluate_indices_async(
+        &mut self,
+        indices: &[usize],
+    ) -> Result<Vec<ModuleNamespace>, JsError> {
+        self.link()?;
+        if !self.evaluated {
+            self.instantiate_async()?;
+        }
+        let mut result = Vec::new();
+        for &idx in indices {
+            let module = &mut self.modules[idx];
+            let namespace = module
+                .namespace
+                .clone()
+                .ok_or_else(|| Self::graph_error("Module namespace was not created"))?;
+            result.push(namespace);
+        }
+        Ok(result)
+    }
+
+    /// Steps 1–3 of instantiation: hoist all bodies, build namespaces and
+    /// install live import bindings. Shared by the synchronous and the
+    /// top-level-await evaluation paths.
+    fn prepare(&mut self) -> Result<(), JsError> {
         // 1. Hoist every module before running any body: hoisted function
         //    declarations are visible through cyclic imports immediately.
         let hoist_jobs: Vec<(Vec<Stmt>, EnvRef, String)> = self
@@ -989,9 +1025,13 @@ impl<'a> ModuleGraph<'a> {
             }
         }
 
-        // 4. Evaluate each module exactly once, dependency-first.
-        let order = self.post_order.clone();
-        let jobs: Vec<(usize, Vec<Stmt>, EnvRef, String)> = order
+        Ok(())
+    }
+
+    /// Evaluation jobs for modules that have not run yet, in dependency-first
+    /// post-order.
+    fn pending_jobs(&self) -> Vec<(usize, Vec<Stmt>, EnvRef, String)> {
+        self.post_order
             .iter()
             .filter(|&&idx| !self.modules[idx].evaluated)
             .map(|&idx| {
@@ -1003,7 +1043,15 @@ impl<'a> ModuleGraph<'a> {
                     m.source.clone(),
                 )
             })
-            .collect();
+            .collect()
+    }
+
+    /// Synchronous evaluation. A module using top-level `await` suspends
+    /// instead of completing; callers of this API must use
+    /// [`ModuleGraph::evaluate_async`] for such graphs.
+    fn instantiate(&mut self) -> Result<(), JsError> {
+        self.prepare()?;
+        let jobs = self.pending_jobs();
         let mut done = Vec::new();
         {
             let interp = self
@@ -1014,9 +1062,56 @@ impl<'a> ModuleGraph<'a> {
                 interp.set_module_strict(true);
                 let result = interp.run_module_stmts(&body, &env);
                 interp.set_module_strict(false);
-                result.map_err(|e| e.at(&source))?;
+                result.map_err(|e| {
+                    if matches!(&e.kind, JsErrorKind::Suspend(_)) {
+                        Self::graph_error(format!(
+                            "module '{source}' used top-level await; use evaluate_async()"
+                        ))
+                    } else {
+                        e.at(&source)
+                    }
+                })?;
                 done.push(idx);
             }
+        }
+        for idx in done {
+            self.modules[idx].evaluated = true;
+        }
+        self.evaluated = true;
+        Ok(())
+    }
+
+    /// Evaluate the graph with module top-level `await` support.
+    ///
+    /// Each module body runs under a fresh trace; an `await` suspends it and
+    /// schedules a FIFO resume microtask. The host-pumped queue is drained
+    /// until that module's body settles before the next module starts, which
+    /// preserves dependency-first ordering without any implicit event loop.
+    fn instantiate_async(&mut self) -> Result<(), JsError> {
+        self.prepare()?;
+        let jobs = self.pending_jobs();
+        let mut done = Vec::new();
+        for (idx, body, env, source) in jobs {
+            let settled = Rc::new(Cell::new(false));
+            {
+                let interp = self
+                    .interp
+                    .as_mut()
+                    .ok_or_else(|| Self::graph_error("Module graph was not linked"))?;
+                interp.set_module_strict(true);
+                let state = interp.start_top_level(&body, &env, &source, settled.clone());
+                crate::interp::drive_top_level(state, None).map_err(|e| e.at(&source))?;
+                interp.set_module_strict(false);
+            }
+            while !settled.get() {
+                let pumped = crate::promise::drain_microtasks().map_err(|e| e.at(&source))?;
+                if pumped == 0 {
+                    return Err(Self::graph_error(format!(
+                        "top-level await in module '{source}' never settled"
+                    )));
+                }
+            }
+            done.push(idx);
         }
         for idx in done {
             self.modules[idx].evaluated = true;
@@ -1039,6 +1134,17 @@ where
     let mut graph = ModuleGraph::new(&resolver);
     graph.add("gudea:entry", source)?;
     graph.evaluate()
+}
+
+/// Parse, link and evaluate `source` as the root module, driving module
+/// top-level `await` through the host-pumped microtask queue.
+pub fn eval_module_async<F>(source: &str, resolver: F) -> Result<ModuleNamespace, JsError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let mut graph = ModuleGraph::new(&resolver);
+    graph.add("gudea:entry", source)?;
+    graph.evaluate_async()
 }
 
 /// Convenience for evaluating several root modules in one shared graph.

@@ -19,7 +19,7 @@ dozen more are planned ([roadmap](../roadmap.md)).
 
 1. **One Cargo workspace, one crate per subsystem**, with namespaced names
    (`gudea-*`) and shared workspace metadata (edition 2021,
-   `rust-version = "1.74"`, MIT).
+   `rust-version = "1.88"`, MIT).
 2. **A strict downward-only dependency direction** (elaborated in
    [architecture.md §1.3](../architecture.md)):
    - `gudea-dom` is the leaf: it depends on nothing but `std`.

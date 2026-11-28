@@ -209,7 +209,8 @@ pub use crate::ast::{to_debug_string, Program, ProgramKind};
 pub use crate::error::{JsError, JsErrorKind, SyntaxError, SyntaxErrorKind};
 pub use crate::gc::{GcArena, GcRoots, GcStats};
 pub use crate::module::{
-    eval_module, eval_module_with_hosts, eval_modules, ModuleGraph, ModuleNamespace,
+    eval_module, eval_module_async, eval_module_with_hosts, eval_modules, ModuleGraph,
+    ModuleNamespace,
 };
 pub use crate::parser::{parse_module, parse_script};
 pub use crate::promise::{clear_microtasks, drain_microtasks, queue_microtask};

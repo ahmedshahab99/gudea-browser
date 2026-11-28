@@ -30,7 +30,7 @@
 use std::collections::BTreeSet;
 use std::fmt;
 
-use gudea_platform::ipc::{FrameCap, IpcRequest, IpcTimeout, ResponseStatus};
+use gudea_platform::ipc::{IpcRequest, ResponseStatus};
 use gudea_platform::supervisor::{
     ChildFactory, NavigationPlan, Placement, ProcessSupervisor, StdChildFactory, SupervisorError,
     SupervisorOptions,
@@ -501,7 +501,7 @@ mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    use gudea_platform::ipc::IpcResponse;
+    use gudea_platform::ipc::{FrameCap, IpcResponse, IpcTimeout};
     use gudea_platform::supervisor::FakeChildFactory;
 
     const HASH: &str = "fnv1a64:0123456789abcdef";

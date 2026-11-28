@@ -80,7 +80,7 @@ A phase is *done* only when every item below holds. This is the audit gate for
 [roadmap.md](roadmap.md).
 
 1. **Compiles clean.** The whole workspace builds with the pinned toolchain
-   (`rust-version = "1.74"` and the current stable) and passes `clippy` without
+   (`rust-version = "1.88"` and the current stable) and passes `clippy` without
    warnings introduced by the phase.
 2. **Tests pass.** All unit and integration tests of the phase's crates pass on
    the supported platforms. New public behavior comes with tests.

@@ -4,6 +4,10 @@
 //! - [`allowlist`]: accepted-mismatch list (`tests/conformance_allowlist.txt`).
 //! - [`verify`]: engine checks (serialization equality, fixed point, outline).
 
+// Each integration-test target imports a different subset of this shared
+// module tree; unused items in one target are used by another.
+#![allow(dead_code)]
+
 pub mod allowlist;
 pub mod extract;
 pub mod table;

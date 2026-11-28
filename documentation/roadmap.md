@@ -20,15 +20,15 @@ Related documents: [architecture.md](architecture.md),
 | Phase | Name | Status today |
 | --- | --- | --- |
 | 1 | Foundation | **Implemented and tested** |
-| 2 | HTML/DOM | **Partially implemented** (93 HTML tests; 289 scenarios, 288 verified, 1 allowlisted) |
-| 3 | CSS/layout | **Partially implemented** (CSS parse + cascade + media/vars, block/inline + flexbox + float + grid subsets; fragmentation/advanced grid Planned) |
-| 4 | Rendering | **Partially implemented** (software reference back end; GPU/font stack Planned) |
-| 5 | JavaScript | **Partially implemented** (parser + interpreter + builtins; GC/modules/JIT Planned) |
-| 6 | Networking | **Partially implemented** (HTTP/1.1, cookies, cache, HTTPS-first policy; TLS/HTTP2/3 Planned) |
-| 7 | Browser application | **Partially implemented** (CLI + first native window; address bar/tabs/devtools Planned) |
-| 8 | Security/privacy | **Partially implemented** (CSP/origin/capability data model, tracker + element rules; sandboxing/TLS/live enforcement Planned) |
-| 9 | Advanced features | **Planned** (tab suspension model exists; no extensions/sync/devtools yet) |
-| 10 | Compatibility/optimization | **Partially implemented** (16-stage live benchmark harness, 459 newer-kind machine checks, parser robustness fuzz, test262-style JS slice; no cross-browser claims) |
+| 2 | HTML/DOM | **Partially implemented** (198 HTML tests; 110 files / 414 scenarios / 403 verified / 1 allowlisted / 0 failing / 10 pending) |
+| 3 | CSS/layout | **Partially implemented** (CSS parse + cascade + media/vars + layers/nesting/containers, block/inline + flexbox + float + grid + table subsets; pagination subset shipped, advanced grid Planned) |
+| 4 | Rendering | **Partially implemented** (software reference back end, opt-in wGPU back end, font stack and image decoding shipped; frame scheduling Planned) |
+| 5 | JavaScript | **Partially implemented** (parser + interpreter + builtins + GC + modules + Promise/microtasks + async/await; JIT and top-level await Planned) |
+| 6 | Networking | **Partially implemented** (HTTP/1.1, cookies, cache, HTTPS-first, TLS via rustls, DNS facade, WebSocket, HTTP/2 subset; HTTP/3 Planned) |
+| 7 | Browser application | **Partially implemented** (CLI + native window, address bar/tabs, F3 reader, Ctrl+K palette, F12 DevTools, Ctrl+H/B/J panels; mouse targeting Planned) |
+| 8 | Security/privacy | **Partially implemented** (CSP/origin/capability data model and opt-in IPC demo, tracker/element rules enforced in fetch and rendering; OS sandboxing Planned) |
+| 9 | Advanced features | **Partially implemented** (tab suspension, workspaces, extensions data model, encrypted sync and DevTools exist; isolated worlds, network sync and OS sandbox Planned) |
+| 10 | Compatibility/optimization | **Partially implemented** (16-stage live benchmark harness, 170 newer scenarios / 868 checks, parser robustness fuzz, test262-style JS slice; no cross-browser claims) |
 | 11 | Release | **Planned** |
 
 ---
@@ -45,7 +45,7 @@ Deliverables:
   serialization (void + raw-text elements, escaping per the HTML fragment
   serialization algorithm) — done, **22 unit tests passing** (verified).
 - Engineering documentation suite (this directory) and MIT licensing — done.
-- Toolchain policy: edition 2021, `rust-version = "1.74"`, std-only first-party
+- Toolchain policy: edition 2021, `rust-version = "1.88"`, std-only first-party
   code ([ADR 0004](adr/0004-std-only-first-party.md)) — done.
 
 ## Phase 2 — HTML/DOM
@@ -84,7 +84,9 @@ Deliverables:
   before the next).
 
 ## Phase 4 — Rendering
-**Status: Planned**.
+**Status: Partially implemented** (software reference back end, opt-in wGPU
+back end, font stack and image decoding shipped; frame scheduling and damage
+tracking remain Planned).
 
 Deliverables:
 - `gudea-renderer`: display lists from layout, text rasterization, image
@@ -96,7 +98,9 @@ Deliverables:
   work. Any speed claims remain "not yet measured" until harnesses exist.
 
 ## Phase 5 — JavaScript
-**Status: Planned**.
+**Status: Partially implemented** (parser, interpreter, builtins,
+host-driven GC, modules and `Promise`/microtasks shipped; JIT and top-level
+await remain Planned).
 
 Deliverables:
 - `gudea-javascript`: tokenizer, parser (ESTree-style AST), interpreter,
@@ -105,7 +109,8 @@ Deliverables:
 - `gudea-webapi` begins here: JS ↔ DOM bindings, timers, basic events.
 
 ## Phase 6 — Networking
-**Status: Planned**.
+**Status: Partially implemented** (HTTP/1.1, TLS via rustls, cookies, cache,
+DNS facade, WebSocket and an HTTP/2 subset shipped; HTTP/3 remains Planned).
 
 Deliverables:
 - `gudea-network`: HTTP/1.1, then HTTP/2, then HTTP/3; TLS via audited
@@ -114,8 +119,9 @@ Deliverables:
 - HTTPS-first upgrade policy hooks for Phase 8.
 
 ## Phase 7 — Browser application
-**Status: Planned** (early deliverable exists: the `gudea` CLI with
-`parse`/`tokens`/`bench`, **Implemented but not fully tested**).
+**Status: Partially implemented** (CLI and native window with address bar,
+tabs, F3 reader, Ctrl+K palette, F12 DevTools and Ctrl+H/B/J panels; mouse
+targeting, PDF viewer and vertical tabs remain Planned).
 
 Deliverables:
 - `gudea-ui`: native desktop UI (window, tabs, address bar, navigation,
@@ -125,7 +131,10 @@ Deliverables:
 - The CLI remains as a debugging front end; the engine crates do not change.
 
 ## Phase 8 — Security/privacy
-**Status: Planned**.
+**Status: Partially implemented** (CSP/origin/capability data model, opt-in
+process-backed navigation demo, tracker/element rules enforced in fetch and
+rendering; OS sandboxing, HTTPS-first enforcement beyond policy and signed
+updates remain Planned).
 
 Deliverables:
 - Multi-process model: browser process, site-isolated renderer processes, GPU
@@ -140,7 +149,9 @@ Deliverables:
   ([security.md](security.md)).
 
 ## Phase 9 — Advanced features
-**Status: Planned**.
+**Status: Partially implemented** (extensions data model, encrypted sync,
+DevTools and tab suspension shipped; isolated worlds, real network sync and
+OS sandbox remain Planned).
 
 Deliverables:
 - Extensions platform (`gudea-extensions`) with a permissioned API surface.
@@ -151,7 +162,8 @@ Deliverables:
   Site Inspector.
 
 ## Phase 10 — Compatibility/optimization
-**Status: Planned**.
+**Status: Partially implemented** (16 live-measured stages, fuzz robustness,
+test262-style and WPT-style conformance; no cross-browser compatibility claims).
 
 Deliverables:
 - Conformance runs: W3C Web Platform Tests, WHATWG HTML tests, CSS test

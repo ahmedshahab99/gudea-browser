@@ -49,12 +49,15 @@ Summary for this milestone:
 
 | Component | Crate | Status |
 | --- | --- | --- |
-| DOM (arena tree, mutation, serialization) | `gudea-dom` | **Implemented and tested** (22 unit tests) |
-| HTML tokenizer + tree-building parser | `gudea-html` | **Implemented and tested** (documented subset; 46 tests + doctest) |
-| CSS tokenizer/parser/selectors foundation | `gudea-css` | **Implemented and tested** (parsing foundation; 47 tests) |
-| Cross-crate integration tests | `gudea-tests` | **Implemented and tested** (24 tests over real fixtures) |
-| CLI front end (`parse`, `tokens`, `bench`) | `gudea-browser` | **Implemented but not fully tested** (verified end-to-end) |
-| Everything else (layout, rendering, JS, networking, UI, …) | planned crates | **Planned** |
+| DOM (arena tree, mutation, serialization) | `gudea-dom` | **Implemented and tested** (129 tests) |
+| HTML tokenizer + tree-building parser | `gudea-html` | **Implemented and tested** (documented subset; 198 tests) |
+| CSS tokenizer/parser/selectors | `gudea-css` | **Implemented and tested** (215 tests) |
+| Style engine / layout / renderer | `gudea-engine`, `gudea-layout`, `gudea-renderer` | **Implemented and tested** (256 / 257 / 180 tests) |
+| JavaScript engine / Web APIs | `gudea-javascript`, `gudea-webapi` | **Partially implemented** (460 / 349 tests) |
+| Networking / privacy / storage | `gudea-network`, `gudea-privacy`, `gudea-storage` | **Partially implemented / implemented and tested** (499 / 161 / 131 tests) |
+| CLI front end | `gudea-browser` | **Implemented and tested** (132 tests) |
+| Cross-crate tests + conformance | `gudea-tests` | **Implemented and tested** (302 tests; 110 files / 414 scenarios / 403 verified / 1 allowlisted / 0 failing / 10 pending) |
+| Everything else | all crates exist | OS sandbox, HTTP/3, JIT, Canvas and CORS remain **Planned** or unverified — see `status.md` |
 
 Status labels used throughout the documentation: *Implemented and tested*,
 *Implemented but not fully tested*, *Partially implemented*, *Planned*,
@@ -99,7 +102,7 @@ repository cites no benchmark numbers; run `bench` yourself to obtain them.
 
 ```text
 .
-├── Cargo.toml               # workspace: members, edition 2021, rust-version 1.74, MIT
+├── Cargo.toml               # workspace: members, edition 2021, rust-version 1.88, MIT
 ├── LICENSE                  # MIT license
 ├── README.md                # this file
 ├── documentation/           # engineering documentation (see links below)

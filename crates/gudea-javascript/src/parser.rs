@@ -1835,10 +1835,11 @@ impl<'a> Parser<'a> {
         Ok((expr, false))
     }
 
-    /// `await` is only allowed inside async functions/arrows. Top-level await
-    /// (including module top level) is a documented non-goal.
+    /// `await` is allowed inside async functions/arrows and at module top
+    /// level. It remains a syntax error in classic scripts and inside nested
+    /// non-async functions of a module.
     fn allow_await(&self) -> bool {
-        self.in_async
+        self.in_async || (self.in_module && !self.in_function)
     }
 
     // ---- call/member chains and primaries -------------------------

@@ -9,7 +9,5 @@ rust-version.workspace = true
 [dependencies]
 # std-only per workspace dependency policy: no dependencies, no unsafe.
 
-[dev-dependencies]
-# Path dev-dependency only: makes the new platform crate an automatic
-# workspace member without editing the root manifest. No runtime dependency.
-gudea-platform = { path = "../gudea-platform" }
+# No dev-dependencies: gudea-platform is an explicit workspace member and
+# depending on it here would reverse the documented SEC -> PLAT edge.

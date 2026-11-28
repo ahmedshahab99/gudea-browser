@@ -24,3 +24,9 @@ gudea-storage = { path = "../gudea-storage" }
 # Newer conformance families (c87 onward): real PNG codec, sync merge model.
 gudea-renderer = { path = "../gudea-renderer" }
 gudea-sync = { path = "../gudea-sync" }
+
+[lints.rust]
+# These crates are used by tests/support/table.rs, which is compiled into most
+# (but not all) integration-test targets. The per-target lint would otherwise
+# report a false "unused dependency" warning in the targets without `mod support`.
+unused_crate_dependencies = "allow"

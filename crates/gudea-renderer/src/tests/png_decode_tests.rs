@@ -25,7 +25,9 @@ enum ParseError {
     BadSignature,
     Truncated(&'static str),
     BadCrc([u8; 4]),
+    #[allow(dead_code)] // payload retained for Debug diagnostics in test failures
     Unsupported(&'static str),
+    #[allow(dead_code)] // io::Error retained for Debug diagnostics in test failures
     Inflate(std::io::Error),
 }
 

@@ -7,6 +7,27 @@ number appears here without a live measurement behind it; see
 feature matrix and [documentation/benchmarks.md](documentation/benchmarks.md)
 for how measurements are produced.
 
+## Wave 17 (in progress)
+
+- **Documentation reconciliation**: the detailed status tables, roadmap phase
+  overview, README milestone table and MSRV references now agree with the
+  Wave 16 milestone summary and changelog.
+- **Windows checkout correctness**: a root `.gitattributes` pins LF endings so
+  byte-exact HTML fixtures don't fail under `core.autocrlf=true`.
+- **Module top-level `await`** (documented subset): `parse_module` accepts
+  `await` at module top level (still rejected in classic scripts and nested
+  non-async functions); `ModuleGraph::evaluate_async` and `eval_module_async`
+  drive suspended module bodies through the existing host-pumped FIFO
+  microtask queue, preserving dependency-first ordering. Synchronous
+  `evaluate` reports a clear error for such graphs. No new dependency, no
+  implicit event loop, no JIT — JIT remains Planned.
+- **Lint hygiene**: unused imports relocated into the test module that uses
+  them; test-support `dead_code` and per-target `unused_crate_dependencies`
+  warnings annotated with justification. No test behaviour changed.
+
+Verification: pending final workspace run; no count is claimed until it is
+green.
+
 ## Wave 16 (10 parallel squads)
 
 - `async`/`await` and generators in the JS engine via deterministic replay

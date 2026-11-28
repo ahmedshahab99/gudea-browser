@@ -946,6 +946,30 @@ impl Interp {
         Ok(Flow::Normal(last))
     }
 
+    /// Execute a statement list without re-running hoisting. Used when a
+    /// top-level-await body is replayed from its trace: declarations were
+    /// hoisted once before the first execution, and re-declaring them would
+    /// overwrite bindings that earlier statements already initialised.
+    fn exec_stmt_list_no_hoist(
+        &mut self,
+        stmts: &[Stmt],
+        env: &EnvRef,
+        ctx: &mut Ctx,
+    ) -> Result<Flow, JsError> {
+        let mut last: Option<Value> = None;
+        for s in stmts {
+            match self.exec_stmt(s, env, ctx)? {
+                Flow::Normal(v) => {
+                    if v.is_some() {
+                        last = v;
+                    }
+                }
+                abrupt => return Ok(abrupt),
+            }
+        }
+        Ok(Flow::Normal(last))
+    }
+
     /// Hoisting for one statement list (see [`crate::env`] module docs for
     /// the exact rules).
     fn hoist(&mut self, stmts: &[Stmt], env: &EnvRef, ctx: &mut Ctx) -> Result<(), JsError> {
@@ -4021,6 +4045,120 @@ fn schedule_await_resume(cell: &Rc<RefCell<Option<AsyncState>>>, awaited: Value,
             crate::promise::queue_microtask(move || {
                 if let Some(st) = cell.borrow_mut().take() {
                     let _ = drive_async_state(st, Some(Inject::Throw(reason)))?;
+                }
+                Ok(())
+            });
+            Ok(Value::Undefined)
+        })
+    };
+    crate::promise::then(&p, Some(on_ok), Some(on_err), source);
+}
+
+/// Live state of a module body suspended at top-level `await`.
+///
+/// The interpreter is forked so the resumption microtask owns its evaluator,
+/// exactly like an async-function coroutine, while sharing globals and the GC
+/// arena with the module graph.
+pub(crate) struct TopLevelState {
+    interp: Interp,
+    stmts: Vec<Stmt>,
+    env: EnvRef,
+    ctx: Ctx,
+    trace: Trace,
+    source: Rc<str>,
+    done: Rc<Cell<bool>>,
+}
+
+impl Interp {
+    /// Start a module body under a fresh trace. `done` is set once the body
+    /// completes (normally or abruptly), never while it is suspended.
+    pub(crate) fn start_top_level(
+        &self,
+        stmts: &[Stmt],
+        env: &EnvRef,
+        source: &str,
+        done: Rc<Cell<bool>>,
+    ) -> TopLevelState {
+        TopLevelState {
+            interp: self.fork(),
+            stmts: stmts.to_vec(),
+            env: env.clone(),
+            ctx: Ctx::default(),
+            trace: Trace::new(),
+            source: source.into(),
+            done,
+        }
+    }
+}
+
+/// Run (or resume) one module top-level body. Returns `None` when the body
+/// suspended at an `await`; the resume is scheduled as a FIFO microtask.
+pub(crate) fn drive_top_level(
+    mut st: TopLevelState,
+    inject: Option<Inject>,
+) -> Result<Option<Value>, JsError> {
+    if let Some(inj) = inject {
+        st.trace.set_inject(inj);
+    }
+    let trace = std::mem::replace(&mut st.trace, Trace::new());
+    trace_install(trace);
+    let _gc_guard = crate::gc::enter_arena(&st.interp.arena);
+    let result = st
+        .interp
+        .exec_stmt_list_no_hoist(&st.stmts, &st.env, &mut st.ctx);
+    st.trace = trace_take().unwrap_or_else(Trace::new);
+
+    match result {
+        Err(e) => match &e.kind {
+            JsErrorKind::Suspend(sig) if sig.kind == SuspendKind::Await => {
+                let awaited = sig.value.clone();
+                let source = st.source.clone();
+                let cell = Rc::new(RefCell::new(Some(st)));
+                schedule_top_level_resume(&cell, awaited, &source);
+                Ok(None)
+            }
+            _ => {
+                st.done.set(true);
+                Err(e)
+            }
+        },
+        Ok(flow) => {
+            st.done.set(true);
+            Ok(Some(flow_value(flow)))
+        }
+    }
+}
+
+/// Attach `then` handlers that restart a suspended module body from a
+/// microtask, mirroring [`schedule_await_resume`] for async functions.
+fn schedule_top_level_resume(
+    cell: &Rc<RefCell<Option<TopLevelState>>>,
+    awaited: Value,
+    source: &str,
+) {
+    let p = crate::promise::resolve_to_promise(awaited, source);
+    let on_ok = {
+        let c = cell.clone();
+        crate::builtins::native_named("module-await-resume", move |_, args| {
+            let v = args.first().cloned().unwrap_or(Value::Undefined);
+            let c = c.clone();
+            crate::promise::queue_microtask(move || {
+                if let Some(st) = c.borrow_mut().take() {
+                    drive_top_level(st, Some(Inject::Value(v)))?;
+                }
+                Ok(())
+            });
+            Ok(Value::Undefined)
+        })
+    };
+    let on_err = {
+        let c = cell.clone();
+        crate::builtins::native_named("module-await-reject", move |_, args| {
+            let reason = args.first().cloned().unwrap_or(Value::Undefined);
+            let c = c.clone();
+            crate::promise::queue_microtask(move || {
+                if let Some(st) = c.borrow_mut().take() {
+                    drive_top_level(st, Some(Inject::Throw(reason)))?;
                 }
                 Ok(())
             });
