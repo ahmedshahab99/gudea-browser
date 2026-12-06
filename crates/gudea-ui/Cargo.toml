@@ -18,6 +18,7 @@ path = "src/main.rs"
 gudea-browser = { path = "../gudea-browser" }
 gudea-devtools = { path = "../gudea-devtools" }
 gudea-dom = { path = "../gudea-dom" }
+gudea-downloads = { path = "../gudea-downloads" }
 gudea-extensions = { path = "../gudea-extensions" }
 gudea-html = { path = "../gudea-html" }
 gudea-network = { path = "../gudea-network" }

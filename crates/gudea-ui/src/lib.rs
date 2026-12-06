@@ -87,6 +87,7 @@
 pub mod child;
 pub mod chrome;
 pub mod devtools_ui;
+pub mod download_io;
 pub mod navigation;
 pub mod options;
 pub mod palette;

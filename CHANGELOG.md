@@ -27,6 +27,12 @@ for how measurements are produced.
   its own globals while sharing the DOM, console, timers and storage. This is
   **not** a JS realm, sandbox or privilege boundary. 6 new tests. No new
   dependency.
+- **Download transfer**: injected `DownloadTransport`/`DownloadSink` seams and
+  a host-pumped `DownloadDriver` keep `gudea-downloads` std-only and fully
+  deterministic (8 tests, including per-record sink separation). `FetchSession::fetch_with_headers` carries a real
+  `Range` request, and `gudea-ui::download_io` supplies the HTTP adapter plus a
+  safe `.part` file sink that renames on commit (5 tests). No OS save dialog,
+  UI buttons or virus scanning; reported totals are not yet stored on records.
 - **Lint hygiene**: unused imports relocated into the test module that uses
   them; test-support `dead_code` and per-target `unused_crate_dependencies`
   warnings annotated with justification. No test behaviour changed.

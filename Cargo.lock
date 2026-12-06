@@ -1015,6 +1015,7 @@ dependencies = [
  "gudea-browser",
  "gudea-devtools",
  "gudea-dom",
+ "gudea-downloads",
  "gudea-extensions",
  "gudea-html",
  "gudea-network",

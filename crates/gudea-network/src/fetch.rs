@@ -71,9 +71,9 @@ use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
 
+pub use gudea_privacy::ResourceType;
 use gudea_privacy::{
-    Action, Decision as PrivacyShieldDecision, DecisionReason, Request as PolicyRequest,
-    ResourceType, RuleSet,
+    Action, Decision as PrivacyShieldDecision, DecisionReason, Request as PolicyRequest, RuleSet,
 };
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, StreamOwned};
@@ -1056,6 +1056,19 @@ impl FetchSession {
         url: &str,
         resource_type: ResourceType,
     ) -> Result<FetchResponse, FetchError> {
+        self.fetch_with_headers(url, resource_type, &[])
+    }
+
+    /// Like [`FetchSession::fetch_with_type`], but adds caller-supplied headers
+    /// (for example a `Range` for a resumable download) to every request hop.
+    /// Ranged responses are returned as-is; callers must validate status and
+    /// `Content-Range` themselves. Cache lookups include the extra headers.
+    pub fn fetch_with_headers(
+        &mut self,
+        url: &str,
+        resource_type: ResourceType,
+        extra_headers: &[(String, String)],
+    ) -> Result<FetchResponse, FetchError> {
         // Validate the user-supplied URL up front so unsupported schemes fail
         // before any connection (or transport call) is attempted.
         let original = parse_url(url)?;
@@ -1084,6 +1097,9 @@ impl FetchSession {
             // Build the request first: `Vary` variant selection needs the
             // exact header set this hop would send.
             let mut request = build_request(&parsed)?;
+            for (name, value) in extra_headers {
+                request.headers.insert(name.clone(), value.clone());
+            }
             if let Some(cookie) = self.cookie_header_for(&parsed, now) {
                 request.headers.insert("Cookie", cookie);
             }
