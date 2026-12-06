@@ -1062,7 +1062,11 @@ impl FetchSession {
     /// Like [`FetchSession::fetch_with_type`], but adds caller-supplied headers
     /// (for example a `Range` for a resumable download) to every request hop.
     /// Ranged responses are returned as-is; callers must validate status and
-    /// `Content-Range` themselves. Cache lookups include the extra headers.
+    /// `Content-Range` themselves. Requests carrying `Range`/`If-Range`
+    /// bypass the cache entirely — no lookup (a stored full `200` must not
+    /// answer a range request) and no storage (a partial `206` body must
+    /// never be stored under the plain URL key and poison later full
+    /// fetches). Other extra headers still participate in `Vary` selection.
     pub fn fetch_with_headers(
         &mut self,
         url: &str,
@@ -1103,7 +1107,17 @@ impl FetchSession {
             if let Some(cookie) = self.cookie_header_for(&parsed, now) {
                 request.headers.insert("Cookie", cookie);
             }
-            let decision = lookup(self.cache.get_variant(&key, &request.headers), now);
+            // Range requests bypass the cache on both sides: a stored full
+            // response must not answer them, and their partial (`206`)
+            // responses must never be stored under the plain URL key.
+            let bypass_cache = extra_headers.iter().any(|(name, _)| {
+                name.eq_ignore_ascii_case("range") || name.eq_ignore_ascii_case("if-range")
+            });
+            let decision = if bypass_cache {
+                Lookup::Miss
+            } else {
+                lookup(self.cache.get_variant(&key, &request.headers), now)
+            };
 
             let response = match decision {
                 Lookup::Hit => {
@@ -1143,8 +1157,14 @@ impl FetchSession {
                     self.store_cookies(&parsed, &network, now);
                     match decision {
                         Lookup::Miss => {
-                            self.cache
-                                .insert_variant(key.clone(), &network, &request.headers, now);
+                            if !bypass_cache {
+                                self.cache.insert_variant(
+                                    key.clone(),
+                                    &network,
+                                    &request.headers,
+                                    now,
+                                );
+                            }
                             network
                         }
                         _ => match self.cache.revalidate_variant(

@@ -7,9 +7,12 @@
 //!
 //! * `Vary` variants are supported through [`HttpCache::insert_variant`] and
 //!   [`HttpCache::get_variant`] (see [`crate::cache::vary`]); `Vary: *` is
-//!   stored but never reused. No partial-content (206) range merging and no
-//!   sharing between users (this is a private cache). Persistence lives in
-//!   [`crate::cache::persistence`].
+//!   stored but never reused. Partial-content (`206`) responses are **never
+//!   stored** and never evict or replace a stored full response: their body
+//!   is only part of a representation, the cache key carries no `Range`, and
+//!   range merging is not implemented — storing one would poison later full
+//!   `GET` hits. No sharing between users (this is a private cache).
+//!   Persistence lives in [`crate::cache::persistence`].
 //! * Cacheability is decided from a final-status allow-list plus
 //!   `no-store`; explicit freshness is not required for storage (a stored
 //!   entry without freshness is simply never served as a hit).
@@ -23,8 +26,10 @@ use std::time::SystemTime;
 
 /// Statuses that this private cache may store (RFC 9111 §3 simplified:
 /// heuristically cacheable final statuses, plus the explicitly cacheable
-/// ones we support).
-const CACHEABLE_STATUSES: &[u16] = &[200, 203, 204, 206, 300, 301, 308, 404, 405, 410, 414, 501];
+/// ones we support). `206` is deliberately absent: a partial body stored
+/// under the method+URL key would be served later as if it were the full
+/// representation, and this cache does no range merging.
+const CACHEABLE_STATUSES: &[u16] = &[200, 203, 204, 300, 301, 308, 404, 405, 410, 414, 501];
 
 /// A cache key: the request method (upper-cased for standard methods) plus
 /// the request URL. Both are part of RFC 9111's primary cache key.
@@ -174,6 +179,14 @@ pub fn apply_revalidation(
     response: &Response,
     received_at: SystemTime,
 ) -> RevalidationResult {
+    if response.status == 206 {
+        // A partial response must never replace the stored full response
+        // (no range merging): hand it to the caller, keep the entry intact.
+        return RevalidationResult {
+            response: response.clone(),
+            stored: Some(stored.clone()),
+        };
+    }
     if response.status == 304 && !etag_conflict(stored, response) {
         let mut headers = stored.headers.clone();
         for (name, value) in response.headers.iter() {
@@ -283,7 +296,8 @@ impl HttpCache {
     /// Re-storing an identical variant replaces it. A `Vary: *` response is
     /// stored for observability but can never be returned by
     /// [`HttpCache::get_variant`]. Returns `false` (and removes all variants
-    /// of `key`) when the response is not cacheable.
+    /// of `key`) when the response is not cacheable — except `206`, which
+    /// returns `false` while leaving any stored full response untouched.
     pub fn insert_variant(
         &mut self,
         key: CacheKey,
@@ -292,6 +306,11 @@ impl HttpCache {
         received_at: SystemTime,
     ) -> bool {
         let stored = StoredResponse::from_response(response, received_at);
+        if stored.status == 206 {
+            // Never store a partial body, and never let one evict a stored
+            // full response for the same key (206-poisoning guard).
+            return false;
+        }
         if !stored.is_cacheable() {
             self.entries.remove(&key);
             return false;
@@ -528,8 +547,8 @@ mod tests {
             let e = StoredResponse::from_response(&response(status, &[], b""), at(0));
             assert!(e.is_cacheable(), "status {status}");
         }
-        for status in [201u16, 302, 400, 500] {
-            let e = StoredResponse::from_response(&response(status, &[], b""), at(0));
+        for status in [201u16, 206, 302, 400, 500] {
+            let e = StoredResponse::from_response(&response(status, &[], b"part"), at(0));
             assert!(!e.is_cacheable(), "status {status}");
         }
         let e = StoredResponse::from_response(
@@ -703,6 +722,58 @@ mod tests {
             at(2),
         ));
         assert!(cache.get(&key).is_none());
+    }
+
+    #[test]
+    fn partial_206_is_never_stored_and_preserves_the_full_entry() {
+        let mut cache = HttpCache::new();
+        let key = CacheKey::new(&Method::Get, "https://example.test/blob");
+        // Empty cache: a 206 stores nothing.
+        assert!(!cache.insert(
+            key.clone(),
+            &response(206, &[("Content-Range", "bytes 0-3/8")], b"part"),
+            at(1),
+        ));
+        assert!(cache.get(&key).is_none());
+        // Full entry present: a later 206 neither replaces nor evicts it.
+        assert!(cache.insert(
+            key.clone(),
+            &response(200, &[("Cache-Control", "max-age=60")], b"fullbody"),
+            at(2),
+        ));
+        assert!(!cache.insert(
+            key.clone(),
+            &response(206, &[("Content-Range", "bytes 0-3/8")], b"part"),
+            at(3),
+        ));
+        let kept = cache.get(&key).expect("full entry survives a 206");
+        assert_eq!(kept.status, 200);
+        assert_eq!(kept.body, b"fullbody");
+    }
+
+    #[test]
+    fn revalidation_with_206_keeps_the_stored_full_response() {
+        let mut cache = HttpCache::new();
+        let key = CacheKey::new(&Method::Get, "https://example.test/blob2");
+        assert!(cache.insert(
+            key.clone(),
+            &response(200, &[("Cache-Control", "max-age=60")], b"fullbody"),
+            at(1),
+        ));
+        let result = cache
+            .revalidate(
+                &key,
+                &response(206, &[("Content-Range", "bytes 4-7/8")], b"body"),
+                at(2),
+            )
+            .expect("variant exists");
+        assert_eq!(result.response.status, 206);
+        assert_eq!(result.response.body, b"body");
+        let kept = cache
+            .get(&key)
+            .expect("full entry survives 206 revalidation");
+        assert_eq!(kept.status, 200);
+        assert_eq!(kept.body, b"fullbody");
     }
 
     #[test]

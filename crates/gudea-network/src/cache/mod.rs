@@ -22,7 +22,9 @@
 //!
 //! # Documented simplifications
 //!
-//! * No range/206 merging and no shared-cache *sharing* (this remains a
+//! * No range/206 merging: `206` responses are never stored (and never
+//!   evict a stored full response), and `FetchSession` ranged requests
+//!   bypass the cache entirely. No shared-cache *sharing* (this remains a
 //!   private cache by default; shared directives are opt-in data/policy).
 //! * No request-side `Cache-Control`; no stale-if-error with a measured
 //!   network-failure signal ([`freshness::Lookup::StaleAllowed`] only says a

@@ -40,6 +40,12 @@ for how measurements are produced.
   (relative hrefs resolved, non-navigable schemes ignored). No hover, drag,
   chrome/panel mouse input, form activation or JS click dispatch. 7 layout
   tests + browser/UI integration tests.
+- **Cache 206-poisoning fix**: `206 Partial Content` is removed from the
+  cacheable-status list and guarded in `insert`/`apply_revalidation` — a
+  partial body is never stored under the method+URL key and never evicts or
+  replaces a stored full response. `FetchSession` requests carrying
+  `Range`/`If-Range` bypass cache lookup and storage entirely. Deterministic
+  regression tests at store and session level. No range merging is claimed.
 - **Lint hygiene**: unused imports relocated into the test module that uses
   them; test-support `dead_code` and per-target `unused_crate_dependencies`
   warnings annotated with justification. No test behaviour changed.

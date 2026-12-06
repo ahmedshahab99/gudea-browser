@@ -192,6 +192,73 @@ fn load_cache_reports_corruption_and_skips_bad_records() {
 }
 
 #[test]
+fn ranged_fetch_bypasses_cache_lookup_and_never_poisons_it() {
+    let (transport, seen) = scripted(vec![
+        resp(200, &[("Cache-Control", "max-age=100")], b"fullbody"),
+        resp(
+            206,
+            &[
+                ("Content-Range", "bytes 0-3/8"),
+                ("Cache-Control", "max-age=100"),
+            ],
+            b"full",
+        ),
+    ]);
+    let mut session = FetchSession::with_now(at(1_000)).with_transport(transport);
+    session.set_mode(HttpsFirstMode::Disabled);
+    let url = "http://example.test/blob";
+
+    assert_eq!(session.fetch(url).unwrap().body, b"fullbody");
+    // Even with a fresh cache hit available, a Range request must go to the
+    // transport and return the partial response untouched.
+    let ranged = session
+        .fetch_with_headers(
+            url,
+            ResourceType::Document,
+            &[("Range".to_string(), "bytes=0-3".to_string())],
+        )
+        .unwrap();
+    assert_eq!(ranged.status, 206);
+    assert_eq!(ranged.body, b"full");
+    assert_eq!(count(&seen), 2, "range request must not be a cache hit");
+    assert_eq!(seen.lock().unwrap()[1].get("range"), Some("bytes=0-3"));
+    // The 206 poisoned nothing: the plain fetch is still the cached full body
+    // and needs no third transport call (scripted transport would error).
+    let again = session.fetch(url).unwrap();
+    assert_eq!(again.status, 200);
+    assert_eq!(again.body, b"fullbody");
+    assert_eq!(count(&seen), 2);
+}
+
+#[test]
+fn ranged_206_on_a_miss_is_not_stored_for_a_later_plain_fetch() {
+    let (transport, seen) = scripted(vec![
+        resp(206, &[("Content-Range", "bytes 0-3/8")], b"part"),
+        resp(200, &[("Cache-Control", "max-age=100")], b"fullbody"),
+    ]);
+    let mut session = FetchSession::with_now(at(1_000)).with_transport(transport);
+    session.set_mode(HttpsFirstMode::Disabled);
+    let url = "http://example.test/blob2";
+
+    let ranged = session
+        .fetch_with_headers(
+            url,
+            ResourceType::Document,
+            &[("range".to_string(), "bytes=0-3".to_string())],
+        )
+        .unwrap();
+    assert_eq!(ranged.status, 206);
+    assert_eq!(ranged.body, b"part");
+    assert!(session.cache().is_empty(), "206 must never enter the cache");
+    // A later plain fetch misses (nothing partial was stored), fetches the
+    // full body, and caches that.
+    assert_eq!(session.fetch(url).unwrap().body, b"fullbody");
+    assert_eq!(count(&seen), 2);
+    assert_eq!(session.fetch(url).unwrap().body, b"fullbody");
+    assert_eq!(count(&seen), 2, "full body should now be a cache hit");
+}
+
+#[test]
 fn persistence_preserves_vary_variants_across_sessions() {
     let mut original = HttpCache::new();
     let key = CacheKey::new(&Method::Get, "http://example.test/v");
