@@ -122,6 +122,7 @@ pub use forms::{
     inject_form_overlay, json_quote, FormControlMarkup, FormSubmission, FORM_OVERLAY_CSS,
 };
 pub use gudea_engine::Viewport;
+pub use gudea_layout::{hit_test, HitPath, LayoutResult};
 pub use images::{
     base64_decode, collect_images, load_image, resolve_src, Base64Error, ImageSourceError,
 };
@@ -134,7 +135,7 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use gudea_dom::Document;
+use gudea_dom::{Document, NodeId};
 use gudea_engine::style::StyleEngine;
 use gudea_javascript::JsError;
 use gudea_layout::{FixedWidthMeasurer, LayoutBox, StyleSource};
@@ -863,6 +864,47 @@ pub struct RenderedPage {
     /// Laid-out content extent, CSS px (rounded up).
     pub content_width: u32,
     pub content_height: u32,
+    /// Retained layout tree for hit-testing (mouse link activation in the
+    /// native UI). `None` only for pages constructed without layout.
+    pub layout: Option<LayoutResult>,
+    /// Anchor elements with a non-empty `href`, collected from the laid-out
+    /// (post-script) document in document order.
+    pub anchors: Vec<AnchorTarget>,
+}
+
+/// One clickable anchor found during layout: its DOM node and verbatim
+/// (trimmed) `href` attribute value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnchorTarget {
+    pub node: NodeId,
+    pub href: String,
+}
+
+/// Collect `<a href>` anchors from boxes of the laid-out tree.
+fn collect_anchors(doc: &Document, root: &LayoutBox) -> Vec<AnchorTarget> {
+    let mut out = Vec::new();
+    let mut stack: Vec<&LayoutBox> = vec![root];
+    while let Some(b) = stack.pop() {
+        if let Some(id) = b.node {
+            let is_anchor = doc
+                .tag_name(id)
+                .map(|t| t.eq_ignore_ascii_case("a"))
+                .unwrap_or(false);
+            if is_anchor {
+                if let Some(href) = doc.attribute(id, "href") {
+                    let href = href.trim();
+                    if !href.is_empty() {
+                        out.push(AnchorTarget {
+                            node: id,
+                            href: href.to_string(),
+                        });
+                    }
+                }
+            }
+        }
+        stack.extend(b.children.iter().rev());
+    }
+    out
 }
 
 /// Renders an HTML source string to an in-memory canvas — the full pipeline
@@ -1061,12 +1103,15 @@ fn render_document_in_viewport(
     let canvas: Canvas =
         render_to_canvas(&list, width as usize, image_height as usize, Some(WHITE));
 
+    let anchors = collect_anchors(&doc, &layout.root);
     Ok((
         RenderedPage {
             canvas,
             elements,
             content_width,
             content_height,
+            layout: Some(layout),
+            anchors,
         },
         script_errors,
     ))
@@ -1223,6 +1268,19 @@ mod tests {
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn rendered_page_retains_layout_and_anchors() {
+        let page = render_html_source(
+            "<html><body><a href=\"https://example.test/next\">go</a> \
+             <a>no href</a></body></html>",
+            800,
+        )
+        .expect("render should succeed");
+        assert!(page.layout.is_some());
+        assert_eq!(page.anchors.len(), 1);
+        assert_eq!(page.anchors[0].href, "https://example.test/next");
     }
 
     // --- existing CLI behaviors: args -> command dispatch ---

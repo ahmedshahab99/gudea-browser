@@ -83,6 +83,8 @@
 //! * Margin collapsing: adjacent siblings, parent/first-child,
 //!   parent/last-child (auto height, no padding/border separator), no
 //!   collapse when padding/border separates, zero-height collapsible boxes.
+//! * Hit-testing: [`hit_test`] maps a CSS-pixel point to the box chain under
+//!   it (reverse paint order, ancestor clips, fragment-rect inline hits).
 //! * Inline formatting: word wrapping at collapsed whitespace at a given
 //!   viewport width, `white-space: normal`/`pre`/`nowrap`, `text-align:
 //!   left`/`center`/`right`, line-height-driven multi-line heights (n lines
@@ -181,6 +183,7 @@
 
 pub mod constraints;
 pub mod geometry;
+pub mod hit;
 pub mod image;
 pub mod model;
 pub mod pagination;
@@ -197,6 +200,7 @@ mod tree;
 
 pub use constraints::{AlignContent, LayoutConstraints, LayoutExtras, LayoutJustifyContent};
 pub use geometry::Rect;
+pub use hit::{hit_test, HitPath};
 pub use image::{
     parse_length_attr, CachedImage, ImageBox, ImageCache, ImageHandle, ImageSize,
     BROKEN_IMAGE_SIZE, DEFAULT_IMAGE_CACHE_CAP,

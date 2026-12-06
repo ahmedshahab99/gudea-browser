@@ -68,6 +68,7 @@ mod constraints_tests;
 mod flex_tests;
 mod float_tests;
 mod grid_tests;
+mod hit_tests;
 mod image_tests;
 mod inline_tests;
 mod pagination_tests;

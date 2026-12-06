@@ -66,8 +66,10 @@
 //!
 //! ## Honest gaps (Planned, not implemented)
 //!
-//! * Mouse click targeting in the chrome, palette, DevTools and the panels
-//!   (keyboard only). Panels cannot edit, delete or redownload entries, do not
+//! * Mouse input in the chrome, palette, DevTools and the panels, hover,
+//!   form-widget activation and JS click-event dispatch (keyboard/page-link
+//!   clicks only: left-clicking page text follows the enclosing `<a href>`).
+//!   Panels cannot edit, delete or redownload entries, do not
 //!   open rows in new tabs, and have no filtering/search. Tab thumbnails and
 //!   per-tab history are not implemented. Form controls on the settings page
 //!   are displayed as data, not clickable DOM widgets. DevTools has no live
@@ -88,6 +90,7 @@ pub mod child;
 pub mod chrome;
 pub mod devtools_ui;
 pub mod download_io;
+pub mod hit;
 pub mod navigation;
 pub mod options;
 pub mod palette;
@@ -108,6 +111,7 @@ pub use chrome::{
     escape_html, omnibox_text, render_chrome, render_overlay, BrowserTabs, RenderedChrome, Tab,
 };
 pub use devtools_ui::{route_key, KeyRoute, OverlayFocus};
+pub use hit::{anchor_at, resolve_href, window_to_page};
 pub use navigation::{load_location, AddressInput, InputAction, InputKey};
 pub use options::{parse_args, parse_child_mode, usage, PageSource, UiOptions};
 pub use palette::{palette_html, Command, CommandPalette, PaletteAction, PaletteKey};

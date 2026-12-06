@@ -33,12 +33,20 @@ for how measurements are produced.
   `Range` request, and `gudea-ui::download_io` supplies the HTTP adapter plus a
   safe `.part` file sink that renames on commit (5 tests). No OS save dialog,
   UI buttons or virus scanning; reported totals are not yet stored on records.
+- **Mouse link clicking**: deterministic `gudea-layout::hit_test` over the box
+  tree (reverse paint order, ancestor clips, fragment-rect inline hits);
+  `RenderedPage` retains its layout and anchor list; the native window maps
+  physical clicks to page CSS pixels and follows the enclosing `<a href>`
+  (relative hrefs resolved, non-navigable schemes ignored). No hover, drag,
+  chrome/panel mouse input, form activation or JS click dispatch. 7 layout
+  tests + browser/UI integration tests.
 - **Lint hygiene**: unused imports relocated into the test module that uses
   them; test-support `dead_code` and per-target `unused_crate_dependencies`
   warnings annotated with justification. No test behaviour changed.
 
-Verification: pending final workspace run; no count is claimed until it is
-green.
+Verification: `cargo fmt --all -- --check` clean and the full
+`cargo test --workspace` run green after the mouse-link-clicking slice; no
+performance or compatibility count is claimed.
 
 ## Wave 16 (10 parallel squads)
 

@@ -19,7 +19,7 @@ use gudea_platform::supervisor::SupervisorOptions;
 use gudea_security::SiteIsolationPolicy;
 
 use winit::dpi::PhysicalSize;
-use winit::event::{ElementState, Event, KeyEvent, WindowEvent};
+use winit::event::{ElementState, Event, KeyEvent, MouseButton, WindowEvent};
 use winit::event_loop::{ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{Window, WindowBuilder};
@@ -236,6 +236,14 @@ pub fn run(options: UiOptions) -> Result<(), String> {
                             KeyRoute::OpenPanel(kind) => app.open_panel(kind),
                         }
                     }
+                    WindowEvent::CursorMoved { position, .. } => {
+                        app.cursor = Some((position.x, position.y));
+                    }
+                    WindowEvent::MouseInput {
+                        state: ElementState::Pressed,
+                        button: MouseButton::Left,
+                        ..
+                    } => app.handle_page_click(),
                     WindowEvent::RedrawRequested => app.draw(),
                     _ => {}
                 },
@@ -252,6 +260,8 @@ struct CachedPage {
     pixels: Vec<u8>,
     width: u32,
     height: u32,
+    layout: Option<gudea_browser::LayoutResult>,
+    anchors: Vec<gudea_browser::AnchorTarget>,
 }
 
 /// The GPU-side state owned by the event loop.
@@ -311,6 +321,8 @@ struct App {
     view: Option<wgpu::TextureView>,
     bind_group: Option<wgpu::BindGroup>,
     last_draw: Option<std::time::Instant>,
+    /// Last known physical cursor position (MouseInput carries none).
+    cursor: Option<(f64, f64)>,
 }
 
 impl App {
@@ -493,6 +505,7 @@ impl App {
             view: None,
             bind_group: None,
             last_draw: None,
+            cursor: None,
         };
         app.store_source(0, source_html)?;
         app.sync_chrome();
@@ -804,8 +817,53 @@ impl App {
             pixels: page.canvas.pixels().to_vec(),
             width,
             height,
+            layout: page.layout,
+            anchors: page.anchors,
         });
         Ok(())
+    }
+
+    /// Left-click on the page: follow the nearest enclosing anchor, if any.
+    /// Chrome, overlays and panels ignore mouse input (keyboard only), and
+    /// no JavaScript click event is dispatched.
+    fn handle_page_click(&mut self) {
+        if !matches!(self.overlay_focus(), OverlayFocus::Page) {
+            return;
+        }
+        let Some(cursor) = self.cursor else {
+            return;
+        };
+        let index = self.tabs.active_index();
+        let href = {
+            let Some(page) = self.pages[index].as_ref() else {
+                return;
+            };
+            let Some(layout) = page.layout.as_ref() else {
+                return;
+            };
+            let frame = (self.chrome.width, self.chrome.height + page.height);
+            let Some((x, y)) = crate::hit::window_to_page(
+                cursor,
+                (self.config.width, self.config.height),
+                frame,
+                self.chrome.height,
+            ) else {
+                return;
+            };
+            let Some(raw) = crate::hit::anchor_at(layout, &page.anchors, x, y) else {
+                return;
+            };
+            let base = source_label(&self.tabs.tab(index).source);
+            crate::hit::resolve_href(&base, &raw)
+        };
+        let Some(href) = href else {
+            return;
+        };
+        if let Err(error) = self.go_to_location(&href) {
+            eprintln!("gudea-window: link navigation to {href} failed: {error}");
+            return;
+        }
+        self.sync_chrome();
     }
 
     /// Remembers the unmodified source for `index` and renders it under the

@@ -43,7 +43,7 @@ measurement behind it; where a number would go and none exists, the note says
 | Tabs / Smart Memory | `gudea-tabs` | **Implemented and tested** (model) | Tab tree, workspaces, sessions, suspension policy, downloads tab model. 61 tests |
 | Security | `gudea-security` | **Implemented and tested** (data model) | Origin/site model, CSP, capabilities, site isolation, credential checks, process attestation. 91 tests. No OS enforcement |
 | Platform | `gudea-platform` | **Implemented and tested** | OS detection, capability probes, sandbox plans as data, process supervisor with typed IPC; native window has an opt-in process-backed navigation demo. 95 tests. No OS sandbox applied |
-| Native UI | `gudea-ui` | **Implemented but not fully tested** | winit/wgpu window, URL navigation, address bar/tabs, F3 reader, Ctrl+K palette, F12 DevTools, Ctrl+H/B/J data panels, settings JSON. 218 tests. No mouse targeting |
+| Native UI | `gudea-ui` | **Implemented but not fully tested** | winit/wgpu window, URL navigation, address bar/tabs, F3 reader, Ctrl+K palette, F12 DevTools, Ctrl+H/B/J data panels, settings JSON, left-click page-link targeting via layout hit-tests. 218 tests + hit tests. Chrome/panel mouse input, hover and JS click dispatch Planned |
 | CLI front end | `gudea-browser` | **Implemented and tested** | `gudea` parse/tokens/bench/render/run/eval/script/forms, privacy policy, images, visible form controls, viewport-aware rendering. 132 tests |
 | DevTools | `gudea-devtools` | **Implemented and tested** | DOM/style/layout/display-list inspectors, benchmark dashboards and an overlay model for the native window. 86 tests. No live protocol/mouse inspection |
 | Accessibility | `gudea-a11y` | **Implemented and tested** | DOM+layout → AX tree with ARIA roles/states/names, hidden pruning and bounds. 49 tests. No platform accessibility bindings |
@@ -188,7 +188,7 @@ agency, table modes, forms and SVG/MathML foreign content are implemented.
 | Feature | Crate | Status | Notes |
 | --- | --- | --- | --- |
 | CLI front end (`parse`/`tokens`/`bench`/`render`/`run`/`eval`/`script`/`forms`) | `gudea-browser` | **Implemented and tested** | 132 tests; full HTML → image pipeline, privacy policy, images, visible form controls, viewport-aware rendering |
-| Native window | `gudea-ui` | **Implemented but not fully tested** | winit window + wgpu presentation; URL navigation, address bar/tabs, F3 reader, Ctrl+K palette, F12 DevTools, Ctrl+H/B/J data panels, settings JSON (218 tests). No mouse targeting |
+| Native window | `gudea-ui` | **Implemented but not fully tested** | winit window + wgpu presentation; URL navigation, address bar/tabs, F3 reader, Ctrl+K palette, F12 DevTools, Ctrl+H/B/J data panels, settings JSON (218 tests). Left-click page DOM/link targeting implemented and tested (subset via `gudea-layout::hit_test`); keyboard chrome/overlays unchanged |
 | Vertical tabs | `gudea-ui` / `gudea-tabs` | **Planned** | |
 | Workspaces | `gudea-ui` / `gudea-tabs` | **Implemented and tested** (model) | Tab tree and workspaces in `gudea-tabs`; full UI integration in progress |
 | Command palette / Command Center | `gudea-ui` | **Partially implemented** | Ctrl+K palette shipped; broader Command Center Planned |
