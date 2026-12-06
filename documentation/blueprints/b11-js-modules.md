@@ -22,12 +22,11 @@ the network stack itself.
 
 ## 2. Current status
 
-**Planned.** Verified against the workspace: `crates/` contains
-`gudea-dom`, `gudea-html`, `gudea-css`, `gudea-browser`, `gudea-tests`,
-`gudea-engine`, `gudea-layout`, `gudea-network`; there is no
-`gudea-javascript` crate and no module-graph, linker, or module-map code
-anywhere in the tree ([status.md](../status.md) lists Modules as Planned).
-Nothing described here exists; no conformance figure is claimed.
+`gudea-javascript` exists, and the module runtime is **Implemented and
+tested**: live bindings, cycles, re-exports and namespace imports
+([status.md](../status.md), Wave 13). Module top-level `await` is implemented
+via `ModuleGraph::evaluate_async` / `eval_module_async` (Wave 17). Dynamic
+`import()` and `import.meta` remain Planned.
 
 ## 3. Proposed crate/module layout
 
@@ -121,9 +120,11 @@ are visible — no copying at link time.
 
 ## 8. Risks and open questions
 
-1. **Top-level await** complicates evaluation state (`EvaluatingAsync`,
-   cycle semantics); v0 may ship without TLA and treat `await` at top level
-   as an error — open question.
+1. **Top-level await** — **resolved**: module top-level `await` is implemented
+   via deterministic trace replay over the host-pumped microtask queue
+   (`ModuleGraph::evaluate_async`; sync `eval_module` rejects TLA graphs
+   pointing at `evaluate_async`; script TLA is rejected). Async-cycle and
+   dynamic-`import()` semantics remain open.
 2. **Host layering:** ECMA-262 leaves fetching to host hooks; keeping the
    module map in `gudea-webapi` while `gudea-javascript` owns records must
    not leak `gudea-network` types downward (rule 5).
@@ -140,13 +141,13 @@ are visible — no copying at link time.
 
 | # | Deliverable | Status |
 | --- | --- | --- |
-| M1 | Module-goal parse: import/export AST nodes, early errors | Planned |
-| M2 | `SourceTextModuleRecord`, `ResolveExport`/`GetExportedNames`, static graphs without cycles | Planned |
-| M3 | Linking: `ModuleEnv` live-binding cells; cycles and star exports | Planned |
-| M4 | Evaluation order (post-order DFS), TDZ failures, `Failed` caching | Planned |
-| M5 | Host hooks: module map + fetch integration, `<script type="module">` end to end | Planned |
-| M6 | Dynamic `import()`, `import.meta`; first-working-version gate with test262 raw counts | Planned |
+| M1 | Module-goal parse: import/export AST nodes, early errors | **Implemented and tested** |
+| M2 | `SourceTextModuleRecord`, `ResolveExport`/`GetExportedNames`, static graphs without cycles | **Implemented and tested** |
+| M3 | Linking: `ModuleEnv` live-binding cells; cycles and star exports | **Implemented and tested** |
+| M4 | Evaluation order (post-order DFS), TDZ failures, `Failed` caching | **Implemented and tested** |
+| M5 | Host hooks: module map + fetch integration, `<script type="module">` end to end | **Planned** |
+| M6 | Dynamic `import()`, `import.meta`; first-working-version gate with test262 raw counts | Dynamic `import()`/`import.meta` **Planned** |
 
 ---
 
-Status: Planned
+Status: Partially implemented (modules subset; dynamic `import()` Planned)

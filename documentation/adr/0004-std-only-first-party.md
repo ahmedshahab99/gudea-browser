@@ -1,7 +1,10 @@
 # ADR 0004: Std-only first-party code — no third-party dependencies in early milestones
 
-- **Status:** Accepted (current milestone builds with zero third-party
-  dependencies — verified against `Cargo.lock`)
+- **Status:** Accepted **as amended** by the §2 adoptions recorded in
+  [dependencies.md](../dependencies.md) (TLS, image, compression, crypto
+  including `pbkdf2`, font stack, `winit`/`wgpu`). The first-party-semantics
+  rule (Decision 2) is retained; the original zero-dependency milestone claim
+  is superseded.
 - **Date:** 2026
 - **Deciders:** GUDEA Browser engineering team
 
@@ -17,9 +20,11 @@ time, some domains — TLS, cryptography — must **not** be hand-written.
 
 ## Decision
 
-1. **For this milestone, all first-party browser functionality is Rust and
-   std-only:** the workspace has zero third-party dependencies (verified:
-   `Cargo.lock` contains only the four workspace members).
+1. **All first-party browser functionality is Rust.** *(Original text also
+   claimed std-only/zero third-party dependencies for that milestone;
+   superseded by the §2 adoptions in dependencies.md.)* Browser semantics
+   remain first-party; approved infrastructure crates are listed in
+   dependencies.md §2.
 2. **Browser semantics are always first-party:** HTML/DOM/CSS parsing, layout,
    rendering policy, and JS semantics are implemented in this workspace. The
    deny list in [dependencies.md](../dependencies.md) §4 forbids any
@@ -30,9 +35,13 @@ time, some domains — TLS, cryptography — must **not** be hand-written.
    `cargo-audit` pass: TLS (`rustls`-class), cryptography (RustCrypto/`ring`),
    compression (`flate2`/`brotli`), image decoding (`image`), GPU/platform
    (`wgpu`/`winit`/`raw-window-handle`), font parsing/shaping (`read-fonts`/
-   `skrifa`/`rustybuzz` — to be decided in its own ADR), async runtime (std
-   threads + own executor vs `tokio` — to be decided), serialization
-   (`serde`-class, for infrastructure data only).
+   `skrifa`/`rustybuzz` — **Option A adopted**, see dependencies.md §2 font
+   record; no separate font ADR exists), async runtime (std threads + own
+   executor vs `tokio` — still to be decided; no direct async-runtime
+   dependency adopted), serialization (`serde`-class, for infrastructure
+   data only — not adopted; no direct `serde` dependency today). TLS,
+   cryptography, compression, image and GPU/platform categories above are
+   adopted per dependencies.md §2.
 4. **Every dependency use is documented** in
    [dependencies.md](../dependencies.md); an undocumented dependency is a
    review failure.
@@ -40,10 +49,13 @@ time, some domains — TLS, cryptography — must **not** be hand-written.
 ## Consequences
 
 - The core engine is auditable line-by-line today; the `unsafe` count in
-  first-party code is **0** (grep-verified), and the std-only rule keeps it
-  that way longer.
-- Faster compile times and no transitive supply chain in the hot path during
-  the riskiest design phase.
+  first-party code is **0** (grep-verified). This first-party claim is
+  separate from approved third-party infrastructure, which may contain its
+  own `unsafe` internally.
+- A transitive supply chain exists for the approved infrastructure crates in
+  `gudea-network`, `gudea-renderer`, `gudea-font`, `gudea-storage`,
+  `gudea-sync` and `gudea-ui`; it does not enter the first-party semantic
+  crates (parsing, DOM, layout, JS), which remain path-dependency only.
 - Some infrastructure (TLS, images, GPU) will eventually be adopted; the
   policy makes that a deliberate, documented act rather than drift.
 - Hand-writing too much is explicitly *not* required where safety argues

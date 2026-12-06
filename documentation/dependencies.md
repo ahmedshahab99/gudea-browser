@@ -1,8 +1,8 @@
 # Dependency Policy
 
 Status of this document: policy for the whole project. Current milestone
-status: **Implemented and tested** as a policy (the workspace builds and tests
-with zero third-party dependencies — verified against `Cargo.lock`).
+status: **Implemented and tested** as a policy (every third-party dependency
+in `Cargo.lock` is listed in §2 below with its role and justification).
 
 Related documents: [ADR 0004](adr/0004-std-only-first-party.md),
 [security.md](security.md), [architecture.md](architecture.md),
@@ -12,9 +12,10 @@ Related documents: [ADR 0004](adr/0004-std-only-first-party.md),
 
 ## 1. Policy summary
 
-1. **First-party browser functionality is Rust and, for this milestone,
-   std-only.** Browser semantics — parsing, DOM, CSS, layout, rendering
-   policy, JS semantics — are implemented in this workspace, not imported.
+1. **First-party browser functionality is Rust.** Browser semantics —
+   parsing, DOM, CSS, layout, rendering policy, JS semantics — are
+   implemented in this workspace, not imported. Engine crates use the
+   standard library plus only the approved infrastructure crates in §2.
 2. **Infrastructure dependencies are allowed only from the approved list in
    §3**, each with a written justification, only when the milestone genuinely
    needs them.
@@ -28,17 +29,20 @@ Related documents: [ADR 0004](adr/0004-std-only-first-party.md),
 
 ## 2. Current dependencies (this milestone)
 
-The **engine crates remain std-only**: all web-content semantics (HTML, CSS,
-layout, rendering policy, JS, networking messaging, privacy, storage) are
-first-party code. The optional native UI adopts two approved infrastructure
-crates from §3. Nothing from the absolute deny list (§4) is present.
+Browser **semantics** (HTML, CSS, layout, rendering policy, JS, networking
+messaging, privacy) are first-party code. Approved infrastructure crates are
+adopted only in the crates below. Nothing from the absolute deny list (§4)
+is present.
 
 | Crate | Third-party dependencies | Verification |
 | --- | --- | --- |
-| all engine crates (`gudea-dom`, `-html`, `-css`, `-engine`, `-layout`, `-renderer`, `-javascript`, `-network`, `-privacy`, `-storage`, `-tabs`, `-security`, `-tests`, `-browser`, `-benchmarks`) | none — first-party path deps only | `Cargo.toml` + `Cargo.lock` |
+| `gudea-dom`, `-html`, `-css`, `-engine`, `-layout`, `-javascript`, `-privacy`, `-tabs`, `-security`, `-platform`, `-a11y`, `-downloads`, `-extensions`, `-devtools`, `-webapi`, `-tests`, `-browser`, `benchmarks` | none — first-party path deps only | `Cargo.toml` + `Cargo.lock` |
 | `gudea-ui` | `winit 0.29.15`, `wgpu 0.19.4` (see below) | `Cargo.toml` + `Cargo.lock` + audits |
 | `gudea-network` | `rustls 0.23.46`, `webpki-roots 0.26.11` (see below) | `Cargo.toml` + `Cargo.lock` + audits |
-| `gudea-renderer` | `image 0.25.10` (see below) | `Cargo.toml` + `Cargo.lock` + audits |
+| `gudea-renderer` | `image 0.25.10`, `flate2 1.1.11`, `wgpu 0.19.4` (see below) | `Cargo.toml` + `Cargo.lock` + audits |
+| `gudea-font` | `read-fonts 0.47.0`, `skrifa 0.50.0`, `rustybuzz 0.20.1` (see below) | `Cargo.toml` + `Cargo.lock` + audits |
+| `gudea-storage` | `chacha20poly1305 0.11.0`, `sha2 0.10.9` (see below) | `Cargo.toml` + `Cargo.lock` + audits |
+| `gudea-sync` | `chacha20poly1305 0.11.0`, `sha2 0.10.9`, `pbkdf2 0.12.2` (see below) | `Cargo.toml` + `Cargo.lock` + audits |
 
 ### Adoption record: native UI infrastructure
 
@@ -69,12 +73,13 @@ colour-management or gamma-correct blending is claimed.
 | Crate | Version | Role / justification |
 | --- | --- | --- |
 | `flate2 1.1.11` | pure-Rust `rust_backend` only | PNG zlib/DEFLATE compression; the original hand-written stored-DEFLATE writer remains as a fallback and is still tested |
-| `chacha20poly1305 0.11.0` | `alloc` only, `getrandom` OFF | Authenticated encryption for the credential store; key and nonce are supplied by the caller (no hidden RNG) |
-| `sha2 0.10.9` | `std` | AAD derivation binding origin+username to each encrypted credential |
+| `chacha20poly1305 0.11.0` | `alloc` only, `getrandom` OFF | Authenticated encryption for the credential store and encrypted sync transport; key and nonce are supplied by the caller (no hidden RNG) |
+| `sha2 0.10.9` | `std` | AAD derivation binding origin+username to each encrypted credential, and sync record AAD |
+| `pbkdf2 0.12.2` | `default-features` off; `hmac`, `sha2` | Passphrase → key derivation for `gudea-sync` encrypted transport |
 
-None of these are browser engines or web-content parsers. `gudea-sync` uses no
-crypto dependency: its `Encryptor` is a trait with an explicitly insecure
-plaintext test implementation, and no data leaves the process.
+None of these are browser engines or web-content parsers. `gudea-sync` uses
+`chacha20poly1305`/`sha2` (same minimal features as storage) plus `pbkdf2`;
+it has no key exchange, server authentication or network I/O.
 
 ### Adoption record: font parsing and shaping
 
@@ -100,11 +105,12 @@ plus rustls' `ClientConnection` over `TcpStream`; certificate validation is
 delegated to rustls/webpki. No claim is made about HSTS, revocation,
 certificate pinning, or proxy support — all remain Planned.
 
-Audit result for this milestone: `cargo audit` — 0 vulnerabilities, 2
+Audit result for this milestone: `cargo audit` — 0 vulnerabilities, 3
 allowed *unmaintained* warnings; `cargo deny check` — **advisories ok, bans
-ok, licenses ok, sources ok** (two documented unmaintained exceptions in
+ok, licenses ok, sources ok** (three documented unmaintained exceptions in
 `deny.toml`: `paste` via wgpu's macOS-only backend, `ttf-parser` via winit's
-Wayland decorations). Both tools were run locally on the committed lockfile.
+Wayland decorations, `rustybuzz`). Both tools were run locally on the
+committed lockfile.
 Workspace metadata: edition 2021, `rust-version = "1.88"`, license MIT.
 
 Wave 17 added **no dependency**: module top-level `await`, the content-script
@@ -116,17 +122,18 @@ binding still require a new §3 row and an ADR before adoption.
 
 These are permitted (and only these categories), each requiring the listed
 justification and an audit pass before adoption. "First-party alternative"
-notes what GUDEA would have to write itself otherwise. Nothing in this section
-is a dependency today — all are **Planned** approvals.
+notes what GUDEA would have to write itself otherwise. Rows marked **Adopted**
+are already dependencies today (see §2); the rest remain **Planned**
+approvals with no crates adopted yet.
 
 | Category | Candidate crates | Justification | First-party alternative | Notes |
 | --- | --- | --- | --- | --- |
-| TLS | `rustls` (with `webpki-roots`/`rustls-platform-verifier`) | TLS is a security-critical protocol; hand-rolling TLS is an unacceptable risk. `rustls` is a memory-safe, audited implementation | Writing a TLS 1.3 stack — rejected as security risk | Mandatory justification whenever it lands: certificate validation behavior is documented in [security.md](security.md) |
-| Cryptography | RustCrypto crates (`sha2`, `aes-gcm`, `chacha20poly1305`, `hkdf`, `x25519-dalek`) and/or `ring` | Hashing, AEAD, and key exchange for HTTP/3, cookies, sync, updates must be standard, reviewed primitives | Writing cryptography — rejected outright | Prefer pure-Rust, `#![forbid(unsafe_code)]`-style crates where performance allows |
-| Compression | `flate2` (gzip/deflate), `brotli` | Content-Encoding is required for HTTP compatibility | Writing DEFLATE/Brotli decoders | Decoding at least; encoders only where HTTP requests need them |
-| Image decoding | `image` (PNG, JPEG, GIF, WebP; AVIF via feature-gated codecs) | Decoders are large, fiddly, and a classic vulnerability source; audited decoders with fuzz history beat home-grown ones | Writing image decoders for every format | Decode only; all pixel work stays first-party |
-| GPU / platform integration | `wgpu` (Vulkan/D3D12/Metal/GL), `winit` (windows/events), `raw-window-handle` | Portable GPU and windowing across OSes is pure infrastructure; the engine's rendering model stays first-party | OS-specific FFI for three platforms | `wgpu` pulls a sizable tree — justified only when Phase 4 starts; audit its tree then |
-| Font parsing / shaping | Option A: `read-fonts` + `skrifa` (parsing/rasterization) + `rustybuzz` (OpenType shaping). Option B: self-written parser + shaper | Shaping (GSUB/GPOS) for complex scripts is years of work; Rust-native options exist with permissive licenses | Writing a full OpenType shaper | Decision deferred and to be recorded as an ADR before Phase 3 text work; evaluate on real scripts (Arabic, Devanagari, CJK) before choosing |
+| TLS (**Adopted**) | `rustls` (with `webpki-roots`/`rustls-platform-verifier`) | TLS is a security-critical protocol; hand-rolling TLS is an unacceptable risk. `rustls` is a memory-safe, audited implementation | Writing a TLS 1.3 stack — rejected as security risk | Mandatory justification whenever it lands: certificate validation behavior is documented in [security.md](security.md) |
+| Cryptography (**Partially adopted**: `sha2`, `chacha20poly1305`, `pbkdf2`; `aes-gcm`/`hkdf`/`x25519-dalek`/`ring` Planned) | RustCrypto crates (`sha2`, `aes-gcm`, `chacha20poly1305`, `hkdf`, `x25519-dalek`) and/or `ring` | Hashing, AEAD, and key exchange for HTTP/3, cookies, sync, updates must be standard, reviewed primitives | Writing cryptography — rejected outright | Prefer pure-Rust, `#![forbid(unsafe_code)]`-style crates where performance allows |
+| Compression (**Adopted**: `flate2`; `brotli` Planned) | `flate2` (gzip/deflate), `brotli` | Content-Encoding is required for HTTP compatibility | Writing DEFLATE/Brotli decoders | Decoding at least; encoders only where HTTP requests need them |
+| Image decoding (**Adopted**) | `image` (PNG, JPEG, GIF, WebP; AVIF via feature-gated codecs) | Decoders are large, fiddly, and a classic vulnerability source; audited decoders with fuzz history beat home-grown ones | Writing image decoders for every format | Decode only; all pixel work stays first-party |
+| GPU / platform integration (**Adopted**) | `wgpu` (Vulkan/D3D12/Metal/GL), `winit` (windows/events), `raw-window-handle` | Portable GPU and windowing across OSes is pure infrastructure; the engine's rendering model stays first-party | OS-specific FFI for three platforms | Adopted for `gudea-renderer` (opt-in GPU backend) and `gudea-ui`; audited per §2 |
+| Font parsing / shaping (**Adopted: Option A**) | Option A: `read-fonts` + `skrifa` (parsing/rasterization) + `rustybuzz` (OpenType shaping). Option B: self-written parser + shaper | Shaping (GSUB/GPOS) for complex scripts is years of work; Rust-native options exist with permissive licenses | Writing a full OpenType shaper | Option A adopted (see §2 font record); Option B rejected |
 | Async runtime | Option A: `std` threads + a small first-party executor/channels. Option B: `tokio` | The network service needs concurrency, not necessarily a full runtime | First-party executor over `std::thread` + channels | Lean toward Option A to keep the graph small and the semantics auditable; revisit when HTTP/2 multiplexing lands; whichever is chosen, record the decision here and in an ADR |
 | Serialization | `serde` + a format crate (`serde_json`, `serde_cbor`) for config, session, and IPC schemas | Robust, well-tested (de)serialization for persistence and IPC | Hand-rolled parsers for config/session formats | Only for infrastructure data (config, sessions, IPC), never for web-content parsing (HTML/CSS/JS stay first-party) |
 
@@ -156,7 +163,7 @@ transitively:
   engine core). Note: the policy intent is that the *engine* is original; a
   decision to use or not use a third-party JS *library* in non-engine tooling
   is separate and would need its own ADR. The browser's JS engine is
-  `gudea-javascript`, first-party (**Planned**).
+  `gudea-javascript`, first-party (**Partially implemented**).
 - Any crate whose purpose is embedding HTML rendering (e.g. `html5ever` is
   likewise out: HTML parsing is first-party `gudea-html`).
 
@@ -182,8 +189,8 @@ the rule is enforced by review and by `cargo-deny` license/source checks.
 
 | Question | Answer |
 | --- | --- |
-| Third-party dependencies today | `winit` + `wgpu` for the optional native UI only; all engine crates std-only (verified via `Cargo.lock`) |
-| First-party code policy | Rust; engine crates std-only; zero `unsafe` in first-party code (measured count in `crates/`: **0**) |
+| Third-party dependencies today | `winit`/`wgpu` (ui + renderer GPU), `rustls`/`webpki-roots` (network), `image`/`flate2` (renderer), font stack (font), RustCrypto (storage/sync) — see §2; all other crates first-party only |
+| First-party code policy | Rust; browser semantics first-party; zero `unsafe` in first-party code (measured count in `crates/`: **0**) |
 | Allowed future deps | Approved infrastructure categories in §3 only |
 | Forbidden deps | Anything embedding/bridging an existing browser engine (§4) |
 | Audit tooling | `cargo-deny`, `cargo-audit` |

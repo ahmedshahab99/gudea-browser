@@ -19,36 +19,40 @@ Related documents: [feasibility-report.md](feasibility-report.md),
 
 | Crate | Responsibility | Status |
 | --- | --- | --- |
-| `gudea-dom` | Arena DOM, mutation, attributes, events, HTML serialization | **Implemented and tested** (39 tests) |
-| `gudea-html` | WHATWG tokenizer + tree builder (full entity table, adoption agency, active formatting elements); `parse()`, `tokenize()`, `parse_traced()` | **Partially implemented** (92 tests; no foreign content/foster parenting/templates/`in select`) |
-| `gudea-css` | CSS Syntax subset, rules/declarations, selectors, specificity, `@media`, serialization | **Partially implemented** (66 tests) |
-| `gudea-engine` | Style integration: matching, cascade, computed values, media evaluation, custom properties, flexbox properties | **Implemented and tested** (85 tests) |
-| `gudea-layout` | Box tree, block/inline layout, positioning, flexbox subset | **Partially implemented** (58 tests; no floats/grid/fragmentation) |
-| `gudea-renderer` | Display lists, software rasterizer, bitmap font placeholder, PPM/PNG output | **Partially implemented** (36 tests) |
-| `gudea-javascript` | ES tokenizer/parser/AST, bytecode interpreter, builtins; host-binding API for embedded APIs | **Partially implemented** (158 tests; no GC/modules runtime/JIT) |
-| `gudea-webapi` | JS ↔ DOM bindings: `document`, element accessors, `console`, deterministic timers, events | **Implemented and tested** (subset; 49 tests) |
-| `gudea-network` | HTTP/1.1 messaging, cookies, connections, RFC 9111 cache, HTTPS-first policy, rustls-based `fetch_url` | **Partially implemented** (107 tests) |
-| `gudea-privacy` | Privacy Shield rule engine, request classifier, element hiding (`##`), fingerprinting hints | **Partially implemented** (109 tests) |
-| `gudea-storage` | Crash-safe KV, history, bookmarks, downloads, versioned envelopes | **Implemented and tested** (25 tests) |
-| `gudea-tabs` | Tab tree, workspaces, session persistence, Smart Memory suspension model | **Implemented and tested** (51 tests) |
-| `gudea-security` | Origin/site model, CSP parser + decisions, IPC capability tokens (data only) | **Implemented and tested** (43 tests; no OS sandboxing) |
-| `gudea-ui` | Native winit window; wgpu presentation of the engine canvas; keyboard URL entry | **Implemented but not fully tested** (24 tests) |
-| `gudea-browser` | CLI `gudea` (`parse`, `tokens`, `bench`, `render`, `run`, `eval`); shared `render_html_source` | **Implemented and tested** (25 tests) |
-| `gudea-tests` | Cross-crate tests + runtime conformance harness over `conformance/scenarios/` | **Implemented and tested** |
-| `benchmarks` | `gudea-bench`: eight live-measured engine stages, text/JSON reports | **Implemented and tested** (25 tests) |
+| `gudea-dom` | Arena DOM, mutation, attributes, events, HTML serialization | **Implemented and tested** (129 tests) |
+| `gudea-html` | WHATWG tokenizer + tree builder (full entity table, adoption agency, active formatting elements, SVG/MathML foreign content); `parse()`, `tokenize()`, `parse_traced()` | **Implemented and tested** (documented subset; 198 tests; frameset/templates/fragments Planned) |
+| `gudea-css` | CSS Syntax subset, rules/declarations, selectors, specificity, `@media`, serialization | **Implemented and tested** (subset; 215 tests) |
+| `gudea-engine` | Style integration: matching, cascade, computed values, media evaluation, custom properties | **Implemented and tested** (256 tests) |
+| `gudea-font` | System font discovery, selection, shaping, glyph masks | **Implemented but not fully tested** (15 tests + 2 ignored) |
+| `gudea-layout` | Box tree, block/inline/flex/grid/float/table layout, pagination subset | **Implemented and tested** (core; 257 tests) |
+| `gudea-renderer` | Display lists, software rasterizer, opt-in wGPU backend, PPM/PNG output, image decoding | **Implemented and tested** (180 tests) |
+| `gudea-javascript` | ES tokenizer/parser/AST, bytecode interpreter, builtins, modules, async/await, top-level await | **Partially implemented** (460 tests; JIT Planned) |
+| `gudea-webapi` | JS ↔ DOM bindings: `document`, element accessors, `console`, deterministic timers, events, Workers, MessagePorts | **Implemented and tested** (subset; 349 tests) |
+| `gudea-network` | HTTP/1.1 + HTTP/2 messaging, cookies, connections, RFC 9111 cache, HTTPS-first policy, rustls-based fetch | **Partially implemented** (499 tests; HTTP/3 Planned) |
+| `gudea-privacy` | Privacy Shield rule engine, request classifier, element hiding, fingerprinting hints | **Partially implemented** (161 tests) |
+| `gudea-storage` | Crash-safe KV, history, bookmarks, downloads, credential store, versioned envelopes | **Implemented and tested** (131 tests) |
+| `gudea-downloads` | Download state machine, byte-range resume, safe filenames, transfer driver | **Partially implemented** (55 tests + 5 `gudea-ui` adapter tests) |
+| `gudea-tabs` | Tab tree, workspaces, session persistence, Smart Memory suspension model | **Implemented and tested** (model; 61 tests) |
+| `gudea-security` | Origin/site model, CSP parser + decisions, IPC capability tokens, attestation (data model) | **Implemented and tested** (91 tests; no OS sandbox applied) |
+| `gudea-platform` | OS detection, capability probes, sandbox plans as data, process supervisor + typed IPC | **Implemented and tested** (95 tests; no OS sandbox applied) |
+| `gudea-ui` | Native winit window; wgpu presentation of the engine canvas; address bar/tabs, reader, palette, DevTools, panels | **Implemented but not fully tested** (218 tests; no mouse targeting) |
+| `gudea-browser` | CLI `gudea` (`parse`, `tokens`, `bench`, `render`, `run`, `eval`, `script`, `forms`); shared render pipeline | **Implemented and tested** (132 tests) |
+| `gudea-devtools` | DOM/style/layout/display-list inspectors, benchmark dashboards | **Implemented and tested** (86 tests) |
+| `gudea-a11y` | DOM + layout → accessibility tree with ARIA roles/states/names | **Implemented and tested** (49 tests; no platform bindings) |
+| `gudea-extensions` | Manifest, permissions, host matching, audited content-script execution, separate globals | **Implemented and tested** (data model; 119 tests) |
+| `gudea-sync` | Change journal, LWW reconciliation, encrypted transport (ChaCha20-Poly1305 + PBKDF2) | **Implemented and tested** (99 tests; no network I/O) |
+| `gudea-tests` | Cross-crate tests + runtime conformance harness over `conformance/scenarios/` | **Implemented and tested** (302 tests) |
+| `benchmarks` | `gudea-bench`: 16 live-measured engine stages, text/JSON reports | **Implemented and tested** (51 tests) |
 
-### 1.2 Planned crates (not yet created)
+### 1.2 Planned subsystems (no crate is Planned-only)
 
-| Crate | Responsibility | Status |
-| --- | --- | --- |
-| `gudea-downloads` / `gudea-extensions` / `gudea-sync` / `gudea-devtools` | Browser features | **Planned** |
-| `gudea-platform` | OS integration: fonts, accessibility, sandbox primitives | **Planned** |
-
-Planned subsystems inside existing crates: WebSocket/Workers/Fetch-API/Canvas in
-`gudea-webapi`, HTTP/2 and HTTP/3 in `gudea-network`, GC/modules/JIT in
-`gudea-javascript`, floats/grid/fragmentation in `gudea-layout`, real fonts and
-GPU compositing in `gudea-renderer`, OS sandboxing and site isolation in
-`gudea-security`.
+No workspace crate is Planned-only; every crate above exists. Remaining
+Planned subsystems inside existing crates: Canvas and dynamic `import()` in
+`gudea-webapi`/`gudea-javascript`, JIT, HTTP/3 in `gudea-network`,
+frameset/templates/fragment parsing in `gudea-html`, advanced grid and
+UAX #14 line breaking in `gudea-layout`, OS sandbox enforcement and site
+isolation enforcement in `gudea-security`/`gudea-platform`, and platform
+accessibility bindings in `gudea-a11y`.
 
 ### 1.3 Dependency-direction rules
 
@@ -71,10 +75,10 @@ These rules are enforced by review (see [ADR 0001](adr/0001-workspace-layout.md)
 6. **Cross-subsystem coupling goes through the integration layer**
    (`gudea-engine`) or explicit data contracts (tokens, display lists), never
    through ad-hoc reverse dependencies.
-7. **Engine crates are std-only.** Approved infrastructure crates
-   (`winit`/`wgpu` for presentation, `rustls`/`webpki-roots` for TLS) are used
-   only in the application/network shell and follow
-   [dependencies.md](dependencies.md); no browser engine is ever embedded.
+7. **Browser semantics are first-party.** Approved infrastructure crates
+   (`winit`/`wgpu`, `rustls`/`webpki-roots`, `image`/`flate2`, the font stack,
+   RustCrypto) are used only in the crates listed in
+   [dependencies.md](dependencies.md) §2; no browser engine is ever embedded.
 
 ## 2. Data flow
 
