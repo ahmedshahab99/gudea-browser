@@ -14,6 +14,8 @@
 //!   plus the [`freshness::Lookup`] decision table.
 //! * [`vary`] — `Vary` field-list parsing and variant-key selection (`*`
 //!   responses are never reused).
+//! * [`range`] — single-range parsing and `206` synthesis by slicing a
+//!   fresh, complete stored `200` (network `206`s are never stored).
 //! * [`store`] — stored responses, ETag/`Last-Modified` validators,
 //!   conditional request headers, 304 revalidation and [`store::HttpCache`],
 //!   including `Vary` variants.
@@ -22,10 +24,12 @@
 //!
 //! # Documented simplifications
 //!
-//! * No range/206 merging: `206` responses are never stored (and never
-//!   evict a stored full response), and `FetchSession` ranged requests
-//!   bypass the cache entirely. No shared-cache *sharing* (this remains a
-//!   private cache by default; shared directives are opt-in data/policy).
+//! * No range *merging* into a stored `200`: network `206` responses are
+//!   never stored (and never evict a stored full response). A single-range
+//!   request may instead be answered by slicing a fresh stored `200` (see
+//!   [`range`]); multi-range, malformed and `If-Range` requests bypass the
+//!   cache entirely. No shared-cache *sharing* (this remains a private
+//!   cache by default; shared directives are opt-in data/policy).
 //! * No request-side `Cache-Control`; no stale-if-error with a measured
 //!   network-failure signal ([`freshness::Lookup::StaleAllowed`] only says a
 //!   stale copy *may* be served).
@@ -38,6 +42,7 @@
 pub mod directives;
 pub mod freshness;
 pub mod persistence;
+pub mod range;
 pub mod store;
 pub mod vary;
 
@@ -52,6 +57,9 @@ pub use freshness::{
 pub use persistence::{
     decode, encode, CacheStore, CacheStoreError, FileCacheStore, LoadedCache, MemoryCacheStore,
     PersistedEntry, CACHE_FORMAT_MAGIC, CACHE_FORMAT_VERSION,
+};
+pub use range::{
+    parse_content_range, parse_range, slice_stored_response, ContentRange, RangeParse, RangeSpec,
 };
 pub use store::{
     apply_conditional_headers, apply_revalidation, conditional_headers, validators_from_headers,

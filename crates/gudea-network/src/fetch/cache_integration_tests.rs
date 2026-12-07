@@ -192,25 +192,18 @@ fn load_cache_reports_corruption_and_skips_bad_records() {
 }
 
 #[test]
-fn ranged_fetch_bypasses_cache_lookup_and_never_poisons_it() {
+fn ranged_fetch_is_synthesized_from_fresh_cache_and_never_poisons_it() {
     let (transport, seen) = scripted(vec![
         resp(200, &[("Cache-Control", "max-age=100")], b"fullbody"),
-        resp(
-            206,
-            &[
-                ("Content-Range", "bytes 0-3/8"),
-                ("Cache-Control", "max-age=100"),
-            ],
-            b"full",
-        ),
+        resp(416, &[], b""),
     ]);
     let mut session = FetchSession::with_now(at(1_000)).with_transport(transport);
     session.set_mode(HttpsFirstMode::Disabled);
     let url = "http://example.test/blob";
 
     assert_eq!(session.fetch(url).unwrap().body, b"fullbody");
-    // Even with a fresh cache hit available, a Range request must go to the
-    // transport and return the partial response untouched.
+    // A single range against the fresh full entry is synthesized locally:
+    // no transport call, correct slice and Content-Range.
     let ranged = session
         .fetch_with_headers(
             url,
@@ -220,10 +213,23 @@ fn ranged_fetch_bypasses_cache_lookup_and_never_poisons_it() {
         .unwrap();
     assert_eq!(ranged.status, 206);
     assert_eq!(ranged.body, b"full");
-    assert_eq!(count(&seen), 2, "range request must not be a cache hit");
-    assert_eq!(seen.lock().unwrap()[1].get("range"), Some("bytes=0-3"));
-    // The 206 poisoned nothing: the plain fetch is still the cached full body
-    // and needs no third transport call (scripted transport would error).
+    assert!(ranged
+        .headers
+        .iter()
+        .any(|(n, v)| n.eq_ignore_ascii_case("content-range") && v == "bytes 0-3/8"));
+    assert_eq!(count(&seen), 1, "synthesis must not hit the transport");
+    // An unsatisfiable range falls through to the network (416), and that
+    // ranged response is not stored.
+    let out_of_range = session
+        .fetch_with_headers(
+            url,
+            ResourceType::Document,
+            &[("Range".to_string(), "bytes=100-200".to_string())],
+        )
+        .unwrap();
+    assert_eq!(out_of_range.status, 416);
+    assert_eq!(count(&seen), 2);
+    // The full entry survived both ranged requests.
     let again = session.fetch(url).unwrap();
     assert_eq!(again.status, 200);
     assert_eq!(again.body, b"fullbody");

@@ -43,9 +43,11 @@ for how measurements are produced.
 - **Cache 206-poisoning fix**: `206 Partial Content` is removed from the
   cacheable-status list and guarded in `insert`/`apply_revalidation` — a
   partial body is never stored under the method+URL key and never evicts or
-  replaces a stored full response. `FetchSession` requests carrying
-  `Range`/`If-Range` bypass cache lookup and storage entirely. Deterministic
-  regression tests at store and session level. No range merging is claimed.
+  replaces a stored full response. A single-range request may be synthesized
+  by slicing a fresh stored `200` (`cache::range`); multi-range, malformed
+  and `If-Range` requests bypass lookup and no ranged network response is
+  stored. Deterministic regression tests at store and session level. No
+  range merging is claimed.
 - **Lint hygiene**: unused imports relocated into the test module that uses
   them; test-support `dead_code` and per-target `unused_crate_dependencies`
   warnings annotated with justification. No test behaviour changed.

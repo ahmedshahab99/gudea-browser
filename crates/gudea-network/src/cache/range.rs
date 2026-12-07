@@ -54,13 +54,12 @@ pub fn parse_range(headers: &Headers) -> RangeParse {
         return RangeParse::Absent;
     };
     let value = value.trim();
-    let Some(rest) = value
-        .strip_prefix("bytes=")
-        .or_else(|| value.strip_prefix("Bytes="))
-        .or_else(|| value.strip_prefix("BYTES="))
-    else {
+    let Some((unit, rest)) = value.split_once('=') else {
         return RangeParse::Unsupported;
     };
+    if !unit.trim().eq_ignore_ascii_case("bytes") {
+        return RangeParse::Unsupported;
+    }
     if rest.contains(',') {
         return RangeParse::Unsupported;
     }
@@ -75,10 +74,7 @@ pub fn parse_range(headers: &Headers) -> RangeParse {
             _ => RangeParse::Unsupported,
         },
         (false, true) => match parse_u64(left) {
-            Some(start) => RangeParse::Single(RangeSpec::From {
-                start,
-                end: None,
-            }),
+            Some(start) => RangeParse::Single(RangeSpec::From { start, end: None }),
             None => RangeParse::Unsupported,
         },
         (false, false) => match (parse_u64(left), parse_u64(right)) {
@@ -95,9 +91,14 @@ pub fn parse_range(headers: &Headers) -> RangeParse {
 /// The `bytes */total` form (used with `416`) returns `None`.
 pub fn parse_content_range(headers: &Headers) -> Option<ContentRange> {
     let value = headers.get("content-range")?.trim();
+    // The wire form is `bytes start-end/total` (space, not '=').
     let rest = value
-        .strip_prefix("bytes=")
-        .or_else(|| value.strip_prefix("Bytes="))?;
+        .strip_prefix("bytes")
+        .or_else(|| value.strip_prefix("Bytes"))
+        .or_else(|| value.strip_prefix("BYTES"))?
+        .trim_start()
+        .trim_start_matches('=')
+        .trim_start();
     let (range, total) = rest.split_once('/')?;
     let (start, end) = range.split_once('-')?;
     Some(ContentRange {
@@ -213,7 +214,13 @@ mod tests {
     #[test]
     fn resolves_bounds_with_clamping() {
         assert_eq!(
-            resolve(&RangeSpec::From { start: 5, end: None }, 8),
+            resolve(
+                &RangeSpec::From {
+                    start: 5,
+                    end: None
+                },
+                8
+            ),
             Some((5, 7))
         );
         assert_eq!(
@@ -229,7 +236,13 @@ mod tests {
         assert_eq!(resolve(&RangeSpec::Suffix { len: 3 }, 8), Some((5, 7)));
         assert_eq!(resolve(&RangeSpec::Suffix { len: 99 }, 8), Some((0, 7)));
         assert_eq!(
-            resolve(&RangeSpec::From { start: 8, end: None }, 8),
+            resolve(
+                &RangeSpec::From {
+                    start: 8,
+                    end: None
+                },
+                8
+            ),
             None
         );
     }
@@ -273,10 +286,7 @@ mod tests {
         .unwrap();
         assert_eq!(sliced.status, 206);
         assert_eq!(sliced.body, b"cde");
-        assert_eq!(
-            sliced.headers.get("content-range"),
-            Some("bytes 2-4/8")
-        );
+        assert_eq!(sliced.headers.get("content-range"), Some("bytes 2-4/8"));
         assert_eq!(sliced.headers.get("content-length"), Some("3"));
         assert_eq!(sliced.headers.get("etag"), Some("\"x\""));
     }

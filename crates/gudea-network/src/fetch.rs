@@ -79,8 +79,8 @@ use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, StreamOwned};
 
 use crate::cache::{
-    apply_conditional_headers, lookup, CacheKey, CacheStore, CacheStoreError, HttpCache, Lookup,
-    StoredResponse,
+    apply_conditional_headers, lookup, parse_range, slice_stored_response, CacheKey, CacheStore,
+    CacheStoreError, HttpCache, Lookup, RangeParse, StoredResponse,
 };
 use crate::connection::{self, ConnectionError};
 use crate::cookies::CookieJar;
@@ -1062,9 +1062,10 @@ impl FetchSession {
     /// Like [`FetchSession::fetch_with_type`], but adds caller-supplied headers
     /// (for example a `Range` for a resumable download) to every request hop.
     /// Ranged responses are returned as-is; callers must validate status and
-    /// `Content-Range` themselves. Requests carrying `Range`/`If-Range`
-    /// bypass the cache entirely — no lookup (a stored full `200` must not
-    /// answer a range request) and no storage (a partial `206` body must
+    /// `Content-Range` themselves. A single well-formed range may be
+    /// synthesized by slicing a fresh stored full `200`; multi-range,
+    /// malformed and `If-Range` requests bypass the cache lookup, and no
+    /// ranged network response is ever stored (a partial `206` body must
     /// never be stored under the plain URL key and poison later full
     /// fetches). Other extra headers still participate in `Vary` selection.
     pub fn fetch_with_headers(
@@ -1107,86 +1108,122 @@ impl FetchSession {
             if let Some(cookie) = self.cookie_header_for(&parsed, now) {
                 request.headers.insert("Cookie", cookie);
             }
-            // Range requests bypass the cache on both sides: a stored full
-            // response must not answer them, and their partial (`206`)
-            // responses must never be stored under the plain URL key.
-            let bypass_cache = extra_headers.iter().any(|(name, _)| {
-                name.eq_ignore_ascii_case("range") || name.eq_ignore_ascii_case("if-range")
-            });
-            let decision = if bypass_cache {
+            // Range handling (no range merging): a single well-formed
+            // range may be synthesized from a fresh stored full `200`;
+            // multi-range/malformed/`If-Range` requests bypass the lookup,
+            // and no ranged network response is ever stored (a partial
+            // `206` body must not poison the plain URL key).
+            let has_if_range = request.headers.get("if-range").is_some();
+            let range_parse = parse_range(&request.headers);
+            let single_range = if has_if_range {
+                None
+            } else if let RangeParse::Single(spec) = range_parse {
+                Some(spec)
+            } else {
+                None
+            };
+            let lookup_bypass = has_if_range || matches!(range_parse, RangeParse::Unsupported);
+            let storage_bypass = has_if_range || !matches!(range_parse, RangeParse::Absent);
+            let stored_entry = if lookup_bypass {
+                None
+            } else {
+                self.cache.get_variant(&key, &request.headers)
+            };
+            let mut decision = if lookup_bypass {
                 Lookup::Miss
             } else {
-                lookup(self.cache.get_variant(&key, &request.headers), now)
+                lookup(stored_entry, now)
             };
-
-            let response = match decision {
-                Lookup::Hit => {
-                    let stored = self
-                        .cache
-                        .get_variant(&key, &request.headers)
-                        .expect("a cache hit always has a stored entry");
-                    stored_to_response(stored)
+            let synthesized = match (decision, single_range, stored_entry) {
+                (Lookup::Hit, Some(spec), Some(stored)) if stored.status == 200 => {
+                    slice_stored_response(stored, &spec)
                 }
-                Lookup::Miss | Lookup::Revalidate | Lookup::StaleAllowed => {
-                    if decision != Lookup::Miss {
-                        if let Some(stored) = self.cache.get_variant(&key, &request.headers) {
-                            apply_conditional_headers(&mut request, &stored.validators());
-                        }
+                _ => None,
+            };
+            if single_range.is_some()
+                && synthesized.is_none()
+                && decision == Lookup::Hit
+                && stored_entry.map(|s| s.status) == Some(200)
+            {
+                // A stored `200` that cannot satisfy the range (out of
+                // bounds) must not be served whole: ask the network.
+                decision = Lookup::Miss;
+            }
+
+            let response = if let Some(synthesized) = synthesized {
+                synthesized
+            } else {
+                match decision {
+                    Lookup::Hit => {
+                        let stored = self
+                            .cache
+                            .get_variant(&key, &request.headers)
+                            .expect("a cache hit always has a stored entry");
+                        stored_to_response(stored)
                     }
+                    Lookup::Miss | Lookup::Revalidate | Lookup::StaleAllowed => {
+                        if decision != Lookup::Miss {
+                            if let Some(stored) = self.cache.get_variant(&key, &request.headers) {
+                                apply_conditional_headers(&mut request, &stored.validators());
+                            }
+                        }
 
-                    let network = match self.send(&parsed, &request) {
-                        Ok(response) => response,
-                        Err(error)
-                            if upgraded
-                                && !fallback_used
-                                && original.scheme == "http"
-                                && is_connect_failure(&error) =>
-                        {
-                            match fallback_url(url, self.mode) {
-                                Some(fallback) => {
-                                    fallback_used = true;
-                                    current = fallback;
-                                    continue;
+                        let network = match self.send(&parsed, &request) {
+                            Ok(response) => response,
+                            Err(error)
+                                if upgraded
+                                    && !fallback_used
+                                    && original.scheme == "http"
+                                    && is_connect_failure(&error) =>
+                            {
+                                match fallback_url(url, self.mode) {
+                                    Some(fallback) => {
+                                        fallback_used = true;
+                                        current = fallback;
+                                        continue;
+                                    }
+                                    None => return Err(error),
                                 }
-                                None => return Err(error),
                             }
-                        }
-                        Err(error) => return Err(error),
-                    };
+                            Err(error) => return Err(error),
+                        };
 
-                    self.store_cookies(&parsed, &network, now);
-                    match decision {
-                        Lookup::Miss => {
-                            if !bypass_cache {
-                                self.cache.insert_variant(
-                                    key.clone(),
-                                    &network,
-                                    &request.headers,
-                                    now,
-                                );
-                            }
-                            network
-                        }
-                        _ => match self.cache.revalidate_variant(
-                            &key,
-                            &request.headers,
-                            &network,
-                            now,
-                        ) {
-                            Some(result) => result.response,
-                            None => {
-                                // Defensive: the entry vanished between lookup
-                                // and revalidation. Treat this as a plain miss
-                                // instead of dropping the response.
-                                self.cache.insert_variant(
-                                    key.clone(),
-                                    &network,
-                                    &request.headers,
-                                    now,
-                                );
+                        self.store_cookies(&parsed, &network, now);
+                        match decision {
+                            Lookup::Miss => {
+                                if !storage_bypass {
+                                    self.cache.insert_variant(
+                                        key.clone(),
+                                        &network,
+                                        &request.headers,
+                                        now,
+                                    );
+                                }
                                 network
                             }
-                        },
+                            _ => match self.cache.revalidate_variant(
+                                &key,
+                                &request.headers,
+                                &network,
+                                now,
+                            ) {
+                                Some(result) => result.response,
+                                None => {
+                                    // Defensive: the entry vanished between lookup
+                                    // and revalidation. Treat this as a plain miss
+                                    // instead of dropping the response.
+                                    if !storage_bypass {
+                                        self.cache.insert_variant(
+                                            key.clone(),
+                                            &network,
+                                            &request.headers,
+                                            now,
+                                        );
+                                    }
+                                    network
+                                }
+                            },
+                        }
                     }
                 }
             };
