@@ -106,7 +106,7 @@ The `gudea` CLI drives exactly this pipeline: `tokens` prints the token
 stream, `parse` prints the serialized tree, and `bench` times `parse()` with
 real measurements on the running machine.
 
-### 2.2 Planned full data flow (later phases)
+### 2.2 End-to-end data flow (implemented across the workspace)
 
 ```text
 network bytes ─► gudea-network (HTTP, TLS, cache) ─► HTML bytes ─► tokenizer ─► tree builder ─► DOM ─┐
@@ -121,57 +121,61 @@ JS source ─► gudea-javascript ◄──gudea-webapi──► DOM/Web APIs �
                                                                           screen (via gudea-platform)
 ```
 
-- **Network → HTML:** `gudea-network` fetches bytes (HTTP/1.1 → HTTP/2 →
-  HTTP/3; TLS via audited infrastructure). Decoded text feeds the tokenizer.
-  **Planned.**
+- **Network → HTML:** `gudea-network` fetches bytes (HTTP/1.1 and an HTTP/2
+  subset; TLS via audited rustls). Decoded text feeds the tokenizer.
+  **Partially implemented** (HTTP/3 Planned).
 - **CSS → layout:** parsed stylesheets feed the cascade and computed-style
   machinery in `gudea-engine`; computed styles attach to the box tree that
-  `gudea-layout` builds from the DOM. **Planned.**
+  `gudea-layout` builds from the DOM. **Implemented and tested** (documented
+  subsets).
 - **JS ↔ DOM/Web APIs:** `gudea-javascript` executes scripts;
-  `gudea-webapi` binds DOM nodes, Fetch/XHR, timers, storage, and Canvas to
-  the JS realm. **Planned.**
-- **Layout → screen:** layout emits display lists; `gudea-renderer` turns them
-  into draw commands and composites via GPU back ends through
-  `gudea-platform`. **Planned.**
+  `gudea-webapi` binds DOM nodes, Fetch subset, timers, storage, Workers and
+  MessagePorts to the JS global. Canvas is Planned. **Partially implemented.**
+- **Layout → screen:** layout emits display lists; `gudea-renderer` turns
+  them into draw commands (software raster by default, opt-in wGPU) and
+  `gudea-ui` presents them in a native winit window. **Implemented and
+  tested** for the documented subset.
 - **Privacy Shield:** `gudea-privacy` intercepts request policy (blocklists,
-  HTTPS-first, fingerprinting defense) at the `gudea-network` boundary.
-  **Planned.**
-- **Storage:** `gudea-storage` owns cookies cache, profile data, and secure
-  storage; consulted by `gudea-network` and `gudea-webapi`. **Planned.**
+  HTTPS-first, fingerprinting defense hints) at the `gudea-network` boundary
+  and in element hiding. **Partially implemented.**
+- **Storage:** `gudea-storage` owns cache persistence, profile data (history,
+  bookmarks, downloads) and encrypted credentials; consulted by
+  `gudea-network` and `gudea-webapi`. **Implemented and tested.**
 - **Tabs/UI:** `gudea-tabs`/`gudea-ui` orchestrate sessions and present the
-  browser process surface. **Planned.**
+  browser surface. **Partially implemented** (keyboard-first UI, page link
+  clicks; no OS sandbox).
 
 ## 3. Diagrams
 
-### 3.1 Mermaid — engine crate dependency direction (current + planned)
+### 3.1 Mermaid — engine crate dependency direction
 
 ```mermaid
 graph TD
     subgraph app [Application layer]
-        UI[gudea-ui — native UI, Planned]
-        BR[gudea-browser — CLI, Implemented but not fully tested]
-        TABS[gudea-tabs / downloads / extensions / sync / devtools, Planned]
+        UI[gudea-ui — native UI, Implemented but not fully tested]
+        BR[gudea-browser — CLI, Implemented and tested]
+        TABS[gudea-tabs / downloads / extensions / sync / devtools, Implemented subsets]
     end
 
     subgraph integration [Integration layer]
-        ENG[gudea-engine — style/integration, Planned]
-        WAPI[gudea-webapi — Web API bindings, Planned]
+        ENG[gudea-engine — style/integration, Implemented and tested]
+        WAPI[gudea-webapi — Web API bindings, Implemented subset]
     end
 
     subgraph engine [Engine layer]
-        LAY[gudea-layout, Planned]
-        REN[gudea-renderer, Planned]
-        JS[gudea-javascript, Planned]
-        NET[gudea-network, Planned]
-        PRIV[gudea-privacy, Planned]
-        SEC[gudea-security, Planned]
-        STOR[gudea-storage, Planned]
-        PLAT[gudea-platform, Planned]
+        LAY[gudea-layout, Implemented core]
+        REN[gudea-renderer, Implemented and tested]
+        JS[gudea-javascript, Partially implemented]
+        NET[gudea-network, Partially implemented]
+        PRIV[gudea-privacy, Partially implemented]
+        SEC[gudea-security, Data model]
+        STOR[gudea-storage, Implemented and tested]
+        PLAT[gudea-platform, Implemented data model]
     end
 
-    subgraph core [Core parsing, today]
-        CSS[gudea-css — Partially implemented]
-        HTML[gudea-html — Partially implemented]
+    subgraph core [Core parsing]
+        CSS[gudea-css — Implemented subset]
+        HTML[gudea-html — Implemented subset]
         DOM[gudea-dom — Implemented and tested]
     end
 
@@ -201,86 +205,89 @@ nothing.
 
 ```text
         ┌──────────────────────────── application ────────────────────────────┐
-        │   gudea-ui (Planned)      gudea-browser (Impl. not fully tested)    │
-        │   gudea-tabs / downloads / extensions / sync / devtools (Planned)   │
+        │   gudea-ui (Impl. not fully tested)   gudea-browser (Impl. tested)  │
+        │   gudea-tabs / downloads / extensions / sync / devtools (subsets)   │
         └───────────────┬──────────────────────────────┬──────────────────────┘
                         │                              │
                         ▼                              ▼
         ┌───────────────────────────┐        ┌──────────────────────────────┐
-        │ gudea-engine  (Planned)   │        │                              │
+        │ gudea-engine (Impl+tested)│        │                              │
         │  style / integration      │        │                              │
         └───────┬───────────┬───────┘        │                              │
                 │           │                │                              │
                 ▼           ▼                ▼                              │
         ┌────────────┐ ┌──────────┐   ┌──────────────┐                      │
         │ gudea-css  │ │ gudea-   │   │ gudea-html   │                      │
-        │ (Partial)  │ │ webapi   │   │ (Partial)    │                      │
-        └────────────┘ │ (Planned)│   └──────┬───────┘                      │
+        │ (subset)   │ │ webapi   │   │ (subset)     │                      │
+        └────────────┘ │ (subset) │   └──────┬───────┘                      │
                        └────┬─────┘          │                              │
                             │                │                              │
                             ▼                ▼                              │
-                       ┌─────────┐      ┌──────────┐   gudea-layout (P)     │
-                       │ gudea-  │      │ gudea-   │   gudea-renderer (P)   │
-                       │ javascr │      │ dom      │   gudea-network (P)    │
-                       │ (P)     │      │ (Impl.   │   gudea-security (P)   │
-                       └─────────┘      │ & tested)│   gudea-privacy (P)    │
-                                        └──────────┘   gudea-storage (P)    │
-                                                       gudea-platform (P)   │
+                       ┌─────────┐      ┌──────────┐   gudea-layout (core)  │
+                       │ gudea-  │      │ gudea-   │   gudea-renderer (ok)  │
+                       │ javascr │      │ dom      │   gudea-network (part) │
+                       │ (partial│      │ (Impl.   │   gudea-security (data)│
+                       └─────────┘      │ & tested)│   gudea-privacy (part) │
+                                        └──────────┘   gudea-storage (ok)   │
+                                                       gudea-platform (data)│
                                                                             ▼
 ```
 
-### 3.3 Mermaid — planned pipeline data flow
+### 3.3 Mermaid — pipeline data flow
 
 ```mermaid
 flowchart LR
-    NET[gudea-network<br/>HTTP/TLS/DNS/cookies/cache<br/>Planned] --> BYTES[HTML bytes]
-    BYTES --> TOK[gudea-html tokenizer<br/>Partially implemented]
-    TOK --> TB[tree builder<br/>Partially implemented]
+    NET[gudea-network<br/>HTTP/1.1+2/TLS/DNS/cookies/cache<br/>Partially implemented] --> BYTES[HTML bytes]
+    BYTES --> TOK[gudea-html tokenizer<br/>Implemented subset]
+    TOK --> TB[tree builder<br/>Implemented subset]
     TB --> DOM[(gudea-dom<br/>Implemented and tested)]
-    CSSB[CSS bytes] --> CSSP[gudea-css parser<br/>Partially implemented]
+    CSSB[CSS bytes] --> CSSP[gudea-css parser<br/>Implemented subset]
     CSSP --> SS[stylesheet]
-    SS --> CASC[cascade / computed style<br/>gudea-engine — Planned]
+    SS --> CASC[cascade / computed style<br/>gudea-engine — Implemented]
     DOM --> CASC
-    CASC --> LAY[gudea-layout<br/>Planned]
+    CASC --> LAY[gudea-layout<br/>Implemented core]
     LAY --> DL[display list]
-    DL --> REN[gudea-renderer<br/>Planned]
-    REN --> SCREEN[screen via gudea-platform<br/>Planned]
-    JS[gudea-javascript<br/>Planned] <--> WAPI[gudea-webapi<br/>Planned]
+    DL --> REN[gudea-renderer<br/>Implemented and tested]
+    REN --> SCREEN[screen via gudea-ui<br/>Implemented subset]
+    JS[gudea-javascript<br/>Partially implemented] <--> WAPI[gudea-webapi<br/>Implemented subset]
     WAPI <--> DOM
-    PRIV[gudea-privacy / Privacy Shield<br/>Planned] -.-> NET
+    PRIV[gudea-privacy / Privacy Shield<br/>Partially implemented] -.-> NET
 ```
 
-### 3.4 ASCII fallback — planned pipeline data flow
+### 3.4 ASCII fallback — pipeline data flow
 
 ```text
- network bytes ─► [gudea-network: HTTP/TLS/DNS/cookies/cache]   (Planned)
+ network bytes ─► [gudea-network: HTTP/1.1+2/TLS/DNS/cookies/cache]  (Partially impl.)
         │
         ▼
- HTML bytes ─► [tokenizer] ─► [tree builder] ─► [(gudea-dom arena)]  (Partially impl. / Impl. and tested)
+ HTML bytes ─► [tokenizer] ─► [tree builder] ─► [(gudea-dom arena)]  (Subset / Impl. and tested)
                                                        │
- CSS bytes ─► [gudea-css parse] ─► [stylesheet]        │           (Partially impl.)
+ CSS bytes ─► [gudea-css parse] ─► [stylesheet]        │           (Subset)
                                      │                │
                                      ▼                ▼
-                          [cascade / computed style ─ gudea-engine]  (Planned)
+                          [cascade / computed style ─ gudea-engine]  (Impl. and tested)
                                      │
                                      ▼
-                          [gudea-layout : box tree + formatting]     (Planned)
+                          [gudea-layout : box tree + formatting]     (Implemented core)
                                      │
                                      ▼  display list
-                          [gudea-renderer : raster / GPU composite]  (Planned)
+                          [gudea-renderer : raster / GPU composite]  (Impl. and tested)
                                      │
                                      ▼
-                          [gudea-platform : window / surface]        (Planned)
+                          [gudea-ui : window / surface]              (Subset)
 
- [gudea-javascript] ◄──► [gudea-webapi] ◄──► DOM / Fetch / timers / storage   (Planned)
- [gudea-privacy : Privacy Shield] ──► request policy at the network boundary  (Planned)
+ [gudea-javascript] ◄──► [gudea-webapi] ◄──► DOM / Fetch / timers / storage   (Subsets)
+ [gudea-privacy : Privacy Shield] ──► request policy at the network boundary  (Partially implemented)
 ```
 
-## 4. Planned multi-process model
+## 4. Multi-process model
 
-**Planned.** No multi-process code exists today; the current milestone is a
-single-process CLI. The target architecture follows the proven principle that
-web content must not run in the same trust domain as the browser itself:
+**Partially implemented (data model + demonstration).** `gudea-platform` has a
+process supervisor with typed length-prefixed IPC and capability attestation,
+and `gudea-ui` has an opt-in process-backed navigation demonstration. **No OS
+sandbox is applied** and the default is still single-process; the target
+architecture follows the principle that web content must not run in the same
+trust domain as the browser itself:
 
 | Process | Contents | Trust level |
 | --- | --- | --- |
@@ -301,14 +308,17 @@ Design points:
 - **No direct filesystem or GPU driver access from content processes.** Files
   go through the browser process (downloads, storage); GPU work goes through
   the GPU process.
-- **Planned status:** the multi-process split is a Phase 8 deliverable
-  ([roadmap.md](roadmap.md)); until it lands, the engine runs in-process and
-  the sandbox claims in [security.md](security.md) remain *Planned*.
+- **Planned status:** OS-level enforcement of the multi-process split is a
+  Phase 8 deliverable ([roadmap.md](roadmap.md)). The typed IPC and
+  capability-attestation data model plus an opt-in demonstration exist; no
+  child is sandboxed, and the sandbox claims in [security.md](security.md)
+  remain *Planned*.
 
 ## 5. Threading model
 
-**Planned** (current milestone: single-threaded CLI; `gudea-dom` is plain
-`&mut`/`&` data with no internal locking — see [ADR 0002](adr/0002-arena-dom.md)).
+**Partially implemented** (engine crates are single-threaded; `gudea-dom` is
+plain `&mut`/`&` data with no internal locking, and web workers are threadless
+and host-pumped — see [ADR 0002](adr/0002-arena-dom.md)).
 
 Planned rules per process:
 

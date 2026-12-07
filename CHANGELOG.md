@@ -48,6 +48,11 @@ for how measurements are produced.
   and `If-Range` requests bypass lookup and no ranged network response is
   stored. Deterministic regression tests at store and session level. No
   range merging is claimed.
+- **CSS media range syntax**: `(width >= 700px)`, `(600px <= width)` and
+  double-bound forms parse into a typed `MediaRangeFeature` (canonical
+  serialization, AST fixed point) and evaluate in `gudea-engine` for
+  `width`/`height`/`resolution`. No `or` conditions, `calc()` values or
+  discrete-feature ranges.
 - **Lint hygiene**: unused imports relocated into the test module that uses
   them; test-support `dead_code` and per-target `unused_crate_dependencies`
   warnings annotated with justification. No test behaviour changed.

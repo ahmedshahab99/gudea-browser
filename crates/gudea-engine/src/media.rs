@@ -21,6 +21,10 @@
 //!   as the ratio itself; `dpi` is divided by 96. Other units are invalid
 //!   and evaluate to `false`. This "plain-px" acceptance is a documented
 //!   GUDEA simplification, not full `<resolution>` semantics.
+//! - Range syntax `(width >= 700px)`, `(600px <= width)` and double-bound
+//!   forms compare the same viewport values (`width`, `height`) or the
+//!   device pixel ratio (`resolution`). Any other feature name evaluates to
+//!   `false`.
 //! - An empty query list matches (CSS treats an empty `@media` prelude as
 //!   `all`). A query with no type and no condition matches too.
 //! - Boolean-context features such as `(color)` or `(hover)` evaluate to
@@ -32,13 +36,14 @@
 //! # Non-goals
 //!
 //! No `@supports`, no container queries, no `or`/`not` *conditions*, no
-//! range syntax, no `calc()`, no full Media Queries L4 feature set, no
+//! `calc()`, no full Media Queries L4 feature set, no
 //! `resolution` unit table beyond the four above, and no reactive
 //! re-evaluation on viewport resize (the caller supplies the viewport for
 //! each `compute()` call).
 
 use gudea_css::media::{
-    MediaCondition, MediaFeature, MediaModifier, MediaQuery, MediaQueryList, MediaType, MediaValue,
+    MediaComparison, MediaCondition, MediaFeature, MediaModifier, MediaQuery, MediaQueryList,
+    MediaRangeFeature, MediaType, MediaValue,
 };
 
 /// Viewport context supplied by the caller for media-query evaluation.
@@ -92,8 +97,43 @@ pub fn matches_query(query: &MediaQuery, vp: Viewport) -> bool {
 pub fn matches_condition(cond: &MediaCondition, vp: Viewport) -> bool {
     match cond {
         MediaCondition::Feature(f) => matches_feature(f, vp),
+        MediaCondition::Range(r) => matches_range_feature(r, vp),
         MediaCondition::And(a, b) => matches_condition(a, vp) && matches_condition(b, vp),
     }
+}
+
+/// Whether a range feature matches. Both bounds must hold when present.
+pub fn matches_range_feature(range: &MediaRangeFeature, vp: Viewport) -> bool {
+    let actual = match range.name.to_ascii_lowercase().as_str() {
+        "width" => vp.width,
+        "height" => vp.height,
+        "resolution" => vp.device_pixel_ratio,
+        _ => return false,
+    };
+    let bound = |value: &MediaValue| match range.name.to_ascii_lowercase().as_str() {
+        "resolution" => resolution(value),
+        _ => px(value),
+    };
+    let holds = |op: MediaComparison, a: f32, b: f32| match op {
+        MediaComparison::Lt => a < b,
+        MediaComparison::Le => a <= b,
+        MediaComparison::Gt => a > b,
+        MediaComparison::Ge => a >= b,
+    };
+    if let Some((value, op)) = &range.left {
+        // `400px <= width`: the value is the left operand.
+        match bound(value) {
+            Some(v) if holds(*op, v, actual) => {}
+            _ => return false,
+        }
+    }
+    if let Some((op, value)) = &range.right {
+        match bound(value) {
+            Some(v) if holds(*op, actual, v) => {}
+            _ => return false,
+        }
+    }
+    range.left.is_some() || range.right.is_some()
 }
 
 /// Whether one media feature matches this viewport.
@@ -213,5 +253,44 @@ mod tests {
                 ..self
             }
         }
+    }
+
+    #[test]
+    fn range_syntax_boundaries() {
+        let vp = Viewport {
+            width: 700.0,
+            height: 500.0,
+            device_pixel_ratio: 2.0,
+        };
+        assert!(matches("(width >= 700px)", vp));
+        assert!(matches("(width >= 699px)", vp));
+        assert!(!matches("(width >= 701px)", vp));
+        assert!(!matches("(width > 700px)", vp));
+        assert!(matches("(width <= 700px)", vp));
+        assert!(!matches("(width < 700px)", vp));
+        // value-first forms are the mirror image
+        assert!(matches("(700px <= width)", vp));
+        assert!(!matches("(701px <= width)", vp));
+        assert!(matches("(700px >= width)", vp));
+        assert!(!matches("(699px >= width)", vp));
+        // double bounds: inside, endpoints, outside
+        assert!(matches("(400px <= width <= 800px)", vp));
+        assert!(matches("(700px <= width <= 700px)", vp));
+        assert!(!matches("(701px <= width <= 800px)", vp));
+        assert!(!matches("(400px <= width <= 699px)", vp));
+        assert!(matches("(800px >= width >= 400px)", vp));
+        // height and resolution use the same table
+        assert!(matches("(height >= 500px)", vp));
+        assert!(matches("(resolution >= 2dppx)", vp));
+        assert!(!matches("(resolution > 2dppx)", vp));
+        // unknown feature or unit never matches
+        assert!(!matches("(orientation >= 1px)", vp));
+        assert!(!matches("(width >= 60rem)", vp));
+        // composes with `and` and `not`
+        assert!(matches(
+            "screen and (width >= 700px) and (height <= 500px)",
+            vp
+        ));
+        assert!(!matches("not (width >= 700px)", vp));
     }
 }

@@ -13,8 +13,11 @@
 //! query-list   = query ( ',' query )*
 //! query        = [ 'not' | 'only' ] [ media-type ] [ 'and' condition ]*
 //! media-type   = 'all' | 'screen' | 'print' | <ident>
-//! condition    = feature
+//! condition    = feature | range
 //! feature      = '(' <ident> [ ':' value ] ')'
+//! range        = '(' <ident> cmp value [ cmp value ] ')'
+//!              | '(' value cmp <ident> [ cmp value ] ')'
+//! cmp          = '<' | '<=' | '>' | '>='          (adjacent, no space after < or >)
 //! value        = <dimension> | <number> | <percentage> | <ident>
 //! ```
 //!
@@ -34,9 +37,10 @@
 //!
 //! No `@supports` here (see [`crate::supports`]), no container queries,
 //! no `or`/`not` *conditions* (only the
-//! legacy `not`/`only` query modifiers), no `layer`, no range syntax
-//! (`(width > 100px)`), no `calc()`, no full CSS Media Queries Level 4/5
-//! feature set.
+//! legacy `not`/`only` query modifiers), no `layer`, no `calc()`, no full
+//! CSS Media Queries Level 4/5 feature set. Range syntax supports only the
+//! simple single- or double-bound forms above (no `or`, no parentheses in
+//! the value).
 
 use crate::token::{serialize_ident, SpannedToken, Token};
 
@@ -94,7 +98,40 @@ pub enum MediaType {
 #[derive(Debug, Clone, PartialEq)]
 pub enum MediaCondition {
     Feature(MediaFeature),
+    Range(MediaRangeFeature),
     And(Box<MediaCondition>, Box<MediaCondition>),
+}
+
+/// A range comparison operator: `<`, `<=`, `>` or `>=`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaComparison {
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+impl MediaComparison {
+    /// Canonical CSS spelling.
+    pub fn to_css(self) -> &'static str {
+        match self {
+            MediaComparison::Lt => "<",
+            MediaComparison::Le => "<=",
+            MediaComparison::Gt => ">",
+            MediaComparison::Ge => ">=",
+        }
+    }
+}
+
+/// A media feature expressed with range syntax, at least one bound present:
+/// `(width >= 600px)`, `(600px <= width)` or `(400px <= width <= 800px)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MediaRangeFeature {
+    pub name: String,
+    /// `value op name` (e.g. `400px <=` in `(400px <= width <= 800px)`).
+    pub left: Option<(MediaValue, MediaComparison)>,
+    /// `name op value` (e.g. `<= 800px` in the same example).
+    pub right: Option<(MediaComparison, MediaValue)>,
 }
 
 /// A media feature expression: `(name)` or `(name: value)`.
@@ -229,8 +266,7 @@ impl<'a> MediaParser<'a> {
         // `(min-width: 800px)`. With a type, features must be joined by `and`.
         self.skip_ws();
         if media_type.is_none() && matches!(self.peek().map(|t| &t.token), Some(Token::LParen)) {
-            let feature = self.parse_feature()?;
-            condition = Some(MediaCondition::Feature(feature));
+            condition = Some(self.parse_feature_condition()?);
         }
         loop {
             self.skip_ws();
@@ -241,8 +277,7 @@ impl<'a> MediaParser<'a> {
             if !matches!(self.peek().map(|t| &t.token), Some(Token::LParen)) {
                 return Err(self.error("expected '(' after 'and'"));
             }
-            let feature = self.parse_feature()?;
-            let next = MediaCondition::Feature(feature);
+            let next = self.parse_feature_condition()?;
             condition = Some(match condition {
                 None => next,
                 Some(prev) => MediaCondition::And(Box::new(prev), Box::new(next)),
@@ -255,33 +290,119 @@ impl<'a> MediaParser<'a> {
         })
     }
 
-    fn parse_feature(&mut self) -> Result<MediaFeature, MediaParseError> {
+    /// `(min-width: 800px)`, `(color)` or range forms such as
+    /// `(width >= 700px)` / `(400px <= width <= 800px)`.
+    fn parse_feature_condition(&mut self) -> Result<MediaCondition, MediaParseError> {
         // Current token is `(`.
         let open = self.pos();
         self.pos += 1;
         self.skip_ws();
-        let name = match self.peek().map(|t| &t.token) {
-            Some(Token::Ident(name)) => name.clone(),
+        match self.peek().map(|t| t.token.clone()) {
+            Some(Token::Ident(name)) => {
+                self.pos += 1;
+                self.skip_ws();
+                if self.at_comparison() {
+                    let op = self.parse_comparison()?;
+                    self.skip_ws();
+                    let value = self.parse_value()?;
+                    self.expect_rparen()?;
+                    return Ok(MediaCondition::Range(MediaRangeFeature {
+                        name,
+                        left: None,
+                        right: Some((op, value)),
+                    }));
+                }
+                let value = if matches!(self.peek().map(|t| &t.token), Some(Token::Colon)) {
+                    self.pos += 1;
+                    self.skip_ws();
+                    Some(self.parse_value()?)
+                } else {
+                    None
+                };
+                self.expect_rparen()?;
+                Ok(MediaCondition::Feature(MediaFeature { name, value }))
+            }
+            Some(Token::Dimension { .. } | Token::Number { .. } | Token::Percentage { .. }) => {
+                let first = self.parse_value()?;
+                let first_op = self.parse_comparison()?;
+                self.skip_ws();
+                let name = match self.peek().map(|t| &t.token) {
+                    Some(Token::Ident(name)) => name.clone(),
+                    _ => {
+                        self.pos = open;
+                        return Err(self.error("expected a media feature name"));
+                    }
+                };
+                self.pos += 1;
+                self.skip_ws();
+                let mut right = None;
+                if self.at_comparison() {
+                    let second_op = self.parse_comparison()?;
+                    self.skip_ws();
+                    let second = self.parse_value()?;
+                    // MQ4: both comparators must point the same way
+                    // (`400px < width < 800px` or `800px > width > 400px`).
+                    let ascending = matches!(first_op, MediaComparison::Lt | MediaComparison::Le);
+                    let second_ascending =
+                        matches!(second_op, MediaComparison::Lt | MediaComparison::Le);
+                    if ascending != second_ascending {
+                        self.pos = open;
+                        return Err(self.error("inconsistent range comparison directions"));
+                    }
+                    right = Some((second_op, second));
+                }
+                self.expect_rparen()?;
+                Ok(MediaCondition::Range(MediaRangeFeature {
+                    name,
+                    left: Some((first, first_op)),
+                    right,
+                }))
+            }
             _ => {
                 self.pos = open;
-                return Err(self.error("expected a media feature name"));
+                Err(self.error("expected a media feature name"))
             }
+        }
+    }
+
+    fn at_comparison(&self) -> bool {
+        matches!(
+            self.peek().map(|t| &t.token),
+            Some(Token::Delim('<')) | Some(Token::Delim('>'))
+        )
+    }
+
+    /// Parse `<`, `<=`, `>` or `>=`. `=` must be immediately adjacent to the
+    /// angle bracket (`< =` is an error).
+    fn parse_comparison(&mut self) -> Result<MediaComparison, MediaParseError> {
+        let (base, end) = match self.peek() {
+            Some(t) => match t.token {
+                Token::Delim('<') => (MediaComparison::Lt, t.end),
+                Token::Delim('>') => (MediaComparison::Gt, t.end),
+                _ => return Err(self.error("expected a range comparison operator")),
+            },
+            None => return Err(self.error("expected a range comparison operator")),
         };
         self.pos += 1;
-        self.skip_ws();
-        let value = if matches!(self.peek().map(|t| &t.token), Some(Token::Colon)) {
-            self.pos += 1;
-            self.skip_ws();
-            Some(self.parse_value()?)
-        } else {
-            None
-        };
+        if let Some(t) = self.peek() {
+            if matches!(t.token, Token::Delim('=')) && t.start == end {
+                self.pos += 1;
+                return Ok(match base {
+                    MediaComparison::Lt => MediaComparison::Le,
+                    _ => MediaComparison::Ge,
+                });
+            }
+        }
+        Ok(base)
+    }
+
+    fn expect_rparen(&mut self) -> Result<(), MediaParseError> {
         self.skip_ws();
         if !matches!(self.peek().map(|t| &t.token), Some(Token::RParen)) {
             return Err(self.error("expected ')' to close media feature"));
         }
         self.pos += 1;
-        Ok(MediaFeature { name, value })
+        Ok(())
     }
 
     fn parse_value(&mut self) -> Result<MediaValue, MediaParseError> {
@@ -366,9 +487,34 @@ impl MediaCondition {
     pub fn to_css(&self) -> String {
         match self {
             MediaCondition::Feature(f) => f.to_css(),
+            MediaCondition::Range(r) => r.to_css(),
             MediaCondition::And(a, b) => {
                 format!("{} and {}", a.to_css(), b.to_css())
             }
+        }
+    }
+}
+
+impl MediaRangeFeature {
+    /// Canonical CSS serialization: `(name op value)`, `(value op name)` or
+    /// `(value op name op value)`.
+    pub fn to_css(&self) -> String {
+        match (&self.left, &self.right) {
+            (Some((value, op)), Some((op2, value2))) => format!(
+                "({} {} {} {} {})",
+                value.to_css(),
+                op.to_css(),
+                self.name,
+                op2.to_css(),
+                value2.to_css()
+            ),
+            (Some((value, op)), None) => {
+                format!("({} {} {})", value.to_css(), op.to_css(), self.name)
+            }
+            (None, Some((op, value))) => {
+                format!("({} {} {})", self.name, op.to_css(), value.to_css())
+            }
+            (None, None) => format!("({})", self.name),
         }
     }
 }
@@ -413,6 +559,12 @@ mod tests {
             "(color)",
             "(min-resolution: 2dppx)",
             "(min-resolution: 2)",
+            "(width >= 700px)",
+            "(width > 700px)",
+            "(600px <= width)",
+            "(400px <= width <= 800px)",
+            "(800px > width > 400px)",
+            "screen and (width <= 500px)",
             "",
         ] {
             let list = parse_media_query_list_from_str(src).unwrap();
@@ -433,5 +585,39 @@ mod tests {
         assert!(parse_media_query_list_from_str("screen, ").is_err());
         assert!(parse_media_query_list_from_str("(min-width calc(1px))").is_err());
         assert!(parse_media_query_list_from_str("screen (min-width: 1px)").is_err());
+    }
+
+    #[test]
+    fn invalid_range_syntax_reports_error() {
+        for src in [
+            "(width >=)",
+            "(width => 700px)",
+            "(width > = 700px)",
+            "(400px <= width >= 700px)",
+            "(400px <= 700px)",
+            "(width >= 700px <= 400px)",
+        ] {
+            assert!(
+                parse_media_query_list_from_str(src).is_err(),
+                "expected an error for {src:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn range_forms_keep_their_shape() {
+        let list = parse_media_query_list_from_str("(400px <= width <= 800px)").unwrap();
+        let MediaCondition::Range(range) = &list.queries[0].condition.as_ref().unwrap() else {
+            panic!("expected a range condition");
+        };
+        assert_eq!(range.name, "width");
+        assert_eq!(
+            range.left.as_ref().map(|(_, op)| *op),
+            Some(MediaComparison::Le)
+        );
+        assert_eq!(
+            range.right.as_ref().map(|(op, _)| *op),
+            Some(MediaComparison::Le)
+        );
     }
 }
