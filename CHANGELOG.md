@@ -63,6 +63,10 @@ for how measurements are produced.
   `gudea-engine` (leading `> + ~` or implicit descendant, chains, lists,
   nesting and `:not(:has())`), with a new engine test. Previously the AST
   parsed but always returned false.
+- **Inline `vertical-align`**: atomic inline boxes honor
+  `top`/`middle`/`bottom` against the line box using their margin-box height
+  (5 geometry tests). Baseline stays top-aligned: no baseline metrics exist.
+  `sub`/`super`/lengths remain unsupported.
 - **Lint hygiene**: unused imports relocated into the test module that uses
   them; test-support `dead_code` and per-target `unused_crate_dependencies`
   warnings annotated with justification. No test behaviour changed.

@@ -24,7 +24,7 @@ Related documents: [feasibility-report.md](feasibility-report.md),
 | `gudea-css` | CSS Syntax subset, rules/declarations, selectors, specificity, `@media`, serialization | **Implemented and tested** (subset; 215 tests) |
 | `gudea-engine` | Style integration: matching (incl. `:has()`), cascade, computed values, media evaluation, custom properties | **Implemented and tested** (258 tests) |
 | `gudea-font` | System font discovery, selection, shaping, glyph masks | **Implemented but not fully tested** (15 tests + 2 ignored) |
-| `gudea-layout` | Box tree, block/inline/flex/grid/float/table layout, pagination subset | **Implemented and tested** (core; 257 tests) |
+| `gudea-layout` | Box tree, block/inline/flex/grid/float/table layout, pagination subset, hit-testing | **Implemented and tested** (core; 269 tests) |
 | `gudea-renderer` | Display lists, software rasterizer, opt-in wGPU backend, PPM/PNG output, image decoding | **Implemented and tested** (180 tests) |
 | `gudea-javascript` | ES tokenizer/parser/AST, bytecode interpreter, builtins, modules, async/await, top-level await | **Partially implemented** (460 tests; JIT Planned) |
 | `gudea-webapi` | JS ↔ DOM bindings: `document`, element accessors, `console`, deterministic timers, events, Workers, MessagePorts | **Implemented and tested** (subset; 349 tests) |

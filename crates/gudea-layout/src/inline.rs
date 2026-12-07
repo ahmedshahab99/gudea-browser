@@ -9,10 +9,12 @@
 //! * A break opportunity exists at collapsed whitespace and around atomic
 //!   inline boxes; words never break mid-word (arbitrary script boundaries
 //!   are **Planned**).
-//! * `vertical-align` is **Planned**: items are top-aligned in the line box.
+//! * `vertical-align` on atomic inline boxes supports `top`/`middle`/`bottom`
+//!   (documented subset); `baseline` and text runs stay top-aligned because
+//!   no baseline metrics exist yet.
 
 use gudea_dom::NodeId;
-use gudea_engine::style::{Float, TextAlign, WhiteSpaceMode};
+use gudea_engine::style::{Float, TextAlign, VerticalAlign, WhiteSpaceMode};
 
 use crate::block::{self, ContainingBlock, WidthMode};
 use crate::geometry::{resolve_or_zero, Rect};
@@ -32,6 +34,7 @@ struct Item {
     line_height: f32,
     font_size: f32,
     white_space: WhiteSpaceMode,
+    vertical_align: VerticalAlign,
     node: Option<NodeId>,
 }
 
@@ -129,6 +132,7 @@ fn flatten_list(
                     line_height: child.style.line_height,
                     font_size: child.style.font_size,
                     white_space: child.style.white_space,
+                    vertical_align: VerticalAlign::Baseline,
                     node: child.node,
                 });
             }
@@ -155,6 +159,7 @@ fn flatten_list(
                     line_height: child.style.line_height,
                     font_size: child.style.font_size,
                     white_space: child.style.white_space,
+                    vertical_align: child.style.vertical_align,
                     node: child.node,
                 });
             }
@@ -198,7 +203,8 @@ pub(crate) fn layout_inline(
     let mut cur = LineBuild::default();
     let mut pending_space: Option<(f32, usize)> = None;
     let mut forced_open = false;
-    let mut atomics: Vec<(usize, usize, f32, f32)> = Vec::new(); // (item, line, x_rel, margin_top)
+    // (item, line, x_rel, margin_top, margin_box_height)
+    let mut atomics: Vec<(usize, usize, f32, f32, f32)> = Vec::new();
     let mut y = 0.0f32; // current line top, relative to the content-box top
 
     for (idx, item) in items.iter().enumerate() {
@@ -289,7 +295,14 @@ pub(crate) fn layout_inline(
             });
             cur.width += outer_w;
             cur.line_height = cur.line_height.max(outer_h);
-            atomics.push((idx, lines.len(), x + border_offset, m.margin_top));
+            let margin_box_h = m.margin_top + m.border_box_height + m.margin_bottom;
+            atomics.push((
+                idx,
+                lines.len(),
+                x + border_offset,
+                m.margin_top,
+                margin_box_h,
+            ));
             forced_open = false;
             continue;
         }
@@ -499,7 +512,7 @@ fn finalize(
     b: &mut LayoutBox,
     items: &[Item],
     lines: &[LineBuild],
-    atomics: &[(usize, usize, f32, f32)],
+    atomics: &[(usize, usize, f32, f32, f32)],
     float_placements: &[FloatPlacement],
     content_x: f32,
     content_top: f32,
@@ -564,12 +577,19 @@ fn finalize(
         y += height;
     }
 
-    // Place atomic inline boxes (top-aligned in their line box; the exact
-    // `vertical-align` model is Planned).
-    for (item_idx, line_idx, x_rel, margin_top) in atomics {
+    // Place atomic inline boxes. `vertical-align` supports top/middle/bottom
+    // against the line height; baseline (and every text run) stays
+    // top-aligned because no baseline metrics exist yet.
+    for (item_idx, line_idx, x_rel, margin_top, margin_box_h) in atomics {
         let (line_y, align_dx, left_offset) = line_geometry[*line_idx];
+        let line_height = lines[*line_idx].line_height.max(strut);
+        let dy = match items[*item_idx].vertical_align {
+            VerticalAlign::Middle => ((line_height - margin_box_h) / 2.0).max(0.0),
+            VerticalAlign::Bottom => (line_height - margin_box_h).max(0.0),
+            VerticalAlign::Top | VerticalAlign::Baseline => 0.0,
+        };
         let target_x = content_x + left_offset + align_dx + *x_rel;
-        let target_y = line_y + *margin_top;
+        let target_y = line_y + *margin_top + dy;
         let item = &items[*item_idx];
         let child = box_at_mut(&mut b.children, &item.path).expect("atomic item path");
         child.place_at(target_x, target_y);
