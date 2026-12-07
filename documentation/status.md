@@ -27,7 +27,7 @@ measurement behind it; where a number would go and none exists, the note says
 
 | Component | Crate | Status | Notes |
 | --- | --- | --- | --- |
-| DOM | `gudea-dom` | **Implemented and tested** | Arena DOM, events, mutation observers, ranges, collections, forms, foreign namespaces on elements. 129 tests |
+| DOM | `gudea-dom` | **Implemented and tested** | Arena DOM, events, mutation observers, ranges (incl. selectNode/collapse), collections, forms, foreign namespaces on elements. 133 tests |
 | HTML engine | `gudea-html` | **Implemented and tested** (documented subset) | Tokenizer/tree builder, adoption agency, table modes, forms, SVG/MathML foreign content (integration points + case tables). 198 tests. Deferred: frameset, templates, fragments |
 | CSS engine | `gudea-css` | **Implemented and tested** (documented subset) | CSS L3 subset, selectors L4, nesting, `@layer`/`@container`/`@supports`/`@page` ASTs, math, grid. 215 tests |
 | Style engine | `gudea-engine` | **Implemented and tested** | Cascade layers, container queries, nesting, computed values, `var()`, math, animation interpolation, break/page properties. 256 tests |

@@ -372,3 +372,90 @@ fn range_survives_document_mutation_as_a_value() {
     // And a fresh range sees the new child.
     assert_eq!(t.doc.children(t.p).len(), 4);
 }
+
+#[test]
+fn select_node_spans_the_parent_slot() {
+    let t = tree();
+    let mut r = Range::collapsed(&t.doc, t.root, 0).unwrap();
+    r.select_node(&t.doc, t.b).unwrap();
+    assert_eq!(
+        r.start(),
+        BoundaryPoint {
+            node: t.p,
+            offset: 1
+        }
+    );
+    assert_eq!(
+        r.end(),
+        BoundaryPoint {
+            node: t.p,
+            offset: 2
+        }
+    );
+    // The root has no parent: rejected, range unchanged.
+    assert!(r.select_node(&t.doc, t.root).is_err());
+}
+
+#[test]
+fn select_node_contents_covers_the_whole_node() {
+    let t = tree();
+    let mut r = Range::collapsed(&t.doc, t.root, 0).unwrap();
+    r.select_node_contents(&t.doc, t.p).unwrap();
+    assert_eq!(
+        r.start(),
+        BoundaryPoint {
+            node: t.p,
+            offset: 0
+        }
+    );
+    assert_eq!(
+        r.end(),
+        BoundaryPoint {
+            node: t.p,
+            offset: 3
+        }
+    );
+    // Text offsets are char counts, not byte counts.
+    r.select_node_contents(&t.doc, t.t1).unwrap();
+    assert_eq!(
+        r.end(),
+        BoundaryPoint {
+            node: t.t1,
+            offset: 6
+        }
+    );
+}
+
+#[test]
+fn collapse_keeps_the_requested_edge() {
+    let t = tree();
+    let mut r = Range::new(&t.doc, t.root, 0, t.p, 3).unwrap();
+    r.collapse(true);
+    assert!(r.is_collapsed());
+    assert_eq!(
+        r.start(),
+        BoundaryPoint {
+            node: t.root,
+            offset: 0
+        }
+    );
+
+    let mut r = Range::new(&t.doc, t.root, 0, t.p, 3).unwrap();
+    r.collapse(false);
+    assert!(r.is_collapsed());
+    assert_eq!(
+        r.end(),
+        BoundaryPoint {
+            node: t.p,
+            offset: 3
+        }
+    );
+}
+
+#[test]
+fn select_node_then_clone_contents_matches_delete_result() {
+    let t = tree();
+    let mut r = Range::collapsed(&t.doc, t.root, 0).unwrap();
+    r.select_node(&t.doc, t.b).unwrap();
+    assert_eq!(r.clone_contents(&t.doc), vec![t.b, t.t2]);
+}

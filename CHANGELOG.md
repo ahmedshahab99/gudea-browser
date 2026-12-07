@@ -53,6 +53,9 @@ for how measurements are produced.
   serialization, AST fixed point) and evaluate in `gudea-engine` for
   `width`/`height`/`resolution`. No `or` conditions, `calc()` values or
   discrete-feature ranges.
+- **DOM Range**: `selectNode`, `selectNodeContents` and `collapse` on top of
+  the existing boundary-point model, with 4 integration tests (21 in the
+  range target). No live-range behavior.
 - **Lint hygiene**: unused imports relocated into the test module that uses
   them; test-support `dead_code` and per-target `unused_crate_dependencies`
   warnings annotated with justification. No test behaviour changed.

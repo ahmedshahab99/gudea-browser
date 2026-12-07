@@ -11,6 +11,8 @@
 //!   [`Range::set_end`] with boundary normalization (a start after the end
 //!   collapses the range, as in the DOM).
 //! - [`Range::is_collapsed`], [`Range::common_ancestor`].
+//! - [`Range::select_node`], [`Range::select_node_contents`],
+//!   [`Range::collapse`].
 //! - [`Range::clone_contents`] returns the **ids** of nodes inside the range
 //!   in document order (see the simplification below).
 //! - [`Range::delete_contents`] mutates the arena safely through the
@@ -267,6 +269,40 @@ impl Range {
         if compare_boundary_points(doc, self.start, self.end) == Ordering::Greater {
             self.start = self.end;
         }
+        Ok(())
+    }
+
+    /// Collapses the range onto one of its boundary points:
+    /// `to_start = true` keeps the start, `false` keeps the end.
+    pub fn collapse(&mut self, to_start: bool) {
+        if to_start {
+            self.end = self.start;
+        } else {
+            self.start = self.end;
+        }
+    }
+
+    /// Selects `node` and its whole subtree: the range spans the slot the
+    /// node occupies in its parent. The root has no parent and is rejected.
+    pub fn select_node(&mut self, doc: &Document, node: NodeId) -> Result<(), DomError> {
+        let parent = match doc.parent(node) {
+            Some(p) => p,
+            None => return Err(DomError::UnknownNode(node)),
+        };
+        let index = doc
+            .children(parent)
+            .iter()
+            .position(|&c| c == node)
+            .ok_or(DomError::UnknownNode(node))?;
+        self.start = validate_point(doc, parent, index)?;
+        self.end = validate_point(doc, parent, index + 1)?;
+        Ok(())
+    }
+
+    /// Selects the contents of `node`: `(node, 0)`..`(node, max offset)`.
+    pub fn select_node_contents(&mut self, doc: &Document, node: NodeId) -> Result<(), DomError> {
+        self.start = validate_point(doc, node, 0)?;
+        self.end = validate_point(doc, node, max_offset(doc, node))?;
         Ok(())
     }
 
