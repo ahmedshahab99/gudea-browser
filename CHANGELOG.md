@@ -59,6 +59,10 @@ for how measurements are produced.
 - **Accessibility**: `aria-pressed` is now carried in `AxState` (with
   `is_empty` updated) and covered by tests; `attr_is_true` collapses
   `"mixed"` to `false`, which stays documented.
+- **`:has()` matching**: relative selectors are now evaluated forward in
+  `gudea-engine` (leading `> + ~` or implicit descendant, chains, lists,
+  nesting and `:not(:has())`), with a new engine test. Previously the AST
+  parsed but always returned false.
 - **Lint hygiene**: unused imports relocated into the test module that uses
   them; test-support `dead_code` and per-target `unused_crate_dependencies`
   warnings annotated with justification. No test behaviour changed.

@@ -211,6 +211,42 @@ fn functional_pseudo_classes() {
 }
 
 #[test]
+fn has_relative_selectors() {
+    let mut doc = Document::new();
+    let root = doc.root();
+    let body = el(&mut doc, "body", &[], root);
+    // <div id="a"><p class="x"><span class="y"></span></p></div>
+    // <div id="b"></div><p id="after"></p>
+    let a = el(&mut doc, "div", &[("id", "a")], body);
+    let p = el(&mut doc, "p", &[("class", "x")], a);
+    let _span = el(&mut doc, "span", &[("class", "y")], p);
+    let b = el(&mut doc, "div", &[("id", "b")], body);
+    let after = el(&mut doc, "p", &[("id", "after")], body);
+
+    // Descendant (implicit) and child forms.
+    assert!(m(&doc, a, "div:has(p)"));
+    assert!(m(&doc, a, "div:has(> p)"));
+    assert!(!m(&doc, a, "div:has(> span)"));
+    assert!(m(&doc, a, "div:has(span)"));
+    // Chains and lists.
+    assert!(m(&doc, a, "div:has(p span)"));
+    assert!(m(&doc, a, "div:has(> p > span.y)"));
+    assert!(m(&doc, a, "div:has(> em, > p)"));
+    assert!(!m(&doc, a, "div:has(> em, > section)"));
+    // Sibling forms are relative to the anchor.
+    assert!(m(&doc, b, "div:has(+ p)"));
+    assert!(m(&doc, b, "div:has(~ p)"));
+    assert!(!m(&doc, b, "div:has(+ div)"));
+    assert!(!m(&doc, after, "p:has(+ p)"));
+    // Negation and nesting.
+    assert!(m(&doc, b, "div:not(:has(p))"));
+    assert!(!m(&doc, a, "div:not(:has(p))"));
+    assert!(m(&doc, a, "div:has(p:has(span))"));
+    // A subject match requires the anchor itself to match too.
+    assert!(!m(&doc, p, "div:has(span)"));
+}
+
+#[test]
 fn dynamic_pseudo_classes_and_pseudo_elements_never_match() {
     let mut doc = Document::new();
     let root = doc.root();

@@ -22,7 +22,7 @@ Related documents: [feasibility-report.md](feasibility-report.md),
 | `gudea-dom` | Arena DOM, mutation, attributes, events, ranges, HTML serialization | **Implemented and tested** (133 tests) |
 | `gudea-html` | WHATWG tokenizer + tree builder (full entity table, adoption agency, active formatting elements, SVG/MathML foreign content); `parse()`, `tokenize()`, `parse_traced()` | **Implemented and tested** (documented subset; 198 tests; frameset/templates/fragments Planned) |
 | `gudea-css` | CSS Syntax subset, rules/declarations, selectors, specificity, `@media`, serialization | **Implemented and tested** (subset; 215 tests) |
-| `gudea-engine` | Style integration: matching, cascade, computed values, media evaluation, custom properties | **Implemented and tested** (256 tests) |
+| `gudea-engine` | Style integration: matching (incl. `:has()`), cascade, computed values, media evaluation, custom properties | **Implemented and tested** (258 tests) |
 | `gudea-font` | System font discovery, selection, shaping, glyph masks | **Implemented but not fully tested** (15 tests + 2 ignored) |
 | `gudea-layout` | Box tree, block/inline/flex/grid/float/table layout, pagination subset | **Implemented and tested** (core; 257 tests) |
 | `gudea-renderer` | Display lists, software rasterizer, opt-in wGPU backend, PPM/PNG output, image decoding | **Implemented and tested** (180 tests) |

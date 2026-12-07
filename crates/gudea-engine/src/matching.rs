@@ -17,10 +17,11 @@
 //!   **Implemented and tested**.
 //! - Pseudo-classes `:root :first-child :last-child :only-child
 //!   :first-of-type :last-of-type :empty :not() :is() :where()
-//!   :nth-child(an+b [of S]) :nth-of-type(an+b)` really matched against
-//!   the DOM — **Implemented and tested**. `:empty` follows Selectors 4:
-//!   element children and non-whitespace text children make an element
-//!   non-empty; comments and doctypes do not.
+//!   :nth-child(an+b [of S]) :nth-of-type(an+b) :has()` really matched
+//!   against the DOM — **Implemented and tested**. `:empty` follows
+//!   Selectors 4: element children and non-whitespace text children make an
+//!   element non-empty; comments and doctypes do not. `:has()` evaluates its
+//!   relative selectors forward (leading `> + ~` or implicit descendant).
 //! - Structural pseudo-classes count **element** siblings only (per
 //!   Selectors 4); the root element is the first/last/only element child of
 //!   the document node.
@@ -43,8 +44,8 @@
 //!   table is **Planned**).
 
 use gudea_css::{
-    AttrOp, CaseFlag, Combinator, CompoundSelector, PseudoClass, Selector, SelectorList,
-    SimpleSelector,
+    AttrOp, CaseFlag, Combinator, CompoundSelector, PseudoClass, RelativeSelector,
+    RelativeSelectorList, Selector, SelectorList, SimpleSelector,
 };
 use gudea_dom::{Document, NodeData, NodeId};
 
@@ -307,9 +308,7 @@ fn match_pseudo_class(doc: &Document, id: NodeId, p: &PseudoClass) -> bool {
                 None => false,
             }
         }
-        // `:has()` is parsed into an AST but full subject-relative matching
-        // is Planned; a bare match must not claim conformance.
-        PseudoClass::Has(_) => false,
+        PseudoClass::Has(list) => match_has(doc, id, list),
         // Dynamic pseudo-classes: GUDEA has no interaction/element state
         // tracking; without state these never match (documented, Planned).
         PseudoClass::Hover
@@ -320,6 +319,73 @@ fn match_pseudo_class(doc: &Document, id: NodeId, p: &PseudoClass) -> bool {
         | PseudoClass::Enabled
         | PseudoClass::Disabled
         | PseudoClass::Checked => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `:has()` (relative selector matching)
+// ---------------------------------------------------------------------------
+
+/// `:has(list)`: true when any relative selector finds a forward match from
+/// `anchor`. The leading combinator (implicit descendant) picks the first
+/// hop, then the rest of the complex selector is matched forward.
+fn match_has(doc: &Document, anchor: NodeId, list: &RelativeSelectorList) -> bool {
+    list.0.iter().any(|rel| match_relative(doc, anchor, rel))
+}
+
+fn match_relative(doc: &Document, anchor: NodeId, rel: &RelativeSelector) -> bool {
+    let compounds: Vec<&CompoundSelector> = std::iter::once(&rel.selector.first)
+        .chain(rel.selector.rest.iter().map(|(_, c)| c))
+        .collect();
+    let combinators: Vec<Combinator> = rel.selector.rest.iter().map(|(k, _)| *k).collect();
+    let leading = rel.leading_combinator.unwrap_or(Combinator::Descendant);
+    for candidate in step_forward(doc, anchor, leading) {
+        if match_compound(doc, candidate, compounds[0])
+            && match_forward(doc, candidate, &compounds, &combinators, 1)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Match compounds `i..` forward from `current` (already matched `i - 1`).
+fn match_forward(
+    doc: &Document,
+    current: NodeId,
+    compounds: &[&CompoundSelector],
+    combinators: &[Combinator],
+    i: usize,
+) -> bool {
+    if i == compounds.len() {
+        return true;
+    }
+    step_forward(doc, current, combinators[i - 1])
+        .into_iter()
+        .any(|next| {
+            match_compound(doc, next, compounds[i])
+                && match_forward(doc, next, compounds, combinators, i + 1)
+        })
+}
+
+/// Element nodes reachable from `id` through one combinator.
+fn step_forward(doc: &Document, id: NodeId, combinator: Combinator) -> Vec<NodeId> {
+    let elements = |ids: Vec<NodeId>| -> Vec<NodeId> {
+        ids.into_iter().filter(|&c| is_element(doc, c)).collect()
+    };
+    match combinator {
+        Combinator::Child => elements(doc.children(id).to_vec()),
+        Combinator::Descendant => elements(doc.walk(id).skip(1).collect()),
+        Combinator::NextSibling => next_element_sibling(doc, id).into_iter().collect(),
+        Combinator::LaterSibling => {
+            let mut out = Vec::new();
+            let mut cur = next_element_sibling(doc, id);
+            while let Some(s) = cur {
+                out.push(s);
+                cur = next_element_sibling(doc, s);
+            }
+            out
+        }
     }
 }
 
