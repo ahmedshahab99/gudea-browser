@@ -56,6 +56,9 @@ for how measurements are produced.
 - **DOM Range**: `selectNode`, `selectNodeContents` and `collapse` on top of
   the existing boundary-point model, with 4 integration tests (21 in the
   range target). No live-range behavior.
+- **Accessibility**: `aria-pressed` is now carried in `AxState` (with
+  `is_empty` updated) and covered by tests; `attr_is_true` collapses
+  `"mixed"` to `false`, which stays documented.
 - **Lint hygiene**: unused imports relocated into the test module that uses
   them; test-support `dead_code` and per-target `unused_crate_dependencies`
   warnings annotated with justification. No test behaviour changed.

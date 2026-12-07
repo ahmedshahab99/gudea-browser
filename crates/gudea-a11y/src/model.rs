@@ -90,6 +90,7 @@ pub struct AxState {
     pub expanded: bool,
     pub hidden: bool,
     pub required: bool,
+    pub pressed: bool,
 }
 
 impl AxState {
@@ -101,6 +102,7 @@ impl AxState {
             && !self.expanded
             && !self.hidden
             && !self.required
+            && !self.pressed
     }
 }
 

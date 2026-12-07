@@ -530,6 +530,28 @@ fn expanded_from_aria() {
 }
 
 #[test]
+fn pressed_from_aria() {
+    let mut doc = Document::new();
+    let root = doc.root();
+    let on = doc.create_element("button");
+    doc.set_attribute(on, "aria-pressed", "true").unwrap();
+    let off = doc.create_element("button");
+    doc.set_attribute(off, "aria-pressed", "false").unwrap();
+    let plain = doc.create_element("button");
+    attach(&mut doc, root, on);
+    attach(&mut doc, root, off);
+    attach(&mut doc, root, plain);
+    let tree = build_tree(&doc, None);
+    let pressed: Vec<bool> = tree
+        .nodes()
+        .iter()
+        .filter(|node| node.role == AxRole::Button)
+        .map(|node| node.state.pressed)
+        .collect();
+    assert_eq!(pressed, [true, false, false]);
+}
+
+#[test]
 fn required_from_attribute_and_aria() {
     let mut doc = Document::new();
     let root = doc.root();
@@ -578,7 +600,7 @@ fn default_state_has_no_flags() {
     let state = AxState::default();
     assert!(state.is_empty());
     assert!(!state.focusable && !state.checked && !state.disabled);
-    assert!(!state.expanded && !state.hidden && !state.required);
+    assert!(!state.expanded && !state.hidden && !state.required && !state.pressed);
 }
 
 // --- Hidden subtrees ------------------------------------------------------

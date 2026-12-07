@@ -213,6 +213,7 @@ fn compute_state(doc: &Document, id: NodeId, role: AxRole) -> AxState {
         doc.attribute(id, "disabled").is_some() || attr_is_true(doc, id, "aria-disabled");
     let checked = attr_is_true(doc, id, "aria-checked") || doc.attribute(id, "checked").is_some();
     let expanded = attr_is_true(doc, id, "aria-expanded");
+    let pressed = attr_is_true(doc, id, "aria-pressed");
     let required =
         doc.attribute(id, "required").is_some() || attr_is_true(doc, id, "aria-required");
     let tabindex_focusable = doc
@@ -233,6 +234,7 @@ fn compute_state(doc: &Document, id: NodeId, role: AxRole) -> AxState {
         // Hidden subtrees are omitted by `build_tree`.
         hidden: false,
         required,
+        pressed,
     }
 }
 

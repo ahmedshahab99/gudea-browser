@@ -38,7 +38,7 @@ Related documents: [feasibility-report.md](feasibility-report.md),
 | `gudea-ui` | Native winit window; wgpu presentation of the engine canvas; address bar/tabs, reader, palette, DevTools, panels | **Implemented but not fully tested** (218 tests; no mouse targeting) |
 | `gudea-browser` | CLI `gudea` (`parse`, `tokens`, `bench`, `render`, `run`, `eval`, `script`, `forms`); shared render pipeline | **Implemented and tested** (132 tests) |
 | `gudea-devtools` | DOM/style/layout/display-list inspectors, benchmark dashboards | **Implemented and tested** (86 tests) |
-| `gudea-a11y` | DOM + layout → accessibility tree with ARIA roles/states/names | **Implemented and tested** (49 tests; no platform bindings) |
+| `gudea-a11y` | DOM + layout → accessibility tree with ARIA roles/states/names | **Implemented and tested** (50 tests; no platform bindings) |
 | `gudea-extensions` | Manifest, permissions, host matching, audited content-script execution, separate globals | **Implemented and tested** (data model; 119 tests) |
 | `gudea-sync` | Change journal, LWW reconciliation, encrypted transport (ChaCha20-Poly1305 + PBKDF2) | **Implemented and tested** (99 tests; no network I/O) |
 | `gudea-tests` | Cross-crate tests + runtime conformance harness over `conformance/scenarios/` | **Implemented and tested** (302 tests) |
