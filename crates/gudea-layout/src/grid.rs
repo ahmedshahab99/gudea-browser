@@ -2,7 +2,10 @@
 //!
 //! Supported: `display: grid`/`inline-grid`; explicit `grid-template-columns`
 //! and `grid-template-rows` tracks in `px`, `%`, `fr` (plus
-//! `repeat(n, <breadth>)`); `grid-column-gap`/`grid-row-gap`/`gap`; numeric
+//! `repeat(n, <breadth>)`); layout-owned `minmax(min, max)` tracks supplied
+//! through [`crate::constraints::LayoutExtras`] (see limitations: authored
+//! CSS parsing of `minmax()` is not wired up yet);
+//! `grid-column-gap`/`grid-row-gap`/`gap`; numeric
 //! `grid-{column,row}-{start,end}` lines (including negative lines, which
 //! count from the end of the explicit grid) and `span N`; row-major sparse
 //! auto-placement; and block-axis `align-items`/`align-self`
@@ -19,13 +22,29 @@
 //!    width is known): `px` and `%` tracks take their size, then `fr` tracks
 //!    share the leftover space after gaps. Every item is measured once at its
 //!    column-area width to provide content heights for row sizing.
+//!    `minmax(min, max)` tracks (layout-owned model in
+//!    [`crate::constraints`]) size as follows: a fixed (`px`/`%`) max takes
+//!    the resolved max, floored at the resolved min (min wins when it is
+//!    larger), and counts as fixed space; an `fr` max joins the flexible
+//!    distribution with the `fr` as its weight and the resolved min as a
+//!    floor (see the flexible-distribution note below); an `auto` max is
+//!    sized at the resolved min on a definite axis. Bounds resolve as:
+//!    `px` directly, `%` against the definite inner size, and an `fr` or
+//!    `auto` *min* to a zero basis (documented simplification). If the
+//!    resolved sizes exceed the container (fixed tracks, or floors whose
+//!    sum exceeds the leftover), the excess is kept and the grid overflows
+//!    the container — sizes are never shrunk below a resolved min/fixed max.
 //! 3. **Placement.** Explicitly positioned items reserve their cells first;
 //!    the remaining items are auto-placed in DOM order with a row-major cursor
 //!    that never rewinds (sparse, **not** dense packing).
 //! 4. **Row sizing.** With a definite container height, rows resolve like
 //!    columns. With `height: auto`, `px` rows keep their size, `fr`/implicit
 //!    rows take the largest measured item height in that row, and `%` rows
-//!    resolve to zero (no definite percentage basis).
+//!    resolve to zero (no definite percentage basis). On this indefinite
+//!    axis a `minmax` fixed max resolves like a fixed row (`%` max → 0,
+//!    floored at a `px` min), and an `fr`/`auto` max takes the largest
+//!    measured item height floored at the resolved min (`px` min only;
+//!    `%`/`fr`/`auto` mins have a zero basis here).
 //! 5. **Alignment.** Each item is laid out into its area at a definite content
 //!    size. `stretch` (only with `height: auto`) fills the area's block axis;
 //!    `flex-start`/`center`/`flex-end` position it. The inline axis uses
@@ -34,13 +53,30 @@
 //! # Documented limitations
 //!
 //! * No implicit *named* lines or template areas, no `auto-fit`/`auto-fill`,
-//!   no dense packing, no subgrid, no `minmax()`/`fit-content()`, no grid
+//!   no dense packing, no subgrid, no `fit-content()`, no grid
 //!   fragmentation, and no `justify-items`/`justify-self` or
 //!   `align-content`. `start`/`end` alignment are spelled `flex-start`/
 //!   `flex-end` (the existing frozen [`AlignItems`] enum).
+//! * `minmax()` is **not yet reachable from authored CSS**: the track model
+//!   (`TrackBreadth`) and its parser live in `gudea-css` (re-exported by
+//!   `gudea-engine`), both of which reject `minmax()` today, so layout
+//!   supplies the sizing against its own [`LayoutTrackBreadth`] model via
+//!   the `LayoutExtras` track overrides. `repeat()` needs no layout change
+//!   when the parser lands: its existing expansion copies one breadth `n`
+//!   times, and each `minmax()` copy then sizes independently here.
+//! * `minmax()` sizing simplifications (all pinned by tests): a fixed max is
+//!   taken at face value (no spec "maximize tracks" shrink toward the min),
+//!   so `minmax(0, 200px)` in a 100px container is a 200px track that
+//!   overflows; an `fr` max uses an iterative freeze/redistribute pass
+//!   (freeze the track furthest below its min at that min, redistribute the
+//!   remaining space, repeat), so when the floors alone exceed the leftover
+//!   every flexible track sits at its floor and the grid overflows; plain
+//!   `fr` tracks keep their historical no-floor behaviour inside the same
+//!   pass (floor 0).
 //! * `fr` tracks have no min-content floor: non-positive leftover space makes
 //!   them zero-sized. With definite space, `auto` tracks share leftover space
-//!   only when no `fr` track exists; otherwise they are zero-sized.
+//!   only when no `fr` track exists; otherwise they are zero-sized. A
+//!   positive-weight `minmax(…, fr)` counts as an `fr` track for this rule.
 //! * Item margins resolve against the container width for both axes (as in
 //!   the flex path) and sit outside the item's border box. Row percentages
 //!   with an indefinite container height resolve to zero.
@@ -56,7 +92,7 @@ use gudea_engine::style::{AlignItems, AlignSelf, SizeValue};
 use gudea_engine::{GridLine, TrackBreadth, TrackList};
 
 use crate::block::{layout_block, ContainingBlock, WidthMode};
-use crate::constraints::clamp_axis;
+use crate::constraints::{clamp_axis, LayoutTrackBreadth, LayoutTrackList};
 use crate::geometry::{resolve_or_zero, resolve_px, specified_content_width};
 use crate::model::LayoutBox;
 use crate::text::TextMeasurer;
@@ -122,63 +158,192 @@ fn axis_range(start: GridLine, end: GridLine, count: usize) -> (Option<usize>, u
 
 /// Pads (or trims) a declared track list to `count` tracks. Implicit tracks
 /// are `auto`-sized; the authored list is never longer than `count` here.
-fn synthesize(list: &TrackList, count: usize) -> Vec<TrackBreadth> {
-    let mut out: Vec<TrackBreadth> = list.as_slice().to_vec();
+fn synthesize(list: &[LayoutTrackBreadth], count: usize) -> Vec<LayoutTrackBreadth> {
+    let mut out: Vec<LayoutTrackBreadth> = list.to_vec();
     while out.len() < count {
-        out.push(TrackBreadth::Auto);
+        out.push(LayoutTrackBreadth::Auto);
     }
     out.truncate(count);
     out
 }
 
+/// The declared tracks for one axis: the layout-owned override when present,
+/// otherwise the computed-style list converted into the layout model.
+fn declared_tracks(
+    engine_list: TrackList,
+    override_list: Option<LayoutTrackList>,
+) -> Vec<LayoutTrackBreadth> {
+    match override_list {
+        Some(list) => list.as_slice().to_vec(),
+        None => engine_list
+            .as_slice()
+            .iter()
+            .copied()
+            .map(LayoutTrackBreadth::from)
+            .collect(),
+    }
+}
+
+/// Resolves a fixed (`px`/`%`) track bound against a definite inner size.
+/// `Fr` and `Auto` bounds are not fixed and return `None`.
+fn fixed_bound(bound: TrackBreadth, inner: f32) -> Option<f32> {
+    match bound {
+        TrackBreadth::Px(v) => Some(v.max(0.0)),
+        TrackBreadth::Percent(p) => Some((p / 100.0 * inner).max(0.0)),
+        TrackBreadth::Fr(_) | TrackBreadth::Auto => None,
+    }
+}
+
+/// The definite-axis basis of a `minmax()` minimum: fixed bounds resolve,
+/// while an `fr` or `auto` minimum contributes a zero basis (documented
+/// simplification; plain `fr` min-content floors are not modeled).
+fn min_basis_definite(bound: TrackBreadth, inner: f32) -> f32 {
+    fixed_bound(bound, inner).unwrap_or(0.0)
+}
+
+/// The indefinite-axis basis of a `minmax()` minimum: only a `px` minimum
+/// has a size; `%` has no basis and `fr`/`auto` contribute zero.
+fn min_basis_indefinite(bound: TrackBreadth) -> f32 {
+    match bound {
+        TrackBreadth::Px(v) => v.max(0.0),
+        _ => 0.0,
+    }
+}
+
+/// Distributes `remaining` space over flexible tracks, each entry being
+/// `(track index, fr weight, minimum size)`, writing sizes into `sizes`.
+///
+/// Iterative freeze/redistribute: compute every unfrozen track's share of
+/// the remaining space; if some share is below its minimum, freeze the
+/// track with the largest deficit at its minimum and repeat with the rest;
+/// otherwise assign the shares. When the minima alone exceed `remaining`,
+/// every track ends frozen at its minimum and the total overflows (floors
+/// are never shrunk). Plain `fr` tracks enter with a zero minimum, which
+/// reduces this to the historical proportional split.
+fn distribute_flexible(sizes: &mut [f32], flex: &[(usize, f32, f32)], remaining: f32) {
+    let mut remaining = remaining.max(0.0);
+    let mut unfrozen: Vec<usize> = (0..flex.len()).collect();
+    loop {
+        if unfrozen.is_empty() {
+            return;
+        }
+        let fr_sum: f32 = unfrozen.iter().map(|&k| flex[k].1).sum();
+        if fr_sum <= 0.0 {
+            for &k in &unfrozen {
+                sizes[flex[k].0] = flex[k].2;
+            }
+            return;
+        }
+        let mut worst: Option<usize> = None;
+        let mut worst_deficit = 0.0f32;
+        for (pos, &k) in unfrozen.iter().enumerate() {
+            let share = remaining * flex[k].1 / fr_sum;
+            let deficit = flex[k].2 - share;
+            if deficit > worst_deficit {
+                worst_deficit = deficit;
+                worst = Some(pos);
+            }
+        }
+        match worst {
+            None => {
+                for &k in &unfrozen {
+                    sizes[flex[k].0] = remaining * flex[k].1 / fr_sum;
+                }
+                return;
+            }
+            Some(pos) => {
+                let k = unfrozen.remove(pos);
+                sizes[flex[k].0] = flex[k].2;
+                remaining -= flex[k].2;
+            }
+        }
+    }
+}
+
 /// Resolves tracks against a definite inner size (the container's content-box
 /// size in this axis); gaps are subtracted inside.
-fn resolve_definite(tracks: &[TrackBreadth], inner: f32, gap: f32) -> Vec<f32> {
+fn resolve_definite(tracks: &[LayoutTrackBreadth], inner: f32, gap: f32) -> Vec<f32> {
     let gaps_total = gap * tracks.len().saturating_sub(1) as f32;
     let available = (inner - gaps_total).max(0.0);
     let mut sizes = vec![0.0f32; tracks.len()];
     let mut fixed_sum = 0.0f32;
-    let mut fr_sum = 0.0f32;
+    // Flexible tracks as (index, fr weight, minimum size).
+    let mut flex: Vec<(usize, f32, f32)> = Vec::new();
     let mut auto = Vec::new();
     for (i, t) in tracks.iter().enumerate() {
         match *t {
-            TrackBreadth::Px(v) => {
+            LayoutTrackBreadth::Px(v) => {
                 sizes[i] = v.max(0.0);
                 fixed_sum += sizes[i];
             }
-            TrackBreadth::Percent(p) => {
+            LayoutTrackBreadth::Percent(p) => {
                 sizes[i] = (p / 100.0 * inner).max(0.0);
                 fixed_sum += sizes[i];
             }
-            TrackBreadth::Fr(f) => fr_sum += f.max(0.0),
-            TrackBreadth::Auto => auto.push(i),
-        }
-    }
-    let leftover = (available - fixed_sum).max(0.0);
-    if fr_sum > 0.0 {
-        for (i, t) in tracks.iter().enumerate() {
-            if let TrackBreadth::Fr(f) = *t {
-                sizes[i] = leftover * f / fr_sum;
+            LayoutTrackBreadth::Fr(f) => flex.push((i, f.max(0.0), 0.0)),
+            LayoutTrackBreadth::Auto => auto.push(i),
+            LayoutTrackBreadth::MinMax { min, max } => {
+                let min_px = min_basis_definite(min, inner);
+                match max {
+                    TrackBreadth::Fr(f) => flex.push((i, f.max(0.0), min_px)),
+                    TrackBreadth::Auto => {
+                        // Definite axis: an `auto` max is sized at the min.
+                        sizes[i] = min_px;
+                        fixed_sum += sizes[i];
+                    }
+                    fixed => {
+                        // Fixed max at face value, floored at the min (min
+                        // wins when larger). Never shrunk to fit: overflow
+                        // is kept (see module limitations).
+                        let max_px = fixed_bound(fixed, inner).unwrap_or(0.0);
+                        sizes[i] = max_px.max(min_px);
+                        fixed_sum += sizes[i];
+                    }
+                }
             }
         }
-    } else if !auto.is_empty() {
-        let each = leftover / auto.len() as f32;
-        for &i in &auto {
-            sizes[i] = each;
+    }
+    let leftover = available - fixed_sum;
+    if flex.iter().any(|&(_, w, _)| w > 0.0) {
+        distribute_flexible(&mut sizes, &flex, leftover);
+    } else {
+        // No positive flexible weight (the historical `fr_sum == 0` case):
+        // zero-weight flexible tracks sit at their minimum, and `auto`
+        // tracks share what is left.
+        for &(i, _, min_px) in &flex {
+            sizes[i] = min_px;
+        }
+        if !auto.is_empty() {
+            let each = leftover.max(0.0) / auto.len() as f32;
+            for &i in &auto {
+                sizes[i] = each;
+            }
         }
     }
     sizes
 }
 
 /// Resolves tracks when the container's size in this axis is indefinite.
-fn resolve_indefinite(tracks: &[TrackBreadth], content: &[f32]) -> Vec<f32> {
+fn resolve_indefinite(tracks: &[LayoutTrackBreadth], content: &[f32]) -> Vec<f32> {
     tracks
         .iter()
         .enumerate()
         .map(|(i, t)| match *t {
-            TrackBreadth::Px(v) => v.max(0.0),
-            TrackBreadth::Percent(_) => 0.0,
-            TrackBreadth::Fr(_) | TrackBreadth::Auto => content[i].max(0.0),
+            LayoutTrackBreadth::Px(v) => v.max(0.0),
+            LayoutTrackBreadth::Percent(_) => 0.0,
+            LayoutTrackBreadth::Fr(_) | LayoutTrackBreadth::Auto => content[i].max(0.0),
+            LayoutTrackBreadth::MinMax { min, max } => {
+                let min_px = min_basis_indefinite(min);
+                match max {
+                    // Fixed max: `%` resolves to zero (no basis), `px` keeps
+                    // its size; either way the min floors the result.
+                    TrackBreadth::Px(v) => v.max(0.0).max(min_px),
+                    TrackBreadth::Percent(_) => min_px,
+                    // Flexible/content max: largest measured content,
+                    // floored at the min.
+                    TrackBreadth::Fr(_) | TrackBreadth::Auto => content[i].max(0.0).max(min_px),
+                }
+            }
         })
         .collect()
 }
@@ -278,8 +443,11 @@ pub(crate) fn layout_grid_children(
         return content_top;
     }
     let style = b.style;
-    let declared_cols = style.grid_template_columns;
-    let declared_rows = style.grid_template_rows;
+    // Layout-owned track overrides win over the computed-style lists (the
+    // override is the only way to supply `minmax()` tracks today).
+    let declared_cols =
+        declared_tracks(style.grid_template_columns, b.extras.grid_template_columns);
+    let declared_rows = declared_tracks(style.grid_template_rows, b.extras.grid_template_rows);
 
     // Track counts: authored tracks plus any tracks a positive line requires.
     let mut ncols = declared_cols.len().max(1);

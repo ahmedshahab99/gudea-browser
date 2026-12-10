@@ -25,8 +25,12 @@
 //! grid`/`inline-grid`, track lists, gaps and numeric line/span placement,
 //! parsed by `gudea_css::grid` and consumed by `gudea-layout`). Media query
 //! evaluation ([`media`], used by the
-//! cascade) and custom properties with `var()` ([`variables`]) are
-//! **Implemented and tested** — see each module's documented subset.
+//! cascade), `@supports` evaluation against the frozen property registry
+//! ([`supports`]), `@property` registration (initial values, `inherits`,
+//! `"<length>"`/`"<color>"`/`"<number>"`/`"*"` syntax validation) and the
+//! `env(safe-area-inset-*)` subset against the viewport, and custom
+//! properties with `var()` ([`variables`]) are **Implemented and tested** —
+//! see each module's documented subset.
 //! Math functions `calc()`/`min()`/`max()`/`clamp()` are evaluated into
 //! computed [`style::SizeValue`]s with unit checks and deterministic errors
 //! ([`math`]). Transition/animation **property lists** and pure cubic-bezier
@@ -50,6 +54,7 @@ pub mod math;
 pub mod media;
 pub mod page;
 pub mod style;
+pub mod supports;
 pub mod values;
 
 pub(crate) mod cascade;
@@ -70,3 +75,4 @@ pub use math::{eval_math, MathAxis, MathBasis, MathError, MathExpr, MathUnit, MA
 pub use media::Viewport;
 pub use page::{page_style, page_style_from_rule, resolve_length};
 pub use style::{BreakValue, ComputedStyle, DisplayMode, PageMargins, PageStyle, StyleEngine};
+pub use supports::matches_supports_condition;

@@ -29,15 +29,20 @@ use crate::chrome::{
 };
 use crate::devtools_ui::{route_key, KeyRoute, OverlayFocus};
 use crate::navigation::{
-    source_for_location, source_label, title_for, AddressInput, InputAction, InputKey,
+    download_url, source_for_location, source_label, strip_download_prefix, title_for,
+    AddressInput, InputAction, InputKey,
 };
 use crate::options::{PageSource, UiOptions};
 use crate::palette::{Command, CommandPalette, PaletteAction, PaletteKey};
-use crate::panels::{load_panel_data, panel_html, PanelData, PanelKey, PanelKind, PanelState};
+use crate::panels::{
+    download_rows, load_panel_data, panel_html, PanelData, PanelKey, PanelKind, PanelState,
+    MAX_PANEL_ROWS,
+};
 use crate::pixels::{block_on, pad_rows, padded_row_bytes, ROW_ALIGNMENT};
 use crate::process_navigator::ProcessBackedNavigator;
 use crate::scripts::PrivacyStats;
 use crate::settings::{self, Settings};
+use crate::shell_downloads::ProductionShellDownloads;
 
 /// Fullscreen-triangle vertex shader and nearest-filtered texture sample.
 const SHADER: &str = "
@@ -103,6 +108,7 @@ pub fn viewport_for_resize(width: u32, height: u32) -> Viewport {
         width: width.max(1) as f32,
         height: height.max(1) as f32,
         device_pixel_ratio: 1.0,
+        ..Viewport::default()
     }
 }
 
@@ -196,6 +202,7 @@ pub fn run(options: UiOptions) -> Result<(), String> {
         profile,
         app_settings,
         options.process_backed,
+        options.download_dir.clone(),
     )?;
 
     event_loop
@@ -247,7 +254,10 @@ pub fn run(options: UiOptions) -> Result<(), String> {
                     WindowEvent::RedrawRequested => app.draw(),
                     _ => {}
                 },
-                Event::AboutToWait => app.draw(),
+                Event::AboutToWait => {
+                    app.pump_downloads();
+                    app.draw();
+                }
                 _ => {}
             }
         })
@@ -301,6 +311,10 @@ struct App {
     /// Opt-in process-backed navigation demonstration (off by default).
     /// Children are NOT sandboxed; the child's hash is data only.
     process_navigator: ProcessBackedNavigator,
+    /// Shell downloads (`download:<url>` entries): an in-memory manager
+    /// over the network transport, writing files into the download
+    /// directory. Records are not persisted to the profile store.
+    downloads: ProductionShellDownloads,
     /// Last process-backed dispatch/fallback status, for diagnostics.
     process_status: Option<String>,
     /// One cached render per tab; `None` until that tab is first displayed.
@@ -334,6 +348,7 @@ impl App {
         profile: std::path::PathBuf,
         app_settings: Settings,
         process_backed: bool,
+        download_dir: Option<std::path::PathBuf>,
     ) -> Result<Self, String> {
         let viewport_width = viewport.width.max(1.0) as u32;
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
@@ -462,6 +477,12 @@ impl App {
                 .map_err(|error| format!("gudea-window: process supervisor unavailable: {error}"))?
                 .with_enabled(process_backed);
 
+        // Downloads default to <profile>/downloads (the same profile the
+        // panels read), unless --download-dir chose another directory.
+        let download_dir = download_dir.unwrap_or_else(|| profile.join("downloads"));
+        let downloads = ProductionShellDownloads::production(download_dir)
+            .map_err(|error| format!("gudea-window: cannot initialise downloads: {error}"))?;
+
         let tabs = BrowserTabs::new(source_label(&source), source);
         let tab_count = tabs.len();
         let pages = vec![None; tab_count];
@@ -487,6 +508,7 @@ impl App {
             clear_status: None,
             process_navigator,
             process_status: None,
+            downloads,
             pages,
             originals: vec![None; tab_count],
             chrome: RenderedChrome {
@@ -659,11 +681,57 @@ impl App {
                     self.panel_data = data;
                     let counts = self.panel_data.counts();
                     self.panels[index].clamp_selections(&counts);
+                    // Shell downloads live in memory, not in the profile
+                    // store the load above reads; overlay them so the
+                    // downloads panel shows this session's real records.
+                    self.refresh_shell_download_rows();
                 }
                 Err(error) => eprintln!("{error}"),
             }
         }
         self.sync_chrome();
+    }
+
+    /// Replace the downloads panel rows with this session's shell-download
+    /// records (most recent first, like the profile load). A no-op while the
+    /// shell has no records, so persisted `downloads.log` rows stay visible
+    /// until a session download exists.
+    fn refresh_shell_download_rows(&mut self) {
+        let mut records = self.downloads.list();
+        if records.is_empty() {
+            return;
+        }
+        records.reverse();
+        records.truncate(MAX_PANEL_ROWS);
+        self.panel_data.downloads = download_rows(&records);
+        let index = self.tabs.active_index();
+        let counts = self.panel_data.counts();
+        self.panels[index].clamp_selections(&counts);
+    }
+
+    /// Pump shell downloads on `AboutToWait`, before drawing. When a record
+    /// completed or failed, refresh the (possibly open) downloads panel rows
+    /// from the shell records and recomposite; errors are logged by the
+    /// pump itself and never panic the event loop.
+    fn pump_downloads(&mut self) {
+        let report = self.downloads.pump();
+        if report.changed() {
+            self.refresh_shell_download_rows();
+            self.sync_chrome();
+        }
+    }
+
+    /// Enqueue one `download:<url>` entry. The transfer itself happens on
+    /// the next `AboutToWait` pump, like every other active record.
+    fn enqueue_download(&mut self, url: &str) -> Result<(), String> {
+        let id = self
+            .downloads
+            .enqueue(url)
+            .map_err(|error| format!("gudea-window: cannot enqueue download {url}: {error}"))?;
+        eprintln!("gudea-window: download {id} queued for {url}");
+        self.input.clear();
+        self.address_focused = false;
+        Ok(())
     }
 
     /// Routes a key while a panel owns input. Enter on a history/bookmark row
@@ -725,6 +793,12 @@ impl App {
             }
             InputAction::Navigate(location) => {
                 if let Err(error) = self.go_to_location(&location) {
+                    eprintln!("{error}");
+                }
+                self.sync_chrome();
+            }
+            InputAction::Download(url) => {
+                if let Err(error) = self.enqueue_download(&url) {
                     eprintln!("{error}");
                 }
                 self.sync_chrome();
@@ -916,9 +990,18 @@ impl App {
         Ok(())
     }
 
-    /// Handles built-in `about:` locations, then normal URLs/paths.
+    /// Handles `download:<url>` locations, built-in `about:` pages, then
+    /// normal URLs/paths. A `download:` location with no valid http(s) /
+    /// file URL is an error, never a navigation or a file path.
     fn go_to_location(&mut self, location: &str) -> Result<(), String> {
-        if location.eq_ignore_ascii_case("about:welcome") {
+        if strip_download_prefix(location).is_some() {
+            match download_url(location) {
+                Some(url) => self.enqueue_download(url),
+                None => Err(format!(
+                    "gudea-window: {location:?} is not a download: expected download:<http(s):// or file:// URL>"
+                )),
+            }
+        } else if location.eq_ignore_ascii_case("about:welcome") {
             self.open_builtin(PageSource::Welcome, crate::options::welcome_html())
         } else if location.eq_ignore_ascii_case("about:settings") {
             self.open_settings()

@@ -28,6 +28,10 @@
 //! - Declaration values starting with a math function parsed into
 //!   [`crate::math::MathExpr`] (additive; raw value still serialized) —
 //!   **Implemented and tested**.
+//! - `@property` descriptor bodies parsed into
+//!   [`crate::property::PropertyRule`] (additive; raw block still
+//!   serialized; malformed rules record an error and stay unregistered) —
+//!   **Implemented and tested**.
 //! - Declaration parsing with `!important` detection; invalid declarations
 //!   dropped and recorded as errors — **Implemented and tested**.
 //! - Custom properties (`--x: ...`) preserved verbatim with their raw
@@ -208,6 +212,10 @@ impl<'a> Parser<'a> {
         let prelude_start = self.pos;
         let prelude_end;
         let mut block = AtRuleBlock::None;
+        // Byte offset of the `{` opening a raw block in the source, used to
+        // anchor `@property` descriptor-work errors (their positions are
+        // relative to the raw block text, which starts at that `{`).
+        let mut block_start_byte = 0usize;
         loop {
             match self.peek() {
                 None => {
@@ -229,6 +237,7 @@ impl<'a> Parser<'a> {
                         block = AtRuleBlock::Rules(rules);
                     } else {
                         let (open, close) = self.consume_block_range();
+                        block_start_byte = self.tokens.get(open).map(|t| t.start).unwrap_or(0);
                         let end = close.map(|c| c + 1).unwrap_or(self.tokens.len());
                         block = AtRuleBlock::Raw(self.raw_slice(open, end));
                     }
@@ -313,6 +322,39 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
+        // `@property` bodies are descriptor lists (not rule lists), so they
+        // are retained as raw text for serialization. Parse the
+        // syntax/inherits/initial-value descriptors into additive structured
+        // data on top of that raw text. A malformed rule records an error
+        // and yields `property_rule: None` ("not registered" to the engine);
+        // the rule stays in the AST so serialization round-trips.
+        let property_rule = if name.eq_ignore_ascii_case("property") {
+            match &block {
+                AtRuleBlock::Raw(text) => {
+                    match crate::property::parse_property_rule(&prelude, text) {
+                        Ok(rule) => Some(rule),
+                        Err(e) => {
+                            let position = if e.position == 0 {
+                                self.tokens
+                                    .get(prelude_start)
+                                    .map(|t| t.start)
+                                    .unwrap_or(block_start_byte)
+                            } else {
+                                block_start_byte + e.position
+                            };
+                            self.err(position, format!("invalid @property rule: {}", e.message));
+                            None
+                        }
+                    }
+                }
+                _ => {
+                    self.err_here("invalid @property rule: missing descriptor block");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         Some(AtRule {
             name,
             prelude,
@@ -321,6 +363,7 @@ impl<'a> Parser<'a> {
             layer,
             container,
             page,
+            property_rule,
             block,
         })
     }

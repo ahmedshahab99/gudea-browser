@@ -185,6 +185,16 @@ impl AxTree {
         self.get(self.find_by_node(node)?)
     }
 
+    /// Crate-internal view of the DOM-to-accessibility reverse index.
+    ///
+    /// Used by the diff/action core to derive stable node keys; exposed only
+    /// within the crate because the index is an implementation detail of the
+    /// tree's current build (see [`AxTree::find_by_node`] for the public
+    /// one-way lookup).
+    pub(crate) fn dom_map(&self) -> &HashMap<NodeId, AxNodeId> {
+        &self.by_node
+    }
+
     /// Node ids in deterministic pre-order DFS order.
     pub fn flatten(&self) -> Vec<AxNodeId> {
         crate::query::flatten(self)

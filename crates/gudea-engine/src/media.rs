@@ -35,11 +35,13 @@
 //!
 //! # Non-goals
 //!
-//! No `@supports`, no container queries, no `or`/`not` *conditions*, no
+//! No container queries, no `or`/`not` *conditions*, no
 //! `calc()`, no full Media Queries L4 feature set, no
 //! `resolution` unit table beyond the four above, and no reactive
 //! re-evaluation on viewport resize (the caller supplies the viewport for
-//! each `compute()` call).
+//! each `compute()` call). `@supports` conditions are evaluated separately
+//! by [`crate::supports`]; the viewport's safe-area insets only feed the
+//! `env()` subset in [`crate::variables`].
 
 use gudea_css::media::{
     MediaComparison, MediaCondition, MediaFeature, MediaModifier, MediaQuery, MediaQueryList,
@@ -51,11 +53,25 @@ use gudea_css::media::{
 /// `width`/`height` are CSS pixels; `device_pixel_ratio` is physical pixels
 /// per CSS pixel (e.g. `2.0` for a HiDPI display). The default is an
 /// 800×600 CSS-pixel viewport at DPR 1.
+///
+/// `safe_area_inset_*` are the CSS `env()` safe-area insets in CSS pixels
+/// (see [`crate::variables`] for the `env()` subset). They default to `0`,
+/// which the `env()` evaluator also treats as "not provided" (an explicit
+/// `0` inset therefore does not shadow an `env()` fallback — a documented
+/// subset divergence, since a plain `f32` cannot distinguish the two).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Viewport {
     pub width: f32,
     pub height: f32,
     pub device_pixel_ratio: f32,
+    /// `env(safe-area-inset-top)` in CSS px (default `0`).
+    pub safe_area_inset_top: f32,
+    /// `env(safe-area-inset-right)` in CSS px (default `0`).
+    pub safe_area_inset_right: f32,
+    /// `env(safe-area-inset-bottom)` in CSS px (default `0`).
+    pub safe_area_inset_bottom: f32,
+    /// `env(safe-area-inset-left)` in CSS px (default `0`).
+    pub safe_area_inset_left: f32,
 }
 
 impl Default for Viewport {
@@ -64,6 +80,10 @@ impl Default for Viewport {
             width: 800.0,
             height: 600.0,
             device_pixel_ratio: 1.0,
+            safe_area_inset_top: 0.0,
+            safe_area_inset_right: 0.0,
+            safe_area_inset_bottom: 0.0,
+            safe_area_inset_left: 0.0,
         }
     }
 }
@@ -219,6 +239,7 @@ mod tests {
             width: 800.0,
             height: 600.0,
             device_pixel_ratio: 2.0,
+            ..Viewport::default()
         };
         assert!(matches("(min-width: 800px)", vp));
         assert!(matches("(max-width: 800px)", vp));
@@ -232,11 +253,13 @@ mod tests {
             width: 600.0,
             height: 800.0,
             device_pixel_ratio: 1.0,
+            ..Viewport::default()
         };
         let landscape = Viewport {
             width: 800.0,
             height: 600.0,
             device_pixel_ratio: 1.0,
+            ..Viewport::default()
         };
         assert!(matches("(orientation: portrait)", portrait));
         assert!(!matches("(orientation: landscape)", portrait));
@@ -261,6 +284,7 @@ mod tests {
             width: 700.0,
             height: 500.0,
             device_pixel_ratio: 2.0,
+            ..Viewport::default()
         };
         assert!(matches("(width >= 700px)", vp));
         assert!(matches("(width >= 699px)", vp));

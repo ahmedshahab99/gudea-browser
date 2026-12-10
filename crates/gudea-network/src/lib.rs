@@ -188,5 +188,15 @@ pub mod dns;
 pub mod fetch;
 pub mod h2;
 pub mod http;
+pub mod http3;
 pub mod https_first;
 pub mod websocket;
+
+pub use http3::{
+    decode_frame_header, decode_u64, decode_varint, encode_frame_header, encode_u64, encode_varint,
+    is_grease_frame_type, parse_alt_svc, select_from_alt_svc, select_from_alt_svc_header,
+    select_protocol, AltSvcEntry, FrameHeader, FrameType, H3Error, SelectedProtocol,
+    SelectionPolicy, FRAME_TYPE_CANCEL_PUSH, FRAME_TYPE_DATA, FRAME_TYPE_DUPLICATE_PUSH,
+    FRAME_TYPE_GOAWAY, FRAME_TYPE_HEADERS, FRAME_TYPE_MAX_PUSH_ID, FRAME_TYPE_PUSH_PROMISE,
+    FRAME_TYPE_SETTINGS, MAX_VARINT_VALUE,
+};

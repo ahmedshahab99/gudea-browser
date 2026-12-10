@@ -67,13 +67,71 @@ for how measurements are produced.
   `top`/`middle`/`bottom` against the line box using their margin-box height
   (5 geometry tests). Baseline stays top-aligned: no baseline metrics exist.
   `sub`/`super`/lengths remain unsupported.
+- **Downloads UI wiring**: new `gudea-ui::ShellDownloads` owns an in-memory
+  `DownloadManager` with injected transport and per-record sink factory;
+  `download:<url>` in the address bar enqueues (absolute http/https/`file://`
+  only), `--download-dir` picks the target directory (default
+  `<profile>/downloads`), and the window's `AboutToWait` pumps active
+  downloads synchronously into per-record `.part` file sinks, refreshing the
+  downloads panel on completion/failure. Shell records are memory-only and
+  lost on exit; `file://` downloads are not copied locally (no local-file
+  reader in the transport); no pause/cancel UI, threads or OS save dialog.
+- **Isolated-world P0 fixes**: `window_value` moved from shared host state to
+  per-`Runtime` ownership in `gudea-webapi` (isolated runtimes can no longer
+  overwrite the page window or each other's), content-script hint/chrome
+  installation is now saved/restored on the target runtime on both success
+  and error paths, and a minimal `chrome.runtime.id` / `chrome.runtime.getURL`
+  (`chrome-extension://<id>/…`, `..` segments rejected) is exposed during
+  synchronous content-script evaluation. Still not a security realm.
+- **Supervisor attestation gate + audit**: `ProcessSupervisor::send()` now
+  runs the same attestation gate as `dispatch()` before writing any bytes
+  (denied attempts write nothing), and every send/dispatch attempt appends
+  exactly one record to a read-only decision audit log (monotonic sequence
+  numbers, typed allow/deny reasons; no wall clock). Children remain NOT
+  sandboxed; the attestation model has no expiry/revocation states.
+- **AX diff/action core**: pure `diff()` over two built AX trees
+  (Added/Removed/Updated with aspect flags, DOM-id keys with path fallback,
+  deterministic ordering) and validated `apply()` for Focus/Activate/
+  Expand/Collapse actions with typed errors. No platform accessibility
+  bindings and no real dispatch.
+- **HTTP/3 data slice**: new dependency-free `gudea-network::http3` module —
+  RFC 9000 varint codec, HTTP/3 frame-type tags and frame-header codec
+  (unknown/grease types preserved), Alt-Svc discovery parsing, and pure
+  protocol selection. No QUIC transport, packets, sockets or crypto.
+- **JS Map/Set + prototype statics**: `Map`/`Set` (SameValueZero keys,
+  insertion order, `forEach`, live `keys()/values()/entries()` iterators,
+  iterable constructors), `Object.create` (data-descriptor subset),
+  `Object.getPrototypeOf`/`Object.setPrototypeOf`, and `__proto__` cycle
+  rejection with visited-set guards in every prototype walk. No `Symbol.*`;
+  Map/Set entries are opaque to the cycle collector (host must root them).
+- **`@supports` evaluation, `@property`/`env()` subsets**: `@supports`
+  conditions gate rules in the cascade (registry-validated declarations,
+  `not`/`and`/`or`/nesting; no `selector()`/`font-tech()`); `@property`
+  registers custom properties with `inherits` filtering, validated
+  initial values and syntax checks for `"*"`/`<length>`/`<color>`/
+  `<number>`; `env(safe-area-inset-*)` resolves from new `Viewport` fields
+  (a `0` inset counts as unset). `Viewport` gained safe-area fields with
+  `..Viewport::default()` fixes at existing literal sites.
+- **HTML fragment parsing**: `parse_fragment` with generic, table-family,
+  select, RCDATA (`title`/`textarea`) and RAWTEXT (`script`/`style`)
+  contexts, seeded through the ordinary insertion rules with scaffold
+  elements spliced out; unsupported contexts (incl. `template`) fall back
+  to generic. The returned document node is the fragment container (no
+  DocumentFragment type in `gudea-dom`).
+- **Grid `minmax()` layout sizing**: new layout-owned
+  `LayoutTrackBreadth::MinMax` track model with `LayoutExtras` overrides —
+  fixed-max tracks take `max(min, max)`, flexible-max tracks join fr
+  distribution with iterative freeze/redistribute at their floors.
+  Authored-CSS `minmax()` parsing in `gudea-css`/`gudea-engine` is still
+  pending (documented follow-up), so end-to-end `minmax()` is not claimed.
 - **Lint hygiene**: unused imports relocated into the test module that uses
   them; test-support `dead_code` and per-target `unused_crate_dependencies`
   warnings annotated with justification. No test behaviour changed.
 
 Verification: `cargo fmt --all -- --check` clean and the full
-`cargo test --workspace` run green after the mouse-link-clicking slice; no
-performance or compatibility count is claimed.
+`cargo test --workspace` run green after the nine-slice wave above:
+4517 tests passed, 0 failed, 25 ignored. No performance or compatibility
+count is claimed.
 
 ## Wave 16 (10 parallel squads)
 

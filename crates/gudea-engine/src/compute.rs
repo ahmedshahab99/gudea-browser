@@ -8,8 +8,10 @@
 //! 2. overridden by cascade winners per property (invalid values fall
 //!    through to the next candidate, per CSS), with `@media` conditions
 //!    evaluated against the caller's viewport ([`crate::media`]) and
-//!    `var()` substituted from the inherited custom-property environment
-//!    ([`crate::variables`]),
+//!    `var()`/`env()` substituted from the inherited custom-property
+//!    environment ([`crate::variables`], including `@property`
+//!    registration), with `@supports` blocks gated by
+//!    [`crate::supports`],
 //! 3. with inherited properties falling back to the parent's computed
 //!    value and everything else to its initial value.
 //!
@@ -130,13 +132,13 @@ struct ExpandedCandidates {
 }
 
 impl ExpandedCandidates {
-    fn from_candidates(candidates: Candidates<'_>, env: &CustomEnv) -> Self {
+    fn from_candidates(candidates: Candidates<'_>, env: &CustomEnv, viewport: Viewport) -> Self {
         let lists = candidates
             .into_lists()
             .into_iter()
             .map(|list| {
                 list.into_iter()
-                    .filter_map(|raw| variables::expand(raw, env))
+                    .filter_map(|raw| variables::expand(raw, env, viewport))
                     .collect()
             })
             .collect();
@@ -331,12 +333,15 @@ fn compute_element(
 ) -> ParentInfo {
     let Collected { candidates, custom } = cascade::collect(sheets, doc, id, viewport, container);
     // Custom properties inherit from the parent's resolved environment; own
-    // declarations override inherited ones at the same name.
+    // declarations override inherited ones at the same name. `@property`
+    // registrations (initial values, inheritance flag, syntax validation)
+    // and the viewport's env() insets are applied by `build_env`.
     let empty: CustomEnv = Vec::new();
     let inherited = parent.map(|p| &p.custom).unwrap_or(&empty);
-    let env = variables::build_env(inherited, custom);
-    // Substitute var() once, before any property value parsing.
-    let cands = ExpandedCandidates::from_candidates(candidates, &env);
+    let registry = variables::build_registry(sheets);
+    let env = variables::build_env(inherited, custom, &registry, viewport);
+    // Substitute var()/env() once, before any property value parsing.
+    let cands = ExpandedCandidates::from_candidates(candidates, &env, viewport);
     let tag = doc.tag_name(id).unwrap_or("").to_ascii_lowercase();
     let init = ComputedStyle::default();
 

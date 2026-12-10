@@ -135,14 +135,16 @@
 //!   behaviour described above.
 //! * The adoption agency algorithm omits the sanitizer, fragment-abort and
 //!   insertion-target-redirection branches of the modern specification; no
-//!   sanitizer or fragment API exists in this builder. The "in scope" check
-//!   uses the default scope-boundary set only, except for the table-family
-//!   modes' dedicated "in table scope" check.
+//!   sanitizer exists in this builder. The "in scope" check uses the default
+//!   scope-boundary set only, except for the table-family modes' dedicated
+//!   "in table scope" check.
 //! * Foster parenting uses the table's parent when the table has one; the
 //!   fallback "insert into the element below the table on the stack" branch
-//!   is only relevant to fragment parsing, which is not exposed here. The
-//!   adoption agency itself still uses the element immediately below the
-//!   formatting element as its common ancestor.
+//!   is only reached in fragment parsing with a parentless scaffold table,
+//!   which the fragment seed stack prevents in practice (the scaffold table
+//!   always has the scaffold `html` as its parent). The adoption agency
+//!   itself still uses the element immediately below the formatting element
+//!   as its common ancestor.
 //! * Table sub-elements placed by the table-family modes follow the standard
 //!   implied `tbody`/`tr` rules; template and frameset are still outside this
 //!   builder's subset.
@@ -184,10 +186,10 @@
 //! tested**, **Partially implemented**, **Planned**, **Blocked**.
 //!
 //! *Testing status (honest snapshot):* `cargo test -p gudea-html` passes all
-//! 198 tests: 3 unit tests, 43 tests in `tests/foreign_content.rs`, 42 tests
+//! 221 tests: 3 unit tests, 43 tests in `tests/foreign_content.rs`, 42 tests
 //! in `tests/table_modes.rs`, 32 tests in `tests/parsing.rs`, 29 tests in
-//! `tests/tokenizer.rs`, 28 tests in `tests/adoption_agency.rs`, 20 tests in
-//! `tests/forms.rs` and 1 doc test.
+//! `tests/tokenizer.rs`, 28 tests in `tests/adoption_agency.rs`, 23 tests in
+//! `tests/fragment.rs`, 20 tests in `tests/forms.rs` and 1 doc test.
 //! The earlier note that the tokenizer panicked with `unimplemented!()` was
 //! true only when the first parsing suite was written; it is no longer the
 //! case. Labels below describe what is actually exercised by those tests.
@@ -295,8 +297,24 @@
 //! * **`form="id"` association** — **Planned**. The form element pointer and
 //!   nested-form handling are implemented; the `form` attribute override is
 //!   not. Controls associate with their nearest ancestor `form`.
-//! * **Fragment parsing API** — **Planned**. There is no `parse_fragment`;
-//!   only whole-document parsing is exposed.
+//! * **Fragment parsing API** — **Implemented (documented subset)**.
+//!   [`parse_fragment`] parses content as the children of a context element
+//!   ([`FragmentContext`]) with the same insertion rules as documents, but
+//!   without creating implied `html`/`head`/`body` elements: a hidden
+//!   scaffold stack seeds the context's insertion mode(s) (for example
+//!   "in table" for a `table` context, so a bare `<tr>` implies a `tbody`;
+//!   RCDATA for `title`/`textarea`; RAWTEXT for `script`/`style`; "in
+//!   select" for `select`) and is spliced out of the finished tree. Because
+//!   `gudea-dom` has no DocumentFragment type, the returned `Document`'s
+//!   document node is the detached fragment container: its children are the
+//!   fragment's top-level nodes. Unsupported contexts (including
+//!   `template`, which stays out of scope) fall back to the generic in-body
+//!   context. `html`/`head`/`body` start tags and doctypes inside a fragment
+//!   are ignored with a parse error. One representation limit: a top-level
+//!   text node produced by a RAWTEXT context has no raw-text parent in the
+//!   container, so the DOM serializer escapes it like ordinary text;
+//!   RAWTEXT fragment round-trips are therefore not fixed points (RCDATA
+//!   contexts are, because character references decode on reparse).
 //! * **Incremental / chunked parsing** — **Planned**. `parse` consumes the
 //!   whole input in one pass; there is no streaming re-entrant parser.
 //! * **document.write** — **Blocked**. Requires a scripting engine, which the
@@ -380,6 +398,143 @@ pub fn parse_traced(html: &str) -> ParseTrace {
         tokens,
         tokenize_errors,
     }
+}
+
+/// The context element for fragment parsing: the element whose children the
+/// fragment source is parsed as if it were the content of.
+///
+/// Only the contexts listed here are modelled. [`FragmentContext::from_tag_name`]
+/// maps any other tag name (including `template`, which is out of scope) to
+/// [`FragmentContext::Generic`]; see the variant docs for the exact rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FragmentContext {
+    /// Generic in-body context: content parsed as if inside a `div`/`body`
+    /// (or any other ordinary element). This is also the documented fallback
+    /// for every unsupported context element name.
+    Generic,
+    /// Context element `table` ("in table" insertion mode). A bare `<tr>` or
+    /// cell in the fragment gets an implied `tbody` (and row), exactly as in
+    /// a document table, and misplaced content is foster-parented before the
+    /// (scaffold) table, which surfaces as fragment siblings.
+    Table,
+    /// Context element `tbody`, `thead` or `tfoot` ("in table body" mode),
+    /// represented by a scaffold `tbody` element.
+    TableBody,
+    /// Context element `tr` ("in row" mode): a bare cell stays a cell.
+    TableRow,
+    /// Context element `td` or `th` ("in cell" mode), represented by a
+    /// scaffold `td` element. Flow content follows the in-body rules.
+    TableCell,
+    /// Context element `select` ("in select" mode): only `option`/`optgroup`
+    /// structure is built; other tags are ignored with a parse error, as in
+    /// documents.
+    Select,
+    /// Context element `title` (RCDATA): the whole fragment is character
+    /// data with character references decoded; markup such as `<b>` stays
+    /// literal text up to a matching `</title>`.
+    Title,
+    /// Context element `textarea` (RCDATA). Unlike a real `<textarea>` start
+    /// tag in a document, no leading LF is stripped: the context element is
+    /// not a token, so the fragment is taken verbatim (with RCDATA decoding).
+    Textarea,
+    /// Context element `script` (RAWTEXT): fragment text is taken verbatim
+    /// with no character-reference decoding, up to a matching `</script>`.
+    Script,
+    /// Context element `style` (RAWTEXT), like [`FragmentContext::Script`].
+    Style,
+}
+
+impl Default for FragmentContext {
+    fn default() -> Self {
+        FragmentContext::Generic
+    }
+}
+
+impl FragmentContext {
+    /// Maps a context element tag name to a fragment context.
+    ///
+    /// The name is ASCII-lowercased and trimmed. Recognised names are
+    /// `table`, `tbody`/`thead`/`tfoot`, `tr`, `td`/`th`, `select`, `title`,
+    /// `textarea`, `script` and `style`. Every other name — including
+    /// `html`, `head`, `body`, `template`, unknown names and the empty
+    /// string — falls back to [`FragmentContext::Generic`].
+    pub fn from_tag_name(name: &str) -> Self {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "table" => FragmentContext::Table,
+            "tbody" | "thead" | "tfoot" => FragmentContext::TableBody,
+            "tr" => FragmentContext::TableRow,
+            "td" | "th" => FragmentContext::TableCell,
+            "select" => FragmentContext::Select,
+            "title" => FragmentContext::Title,
+            "textarea" => FragmentContext::Textarea,
+            "script" => FragmentContext::Script,
+            "style" => FragmentContext::Style,
+            _ => FragmentContext::Generic,
+        }
+    }
+
+    /// The representative context tag name for this context.
+    ///
+    /// [`FragmentContext::Generic`] reports `"body"`; `TableBody` reports
+    /// `"tbody"` and `TableCell` reports `"td"` (the scaffold element names).
+    pub fn tag_name(self) -> &'static str {
+        match self {
+            FragmentContext::Generic => "body",
+            FragmentContext::Table => "table",
+            FragmentContext::TableBody => "tbody",
+            FragmentContext::TableRow => "tr",
+            FragmentContext::TableCell => "td",
+            FragmentContext::Select => "select",
+            FragmentContext::Title => "title",
+            FragmentContext::Textarea => "textarea",
+            FragmentContext::Script => "script",
+            FragmentContext::Style => "style",
+        }
+    }
+}
+
+/// The result of parsing an HTML fragment.
+///
+/// `gudea-dom` has no DocumentFragment node type, so the fragment is
+/// represented by the returned [`Document`] itself: the document node is a
+/// detached container whose children are the fragment's top-level nodes, in
+/// order, with no implied `html`/`head`/`body` wrappers and no context
+/// element. `root` is always `document.root()`; serializing it with
+/// [`Document::serialize`] yields the fragment serialization (the
+/// `innerHTML` equivalent). Node ids are only meaningful in this document's
+/// arena.
+pub struct FragmentParseResult {
+    /// The document whose node is the detached fragment container.
+    pub document: Document,
+    /// The fragment container node (`document.root()`), whose children are
+    /// the fragment's top-level nodes.
+    pub root: NodeId,
+    /// Recoverable errors recorded during tree construction.
+    pub errors: Vec<ParseError>,
+}
+
+/// Parses `source` as the children of a context element named by `context`,
+/// without creating implied `html`/`head`/`body` elements.
+///
+/// The builder runs the same insertion rules as [`parse`], seeded with a
+/// hidden scaffold stack for the context element (see [`FragmentContext`]);
+/// the scaffold elements are spliced out of the finished tree, so only the
+/// fragment's own nodes remain, as children of [`FragmentParseResult::root`].
+/// `html`/`head`/`body` start tags and doctypes in the fragment are ignored
+/// with a parse error. Like [`parse`], this never fails on malformed input;
+/// only tree-construction errors are reported here.
+pub fn parse_fragment(source: &str, context: FragmentContext) -> FragmentParseResult {
+    let mut tokenizer = Tokenizer::new(source);
+    let mut builder = TreeBuilder::new_fragment(context, &mut tokenizer);
+    loop {
+        let token = tokenizer.next_token();
+        let eof = matches!(token, Token::EndOfFile);
+        builder.process(&token, &mut tokenizer);
+        if eof {
+            break;
+        }
+    }
+    builder.finish_fragment()
 }
 
 /// HTML void elements: inserted empty, never pushed on the open-element stack.
@@ -1029,6 +1184,14 @@ struct TreeBuilder {
     /// Set when a `<textarea>` is inserted. The HTML "ignore the next LF
     /// token" rule strips one leading newline from its RCDATA content.
     textarea_leading_lf: bool,
+    /// Fragment parsing (see [`parse_fragment`]): when set, no
+    /// `html`/`head`/`body` elements are created for the content, `ensure_*`
+    /// helpers are no-ops returning the current node, and the scaffold stack
+    /// recorded in `scaffolds` is spliced out of the finished tree.
+    fragment: bool,
+    /// Scaffold elements created to seed a fragment parse's insertion mode,
+    /// in stack order (shallowest first). Empty for document parses.
+    scaffolds: Vec<NodeId>,
 }
 
 impl TreeBuilder {
@@ -1049,6 +1212,96 @@ impl TreeBuilder {
             afe: Vec::new(),
             form_element: None,
             textarea_leading_lf: false,
+            fragment: false,
+            scaffolds: Vec::new(),
+        }
+    }
+
+    /// Seeds a fragment parse for `context`.
+    ///
+    /// A scaffold `html` element is placed on the open-element stack (as in
+    /// the standard's fragment algorithm; it also gives the adoption agency
+    /// a common ancestor below any top-level formatting element). The
+    /// context element itself is then built by feeding synthetic start-tag
+    /// tokens through the ordinary dispatch, so insertion-mode stacks,
+    /// active-formatting markers and the tokenizer's RAWTEXT/RCDATA switch
+    /// are exactly what the same markup would produce in a document — e.g.
+    /// the `tr` scaffold implies a `tbody` and switches to "in row". The
+    /// resulting open stack is recorded as the scaffold list; the elements
+    /// are removed from the tree again by [`Self::finish_fragment`].
+    fn new_fragment(context: FragmentContext, tokenizer: &mut Tokenizer) -> Self {
+        let mut builder = TreeBuilder::new();
+        builder.fragment = true;
+        let html = builder.document.create_element("html");
+        let root = builder.document.root();
+        builder.append(root, html);
+        builder.open.push(html);
+        builder.html = Some(html);
+        let chain: &[&str] = match context {
+            FragmentContext::Generic => &[],
+            FragmentContext::Table => &["table"],
+            FragmentContext::TableBody => &["table", "tbody"],
+            FragmentContext::TableRow => &["table", "tr"],
+            FragmentContext::TableCell => &["table", "tr", "td"],
+            FragmentContext::Select => &["select"],
+            FragmentContext::Title => &["title"],
+            FragmentContext::Textarea => &["textarea"],
+            FragmentContext::Script => &["script"],
+            FragmentContext::Style => &["style"],
+        };
+        for &tag in chain {
+            let token = Token::StartTag {
+                name: tag.to_string(),
+                attributes: Vec::new(),
+                self_closing: false,
+            };
+            builder.process(&token, tokenizer);
+        }
+        // The context element is not a start-tag token in the source, so the
+        // "ignore one leading LF" rule for a real <textarea> must not eat
+        // the fragment's first character.
+        builder.textarea_leading_lf = false;
+        builder.scaffolds = builder.open.clone();
+        builder
+    }
+
+    /// Finishes a fragment parse by splicing every scaffold element out of
+    /// the tree: each scaffold's children take its place in its parent, in
+    /// order, and the scaffold node is detached. Deepest scaffolds first, so
+    /// children promoted into a parent scaffold are promoted again when that
+    /// scaffold is spliced. Siblings foster-parented next to a scaffold (for
+    /// example text before a scaffold table) keep their position.
+    fn finish_fragment(mut self) -> FragmentParseResult {
+        let root = self.document.root();
+        while let Some(scaffold) = self.scaffolds.pop() {
+            match self.document.parent(scaffold) {
+                Some(parent) => {
+                    let children = self.document.children(scaffold).to_vec();
+                    for child in children {
+                        if let Err(e) = self.document.insert_before(parent, child, Some(scaffold)) {
+                            self.error(format!("fragment scaffold splice failed: {e}"));
+                        }
+                    }
+                    if let Err(e) = self.document.remove_child(parent, scaffold) {
+                        self.error(format!("fragment scaffold removal failed: {e}"));
+                    }
+                }
+                None => {
+                    // A scaffold detached by an exotic reparenting keeps its
+                    // children reachable at the fragment root.
+                    let children = self.document.children(scaffold).to_vec();
+                    for child in children {
+                        if let Err(e) = self.document.append_child(root, child) {
+                            self.error(format!("fragment scaffold splice failed: {e}"));
+                        }
+                    }
+                }
+            }
+        }
+        FragmentParseResult {
+            document: self.document,
+            root,
+            errors: self.errors,
         }
     }
 
@@ -1245,6 +1498,10 @@ impl TreeBuilder {
         public_id: Option<&str>,
         system_id: Option<&str>,
     ) {
+        if self.fragment {
+            self.error("<!DOCTYPE> ignored in fragment parsing");
+            return;
+        }
         if self.doctype_seen {
             self.error("duplicate <!DOCTYPE> ignored");
             return;
@@ -1293,6 +1550,14 @@ impl TreeBuilder {
                 Namespace::MathMl
             };
             self.insert_foreign_start(&name, attributes, self_closing, namespace);
+            return;
+        }
+        // In a fragment, document-structure start tags never create (or
+        // merge into) visible elements; the scaffold html element is removed
+        // from the finished tree, so their attributes would be lost either
+        // way. Ignore the token with a parse error.
+        if self.fragment && matches!(name.as_str(), "html" | "head" | "body") {
+            self.error(format!("<{name}> start tag ignored in fragment parsing"));
             return;
         }
         if self_closing && !is_void(&name) {
@@ -1692,6 +1957,10 @@ impl TreeBuilder {
                 self.error("stray </body> end tag ignored");
             }
             "html" => {
+                if self.fragment {
+                    self.error("stray </html> end tag ignored in fragment parsing");
+                    return;
+                }
                 if let Some(html) = self.html {
                     if self.open.contains(&html) {
                         // Likewise, `</html>` moves to "after after body"
@@ -2516,6 +2785,11 @@ impl TreeBuilder {
     }
 
     fn ensure_head(&mut self) -> NodeId {
+        if self.fragment {
+            // Fragment parsing has no head element: head-only elements are
+            // inserted at the current node instead (see `handle_start_tag`).
+            return self.current_node();
+        }
         if let Some(id) = self.head {
             if !self.open.contains(&id) {
                 self.open.push(id);
@@ -2531,6 +2805,12 @@ impl TreeBuilder {
     }
 
     fn ensure_body(&mut self) -> NodeId {
+        if self.fragment {
+            // Fragment parsing creates no body element: content goes to the
+            // current node (the scaffold stack), and `body` stays unset so
+            // the fragment checks keyed on it keep their in-body meaning.
+            return self.current_node();
+        }
         if let Some(id) = self.body {
             if !self.open.contains(&id) {
                 self.open.push(id);

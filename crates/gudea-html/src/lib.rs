@@ -7,7 +7,13 @@
 //!
 //! ```text
 //! source text -> Tokenizer -> Token stream -> tree_builder::parse -> Document
+//!                                          \-> tree_builder::parse_fragment -> fragment children
 //! ```
+//!
+//! [`parse_fragment`] parses a fragment as the children of a context element
+//! ([`tree_builder::FragmentContext`]) with no implied `html`/`head`/`body`
+//! wrappers; since `gudea-dom` has no DocumentFragment type, the returned
+//! document node is the detached fragment container.
 //!
 //! ## Status
 //!
@@ -25,7 +31,10 @@ pub mod tree_builder;
 
 pub use token::{Attribute, Token, TokenizeError};
 pub use tokenizer::Tokenizer;
-pub use tree_builder::{parse, parse_traced, ParseError, ParseResult, ParseTrace};
+pub use tree_builder::{
+    parse, parse_fragment, parse_traced, FragmentContext, FragmentParseResult, ParseError,
+    ParseResult, ParseTrace,
+};
 
 /// Tokenizes an entire input string in one pass.
 ///

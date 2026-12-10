@@ -25,8 +25,9 @@ pub trait StyleSource {
     fn style(&self, doc: &Document, id: NodeId) -> ComputedStyle;
 
     /// Supplies the layout-only extension inputs for element `id`
-    /// (min/max constraints, flex `order`, `align-content` and the
-    /// `space-evenly` `justify-content` value).
+    /// (min/max constraints, flex `order`, `align-content`, the
+    /// `space-evenly` `justify-content` value, and grid `minmax()` track
+    /// overrides).
     ///
     /// This has a default so existing implementors keep compiling: sources
     /// that do not model these properties get "no constraints". See

@@ -7,7 +7,10 @@
 //!   `join`, `slice`, `indexOf`, `includes`.
 //! - `String.prototype`: `charAt`, `indexOf`, `slice`, `substring`, `split`,
 //!   `toUpperCase`, `toLowerCase`, `trim`, `repeat`.
-//! - `Object`: `keys`, `values`, `entries`, `assign`.
+//! - `Object`: `keys`, `values`, `entries`, `assign`, `create`,
+//!   `getPrototypeOf`, `setPrototypeOf` (see "Prototype statics" below for
+//!   the exact descriptor subset and cycle semantics; `Map`/`Set` live in
+//!   [`crate::mapset`]).
 //! - `Math`: `abs`, `min`, `max`, `floor`, `ceil`, `round`, `pow`, `sqrt`,
 //!   `sign`, `trunc`. **`Math.random` is deliberately absent.**
 //! - Global conversion functions `Number`, `Boolean`, `String` and `Array.isArray`.
@@ -151,7 +154,7 @@ fn clamp_index(n: f64, len: usize) -> usize {
     (n.trunc() as usize).min(len)
 }
 
-fn same_value_zero(a: &Value, b: &Value) -> bool {
+pub(crate) fn same_value_zero(a: &Value, b: &Value) -> bool {
     if let (Value::Number(x), Value::Number(y)) = (a, b) {
         if x.is_nan() && y.is_nan() {
             return true;
@@ -872,6 +875,186 @@ fn object_assign(_this: Option<Value>, args: &[Value]) -> NativeResult {
     Ok(target)
 }
 
+// ---------------------------------------------------------------------------
+// Object prototype statics: create / getPrototypeOf / setPrototypeOf
+// ---------------------------------------------------------------------------
+//
+// Exact subset and semantics (honest divergences):
+//
+// - `Object.create(proto[, propertiesObject])`: `proto` must be an object or
+//   `null`, otherwise a catchable `TypeError` (a missing argument counts as
+//   `undefined` and is likewise a `TypeError`). The optional
+//   `propertiesObject` supports plain *data* descriptors: each own key's
+//   descriptor must be an object and only its `value` is read (default
+//   `undefined`). This engine has no property-attribute storage at all
+//   (writable/enumerable/configurable are **Planned** everywhere), so a
+//   descriptor that asks for anything the engine cannot represent —
+//   `enumerable: false`, `writable: false`, `configurable: false`, any
+//   `get`/`set` attribute, or an accessor `value` — fails with a clear
+//   catchable `TypeError` ("... is not supported") instead of being silently
+//   ignored. Attributes spelled `true` are accepted because engine data
+//   properties are always enumerable/writable/configurable in behavior.
+//   Non-object `propertiesObject` values (other than `undefined`, which
+//   means "no properties") are a `TypeError`.
+// - `Object.getPrototypeOf(obj)`: `obj` must be an object, otherwise a
+//   catchable `TypeError` (modern ECMA-262; there are no wrapper objects to
+//   fall back to, and this engine has no real `Object.prototype` object —
+//   ordinary literals have a null prototype link, a pre-existing model
+//   divergence, so `Object.getPrototypeOf({})` is `null` here).
+// - `Object.setPrototypeOf(obj, proto)`: non-object `obj`, or a `proto`
+//   that is neither an object nor `null`, is a catchable `TypeError`. On
+//   success it returns `obj`. If the new prototype chain would contain
+//   `obj` (a cycle), it returns `false` and leaves the prototype unchanged
+//   — the ECMA-262 `OrdinarySetPrototypeOf` result — rather than throwing.
+//   There are no integrity levels (`preventExtensions`/`freeze` are
+//   **Planned**), so extensibility never makes this return `false`.
+
+/// Define an own data property directly, bypassing setters and the
+/// `__proto__` legacy path (so a `"__proto__"` key from
+/// `Object.create(proto, { "__proto__": { value: x } })` is a plain own
+/// property, per spec `DefineProperty` semantics). Array-index keys go to
+/// the `elements` path, matching `set_property` in the interpreter.
+fn define_own_data(obj: &ObjectRef, key: &str, value: Value) {
+    let mut b = obj.borrow_mut();
+    if let Some(idx) = crate::value::parse_array_index(key) {
+        let idx = idx as usize;
+        if idx >= b.elements.len() {
+            b.elements.resize(idx + 1, None);
+        }
+        b.elements[idx] = Some(value);
+    } else {
+        if !b.props.contains_key(key) {
+            b.prop_order.push(key.to_string());
+        }
+        b.props.insert(key.to_string(), Property::Data(value));
+    }
+}
+
+/// Own property lookup for descriptor objects (no prototype walk): returns
+/// the raw [`Property`] stored directly on `desc`.
+fn own_property(desc: &Value, key: &str) -> Option<Property> {
+    match desc {
+        Value::Object(o) => o.borrow().props.get(key).cloned(),
+        _ => None,
+    }
+}
+
+/// Reject descriptor attributes this engine cannot represent (see the
+/// section comment above). `value` presence itself is fine.
+fn validate_descriptor(desc: &Value, key: &str) -> Result<(), JsError> {
+    let unsupported = |attr: &str| {
+        type_error(format!(
+            "Object.create: descriptor attribute '{attr}' for property '{key}' \
+             is not supported (property attributes are Planned)"
+        ))
+    };
+    // Accessor descriptors are not supported at all.
+    for attr in ["get", "set"] {
+        if own_property(desc, attr).is_some() {
+            return Err(unsupported(attr));
+        }
+    }
+    if matches!(own_property(desc, "value"), Some(Property::Accessor { .. })) {
+        return Err(type_error(format!(
+            "Object.create: accessor descriptor for property '{key}' \
+             is not supported (property attributes are Planned)"
+        )));
+    }
+    // Engine data properties behave as enumerable+writable+configurable, so
+    // only an explicit `false` (or an accessor form) is unrepresentable.
+    for attr in ["enumerable", "writable", "configurable"] {
+        match own_property(desc, attr) {
+            None => {}
+            Some(Property::Data(v)) => {
+                if !v.to_boolean() {
+                    return Err(unsupported(attr));
+                }
+            }
+            Some(Property::Accessor { .. }) => return Err(unsupported(attr)),
+        }
+    }
+    Ok(())
+}
+
+fn object_create(_this: Option<Value>, args: &[Value]) -> NativeResult {
+    let proto = match args.first() {
+        Some(Value::Object(p)) => Some(p.clone()),
+        Some(Value::Null) => None,
+        _ => {
+            return Err(type_error(
+                "Object.create: prototype must be an object or null",
+            ))
+        }
+    };
+    let obj = JsObject::ordinary(proto);
+    match args.get(1) {
+        None | Some(Value::Undefined) => {}
+        Some(props @ Value::Object(_)) => {
+            // Validate every descriptor before defining any (spec DefineProperties).
+            let mut defs: Vec<(String, Value)> = Vec::new();
+            for k in own_keys(props) {
+                let desc = get_raw(props, &k);
+                if !desc.is_object() {
+                    return Err(type_error(format!(
+                        "Object.create: property descriptor for '{k}' must be an object"
+                    )));
+                }
+                validate_descriptor(&desc, &k)?;
+                let v = get_raw(&desc, "value");
+                defs.push((k, v));
+            }
+            for (k, v) in defs {
+                define_own_data(&obj, &k, v);
+            }
+        }
+        Some(_) => {
+            return Err(type_error(
+                "Object.create: properties object must be an object",
+            ))
+        }
+    }
+    Ok(Value::Object(obj))
+}
+
+fn object_get_prototype_of(_this: Option<Value>, args: &[Value]) -> NativeResult {
+    match args.first() {
+        Some(Value::Object(o)) => Ok(match o.borrow().proto.clone() {
+            Some(p) => Value::Object(p),
+            None => Value::Null,
+        }),
+        _ => Err(type_error(
+            "Object.getPrototypeOf: argument must be an object",
+        )),
+    }
+}
+
+fn object_set_prototype_of(_this: Option<Value>, args: &[Value]) -> NativeResult {
+    let target = match args.first() {
+        Some(Value::Object(o)) => o.clone(),
+        _ => {
+            return Err(type_error(
+                "Object.setPrototypeOf: target must be an object",
+            ))
+        }
+    };
+    let proto = match args.get(1) {
+        Some(Value::Object(p)) => Some(p.clone()),
+        Some(Value::Null) => None,
+        _ => {
+            return Err(type_error(
+                "Object.setPrototypeOf: prototype must be an object or null",
+            ))
+        }
+    };
+    // Cycle: spec `OrdinarySetPrototypeOf` fails with `false`, not a throw;
+    // the current prototype is left unchanged.
+    if crate::value::would_create_proto_cycle(&target, &proto) {
+        return Ok(Value::Bool(false));
+    }
+    target.borrow_mut().proto = proto;
+    Ok(Value::Object(target))
+}
+
 fn find_index(key: &str) -> Option<usize> {
     crate::value::parse_array_index(key).map(|i| i as usize)
 }
@@ -1110,6 +1293,17 @@ pub(crate) fn install(global: &EnvRef, source: &str) {
     set_prop(&object_fn, "values", native("values", object_values));
     set_prop(&object_fn, "entries", native("entries", object_entries));
     set_prop(&object_fn, "assign", native("assign", object_assign));
+    set_prop(&object_fn, "create", native("create", object_create));
+    set_prop(
+        &object_fn,
+        "getPrototypeOf",
+        native("getPrototypeOf", object_get_prototype_of),
+    );
+    set_prop(
+        &object_fn,
+        "setPrototypeOf",
+        native("setPrototypeOf", object_set_prototype_of),
+    );
     Env::declare(global, "Object", object_fn, BindingKind::Builtin);
 
     // ---- Math -------------------------------------------------------------

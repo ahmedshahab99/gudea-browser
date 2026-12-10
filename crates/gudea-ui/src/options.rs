@@ -35,6 +35,9 @@ pub struct UiOptions {
     pub help: bool,
     /// Opt in to the process-backed navigation demonstration (default off).
     pub process_backed: bool,
+    /// Directory downloaded files are written to; `None` means the window
+    /// falls back to `<profile>/downloads` (see `--download-dir`).
+    pub download_dir: Option<PathBuf>,
 }
 
 impl Default for UiOptions {
@@ -46,6 +49,7 @@ impl Default for UiOptions {
             window_height: 800,
             help: false,
             process_backed: false,
+            download_dir: None,
         }
     }
 }
@@ -69,6 +73,16 @@ pub fn parse_args(args: &[String]) -> Result<UiOptions, String> {
                 }
                 out.viewport_width = value;
                 out.window_width = value;
+            }
+            "--download-dir" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or("gudea-window: --download-dir needs a value")?;
+                if raw.is_empty() {
+                    return Err("gudea-window: --download-dir must not be empty".to_string());
+                }
+                out.download_dir = Some(PathBuf::from(raw));
             }
             "--height" => {
                 i += 1;
@@ -125,7 +139,11 @@ pub fn usage() -> String {
         "gudea-window — GUDEA Browser native window (engine-rendered page)\n\
          \n\
          usage:\n\
-         \x20 gudea-window [file.html|http://host/path] [--width N] [--height N]\n\
+         \x20 gudea-window [file.html|http://host/path] [--width N] [--height N] [--download-dir DIR]\n\
+         \n\
+         --download-dir <path> chooses where files fetched via a\n\
+         `download:<url>` address-bar entry are written (default:\n\
+         <profile>/downloads). The directory is created on first use.\n\
          \n\
          --process-backed opts into a demonstration that reuses/spawns a child\n\
          across site boundaries and dispatches a typed IPC render request. The\n\
@@ -229,10 +247,29 @@ mod tests {
     }
 
     #[test]
+    fn download_dir_defaults_to_none_and_parses_a_value() {
+        assert_eq!(parse_args(&[]).unwrap().download_dir, None);
+        let opts = parse_args(&argv(&["--download-dir", "some/dir", "page.html"])).unwrap();
+        assert_eq!(opts.download_dir, Some(PathBuf::from("some/dir")));
+        assert_eq!(opts.source, PageSource::File(PathBuf::from("page.html")));
+        let opts = parse_args(&argv(&["page.html", "--download-dir", "C:\\dl"])).unwrap();
+        assert_eq!(opts.download_dir, Some(PathBuf::from("C:\\dl")));
+    }
+
+    #[test]
+    fn usage_documents_the_download_dir_option() {
+        let text = usage();
+        assert!(text.contains("--download-dir <path>"));
+        assert!(text.contains("download:<url>"));
+    }
+
+    #[test]
     fn rejects_bad_arguments() {
         assert!(parse_args(&argv(&["a.html", "b.html"])).is_err());
         assert!(parse_args(&argv(&["--width", "0"])).is_err());
         assert!(parse_args(&argv(&["--height", "x"])).is_err());
+        assert!(parse_args(&argv(&["--download-dir"])).is_err());
+        assert!(parse_args(&argv(&["--download-dir", ""])).is_err());
         assert!(parse_args(&argv(&["--bogus"])).is_err());
     }
 

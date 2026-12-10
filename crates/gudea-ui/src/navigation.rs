@@ -80,6 +80,8 @@ pub enum InputAction {
     OpenDownloads,
     /// Toggle process-backed mode (children are NOT sandboxed).
     ToggleProcessMode,
+    /// Enqueue a download for this URL (typed as `download:<url>`).
+    Download(String),
 }
 
 /// The typed address buffer. Printable characters append, Backspace pops one
@@ -136,7 +138,15 @@ impl AddressInput {
                 if self.buffer.is_empty() {
                     InputAction::None
                 } else {
-                    InputAction::Navigate(std::mem::take(&mut self.buffer))
+                    let buffer = std::mem::take(&mut self.buffer);
+                    // A valid `download:<url>` enqueues instead of navigating.
+                    // An invalid one falls through as Navigate so the window's
+                    // `go_to_location` can reject it with a logged error rather
+                    // than silently treating it as a local file path.
+                    match download_url(&buffer) {
+                        Some(url) => InputAction::Download(url.to_string()),
+                        None => InputAction::Navigate(buffer),
+                    }
                 }
             }
             InputKey::Escape => InputAction::Exit,
@@ -156,6 +166,41 @@ impl AddressInput {
             InputKey::ToggleProcessMode => InputAction::ToggleProcessMode,
             InputKey::Other => InputAction::None,
         }
+    }
+}
+
+/// Strip a case-insensitive `download:` prefix, returning the remainder
+/// (trimmed of surrounding whitespace). Returns `None` when the location does
+/// not start with the prefix. This is the raw split only: use
+/// [`download_url`] for the validated form the window accepts.
+pub fn strip_download_prefix(location: &str) -> Option<&str> {
+    let prefix = location.get(..9)?;
+    if prefix.eq_ignore_ascii_case("download:") {
+        Some(location[9..].trim())
+    } else {
+        None
+    }
+}
+
+/// The validated download URL carried by a `download:<url>` location.
+///
+/// The remainder is used as-is only when it is an absolute `http://` /
+/// `https://` URL (see [`is_url`]) or a `file://` URL (scheme matched
+/// case-insensitively). Everything else — an empty remainder, a bare host or
+/// relative path (`download:example.com/a.bin`, `download:file.txt`), or a
+/// non-HTTP scheme (`ftp://...`) — is rejected as `None`: there is no current
+/// page base available here to resolve a relative form against, and guessing
+/// one would download the wrong resource.
+pub fn download_url(location: &str) -> Option<&str> {
+    let rest = strip_download_prefix(location)?;
+    if rest.is_empty() {
+        return None;
+    }
+    let lower = rest.to_ascii_lowercase();
+    if is_url(rest) || lower.starts_with("file://") {
+        Some(rest)
+    } else {
+        None
     }
 }
 
@@ -459,5 +504,97 @@ mod tests {
             InputAction::OpenDownloads
         );
         assert_eq!(input.buffer(), "a");
+    }
+
+    #[test]
+    fn download_prefix_is_stripped_case_insensitively() {
+        assert_eq!(
+            strip_download_prefix("download:https://a.test/f.bin"),
+            Some("https://a.test/f.bin")
+        );
+        assert_eq!(
+            strip_download_prefix("DOWNLOAD:https://a.test/f.bin"),
+            Some("https://a.test/f.bin")
+        );
+        assert_eq!(
+            strip_download_prefix("Download:  https://a.test/f.bin "),
+            Some("https://a.test/f.bin")
+        );
+        assert_eq!(strip_download_prefix("download:"), Some(""));
+        assert_eq!(strip_download_prefix("downloads:https://a.test"), None);
+        assert_eq!(strip_download_prefix("xdownload:https://a.test"), None);
+        assert_eq!(strip_download_prefix("https://a.test/f.bin"), None);
+        assert_eq!(strip_download_prefix("é:https://a.test"), None);
+    }
+
+    #[test]
+    fn download_url_accepts_only_absolute_http_https_and_file_urls() {
+        assert_eq!(
+            download_url("download:http://a.test/f.bin"),
+            Some("http://a.test/f.bin")
+        );
+        assert_eq!(
+            download_url("download:HTTPS://a.test/f.bin?q=1"),
+            Some("HTTPS://a.test/f.bin?q=1")
+        );
+        assert_eq!(
+            download_url("download:file:///C:/tmp/f.bin"),
+            Some("file:///C:/tmp/f.bin")
+        );
+        assert_eq!(
+            download_url("DOWNLOAD:FILE://host/f.bin"),
+            Some("FILE://host/f.bin")
+        );
+    }
+
+    #[test]
+    fn download_url_rejects_empty_relative_and_other_schemes() {
+        for location in [
+            "download:",
+            "download:   ",
+            "download:example.com/f.bin",
+            "download:f.bin",
+            "download:./f.bin",
+            "download:ftp://a.test/f.bin",
+            "download:https:a.test",
+            "https://a.test/f.bin",
+        ] {
+            assert_eq!(
+                download_url(location),
+                None,
+                "expected rejection: {location}"
+            );
+        }
+    }
+
+    #[test]
+    fn enter_on_a_download_location_yields_a_download_action() {
+        let mut input = AddressInput::new();
+        for c in "download:https://a.test/f.bin".chars() {
+            input.push_char(c);
+        }
+        assert_eq!(
+            input.process(InputKey::Enter),
+            InputAction::Download("https://a.test/f.bin".to_string())
+        );
+        assert!(input.is_empty(), "the buffer is consumed either way");
+    }
+
+    #[test]
+    fn enter_on_an_invalid_download_location_falls_through_to_navigation() {
+        // The window rejects `download:` locations that carry no valid URL
+        // with a logged error; it must never be treated as a file path.
+        let mut input = AddressInput::new();
+        for c in "download:example.com/f.bin".chars() {
+            input.push_char(c);
+        }
+        assert_eq!(
+            input.process(InputKey::Enter),
+            InputAction::Navigate("download:example.com/f.bin".to_string())
+        );
+        assert_eq!(
+            source_for_location("https://a.test"),
+            PageSource::Url("https://a.test".to_string())
+        );
     }
 }

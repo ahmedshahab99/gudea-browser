@@ -100,6 +100,7 @@ pub mod process_navigator;
 pub mod reader;
 pub mod scripts;
 pub mod settings;
+pub mod shell_downloads;
 pub mod window;
 
 pub use child::{
@@ -112,7 +113,9 @@ pub use chrome::{
 };
 pub use devtools_ui::{route_key, KeyRoute, OverlayFocus};
 pub use hit::{anchor_at, resolve_href, window_to_page};
-pub use navigation::{load_location, AddressInput, InputAction, InputKey};
+pub use navigation::{
+    download_url, load_location, strip_download_prefix, AddressInput, InputAction, InputKey,
+};
 pub use options::{parse_args, parse_child_mode, usage, PageSource, UiOptions};
 pub use palette::{palette_html, Command, CommandPalette, PaletteAction, PaletteKey};
 pub use panels::{
@@ -133,5 +136,9 @@ pub use settings::{
     clear_browsing_data, load_settings, save_settings, settings_controls, settings_html,
     settings_path, ClearReport, ControlKind, PrivacyMode, SettingControl, Settings, SettingsError,
     Theme,
+};
+pub use shell_downloads::{
+    download_target_filename, file_sink_factory, ProductionShellDownloads, ShellDownloads,
+    ShellPumpReport, SystemClock,
 };
 pub use window::{initial_viewport, load_source, load_source_for, run, viewport_for_resize};

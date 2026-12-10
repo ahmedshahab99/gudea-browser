@@ -1150,6 +1150,7 @@ pub fn render_html_source_with_privacy(
         width: width as f32,
         height: width as f32 * 3.0 / 4.0,
         device_pixel_ratio: 1.0,
+        ..Viewport::default()
     };
     render_html_source_with_privacy_in_viewport(source, viewport, policy)
 }

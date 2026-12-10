@@ -185,6 +185,7 @@ mod tests {
             width,
             height,
             device_pixel_ratio: 1.0,
+            ..Viewport::default()
         }
     }
 

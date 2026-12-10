@@ -612,6 +612,7 @@ mod tests {
                 width: 400.0,
                 height: 300.0,
                 device_pixel_ratio: 1.0,
+                ..Viewport::default()
             },
             perf,
             &SnapshotOptions::default(),

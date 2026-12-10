@@ -304,6 +304,14 @@ impl SupportsCondition {
 }
 
 impl SupportsDecl {
+    /// Canonical CSS serialization of just the value part (no parentheses,
+    /// no property name). The style engine feeds this to its property value
+    /// validators when evaluating a declaration test; re-tokenizing it
+    /// yields the same token sequence as [`SupportsDecl::value`].
+    pub fn value_to_css(&self) -> String {
+        tokens_to_css(&self.value)
+    }
+
     /// Canonical CSS serialization of `(property: value)`.
     pub fn to_css(&self) -> String {
         format!(

@@ -844,6 +844,7 @@ mod tests {
                 width: 480.0,
                 height: 360.0,
                 device_pixel_ratio: 1.0,
+                ..gudea_browser::Viewport::default()
             },
             Some(gudea_devtools::BUNDLED_BENCHMARK_JSON),
             &gudea_devtools::SnapshotOptions::default(),
@@ -863,6 +864,7 @@ mod tests {
                 width: 480.0,
                 height: 360.0,
                 device_pixel_ratio: 1.0,
+                ..gudea_browser::Viewport::default()
             },
             None,
             &gudea_devtools::SnapshotOptions::default(),

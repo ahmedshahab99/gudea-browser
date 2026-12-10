@@ -13,14 +13,19 @@
 //! environment. [`World::Isolated`] instead gives each extension a fresh
 //! interpreter via [`Runtime::isolated_from`] over the same shared DOM,
 //! console, timers, storage and event registry. This avoids global-name
-//! collisions between page and extension scripts.
+//! collisions between page and extension scripts. Isolation is real at the
+//! *data* level: each isolated runtime owns its own globals and its own
+//! `window` object (see `gudea_webapi::Runtime::isolated_from`), so a script
+//! mutating its isolated globals/`window` cannot touch the page's — and two
+//! extensions' isolated worlds cannot see each other's mutations.
 //!
 //! Even in isolated mode this is **not** a JavaScript realm or a security
 //! boundary: wrapper objects, console, timers, events and storage are shared,
 //! and DOM mutations remain visible to the page. The permission decision made
 //! here is a **host-side gate** deciding *whether* a script is injected; it
-//! does not sandbox the script after injection. No `chrome.*` / `browser.*`
-//! extension API objects are installed.
+//! does not sandbox the script after injection. The only extension API
+//! surface installed is the minimal `chrome.runtime` described below; there
+//! is no `browser.*` object and no messaging/storage extension API.
 //!
 //! # Permissions and auditing
 //!
@@ -36,11 +41,37 @@
 //!
 //! The engine has no real `document.currentScript`. Without any engine or
 //! webapi change, the runner sets a best-effort data property before each
-//! evaluation: `document.__gudeaCurrentScript = { extension, file, url }` and
-//! deletes it afterwards. It is a plain JS value, observable only for the
-//! duration of that script's synchronous evaluation; treat it as a diagnostic
-//! hint, **not** as a trusted identity or as the standard API. Disable it with
-//! [`ContentScriptRunner::with_current_script_hint`].
+//! evaluation: `document.__gudeaCurrentScript = { extension, file, url }`.
+//! Around the evaluation the runner *saves* any pre-existing value of that
+//! property (and of the `chrome` global, below) into a stash variable, and
+//! afterwards — on the **same runtime the script ran on**, and whether the
+//! script succeeded or threw — restores the saved value, or deletes the
+//! property / clears the global when there was none. In
+//! [`World::Isolated`] mode nothing is ever installed on, or deleted from,
+//! the page runtime, so an isolated run leaves the page's `window`, globals
+//! and document properties exactly as they were. It is a plain JS value,
+//! observable only for the duration of that script's synchronous evaluation;
+//! treat it as a diagnostic hint, **not** as a trusted identity or as the
+//! standard API. Disable it with
+//! [`ContentScriptRunner::with_current_script_hint`] (when disabled the
+//! runner does not touch the hint property at all).
+//!
+//! # Minimal `chrome.runtime`
+//!
+//! During each content script's synchronous evaluation — in both worlds —
+//! the runner additionally installs a minimal `chrome.runtime` object on the
+//! target runtime (as the bare `chrome` global and as `window.chrome`):
+//! `chrome.runtime.id` is the extension's id string (e.g. `"ext-1"`), and
+//! `chrome.runtime.getURL(path)` returns
+//! `chrome-extension://<extension-id>/<path>` with safe joining: the input
+//! is always treated as a path relative to the extension root, empty and
+//! `.` segments are dropped (so leading and repeated slashes collapse), and
+//! any `..` segment — or a non-string argument — throws a `TypeError`
+//! instead of being silently normalized away (the *reject* policy; see the
+//! tests). That is the whole surface: no messaging, storage, tabs or other
+//! `chrome.*`/`browser.*` APIs. Like the hint, the object is removed (and
+//! any pre-existing page `chrome` value restored) when the script finishes,
+//! so it is never left behind on the hosting runtime.
 //!
 //! Console output is attributed by slicing the shared captured-console buffer
 //! around each `eval`, so lines written during a script are credited to the
@@ -351,19 +382,34 @@ impl ContentScriptRunner {
                         .get_mut(&extension)
                         .expect("isolated world was not created for a matched extension"),
                 };
-                if self.current_script_hint {
-                    let _ = target.eval(&install_hint(extension, &file, url));
-                }
+                // Install the data hint (unless disabled) and the minimal
+                // `chrome.runtime` on the *target* runtime only, saving any
+                // pre-existing page values first. In isolated mode the page
+                // runtime is never touched here.
+                let _ = target.eval(&install_extension_globals(
+                    extension,
+                    &file,
+                    url,
+                    self.current_script_hint,
+                ));
                 let result = target.eval(&text);
+                // Always clean up on the same target runtime — including
+                // when the script threw (`result` is `Err`): restore the
+                // saved hint/`chrome` values, or remove/clear them when
+                // there was no pre-existing value. (Previously this deletion
+                // ran on the page runtime even in isolated mode, which both
+                // left the hint behind in the isolated world and could
+                // delete a page-owned hint property.) Cleanup runs before
+                // the console snapshot below (it emits no console output);
+                // that ordering is also what releases the mutable borrow of
+                // the target for the shared `runtime.console()` read.
+                let _ = target.eval(&cleanup_extension_globals(self.current_script_hint));
                 let console_after = runtime.console();
                 let console = if console_after.len() > console_before {
                     console_after[console_before..].to_vec()
                 } else {
                     Vec::new()
                 };
-                if self.current_script_hint {
-                    let _ = runtime.eval("delete document.__gudeaCurrentScript;");
-                }
 
                 let outcome = match result {
                     Ok(_) => ScriptOutcome::Executed,
@@ -384,13 +430,127 @@ impl ContentScriptRunner {
     }
 }
 
-/// Builds the best-effort `document.currentScript`-like assignment.
-fn install_hint(extension: ExtensionId, file: &str, url: &str) -> String {
+/// Name of the stash global holding the pre-existing hint/`chrome` values
+/// for the duration of one script evaluation. It is cleared back to
+/// `undefined` by [`cleanup_extension_globals`]; a script that overwrites it
+/// only degrades cleanup to the safe defaults (clear `chrome`, delete the
+/// hint), never to touching a different runtime.
+const SAVED_STATE_KEY: &str = "__gudeaContentScriptSaved";
+
+/// Builds the snippet evaluated on the *target* runtime immediately before
+/// a content script: save any pre-existing `chrome`/`window.chrome`/hint
+/// values into the stash, install the best-effort
+/// `document.currentScript`-like data hint (unless disabled), and install
+/// the minimal `chrome.runtime` (`id` + `getURL`) as the bare `chrome`
+/// global and as `window.chrome`.
+fn install_extension_globals(
+    extension: ExtensionId,
+    file: &str,
+    url: &str,
+    hint_enabled: bool,
+) -> String {
+    let mut out = String::new();
+    // When the hint is disabled the stash does not even read the hint
+    // property, matching the documented "not touched at all" behaviour.
+    let (had_hint, hint_value) = if hint_enabled {
+        (
+            "\"__gudeaCurrentScript\" in document",
+            "document.__gudeaCurrentScript",
+        )
+    } else {
+        ("false", "undefined")
+    };
+    out.push_str(&format!(
+        "{key} = {{ \
+           hadChrome: typeof chrome !== \"undefined\", \
+           chrome: typeof chrome !== \"undefined\" ? chrome : undefined, \
+           hadWindowChrome: \"chrome\" in window, \
+           windowChrome: window.chrome, \
+           hadHint: {had_hint}, \
+           hint: {hint_value} \
+         }};\n",
+        key = SAVED_STATE_KEY,
+        had_hint = had_hint,
+        hint_value = hint_value,
+    ));
+    if hint_enabled {
+        out.push_str(&format!(
+            "document.__gudeaCurrentScript = {{ extension: {}, file: {}, url: {} }};\n",
+            js_string_literal(&extension.to_string()),
+            js_string_literal(file),
+            js_string_literal(url),
+        ));
+    }
+    // Minimal chrome.runtime. getURL policy (reject, do not normalize):
+    // the argument must be a string; it is split on '/', any '..' segment
+    // throws a TypeError, and empty/'.' segments are dropped, so the
+    // result is always `chrome-extension://<id>/<joined>` under the
+    // extension root — a leading '/' (or repeated slashes) collapses away.
+    let base = js_string_literal(&format!("chrome-extension://{}/", extension));
+    out.push_str(&format!(
+        "chrome = {{ runtime: {{ \
+           id: {id}, \
+           getURL: function (path) {{ \
+             if (typeof path !== \"string\") {{ \
+               throw new TypeError(\"chrome.runtime.getURL requires a string path\"); \
+             }} \
+             var parts = path.split(\"/\"); \
+             var out = []; \
+             for (var i = 0; i < parts.length; i++) {{ \
+               var seg = parts[i]; \
+               if (seg === \"..\") {{ \
+                 throw new TypeError(\"chrome.runtime.getURL path must not contain '..' segments\"); \
+               }} \
+               if (seg === \"\" || seg === \".\") {{ continue; }} \
+               out.push(seg); \
+             }} \
+             return {base} + out.join(\"/\"); \
+           }} \
+         }} }};\n",
+        id = js_string_literal(&extension.to_string()),
+        base = base,
+    ));
+    out.push_str("window.chrome = chrome;\n");
+    out
+}
+
+/// Builds the snippet evaluated on the *same target runtime* immediately
+/// after a content script — whether it succeeded or threw. Restores the
+/// stashed pre-existing `chrome`/`window.chrome` values (or clears them
+/// when there were none) and, when the hint is enabled, restores the
+/// stashed hint property (or deletes it). When the hint is disabled the
+/// hint property is not touched at all. If the stash was cleared or
+/// replaced by the script, cleanup falls back to those same safe defaults.
+fn cleanup_extension_globals(hint_enabled: bool) -> String {
+    let hint_restore = if hint_enabled {
+        format!(
+            "if ({key}.hadHint) {{ document.__gudeaCurrentScript = {key}.hint; }} \
+             else {{ delete document.__gudeaCurrentScript; }}\n",
+            key = SAVED_STATE_KEY,
+        )
+    } else {
+        String::new()
+    };
+    let hint_delete = if hint_enabled {
+        "delete document.__gudeaCurrentScript;\n".to_string()
+    } else {
+        String::new()
+    };
     format!(
-        "document.__gudeaCurrentScript = {{ extension: {}, file: {}, url: {} }};",
-        js_string_literal(&extension.to_string()),
-        js_string_literal(file),
-        js_string_literal(url),
+        "if (typeof {key} === \"object\" && {key} !== null) {{\n\
+           if ({key}.hadChrome) {{ chrome = {key}.chrome; }} else {{ chrome = undefined; }}\n\
+           if ({key}.hadWindowChrome) {{ window.chrome = {key}.windowChrome; }} \
+           else {{ delete window.chrome; }}\n\
+           {hint_restore}\
+           {key} = undefined;\n\
+         }} else {{\n\
+           chrome = undefined;\n\
+           delete window.chrome;\n\
+           {hint_delete}\
+         }}\n",
+        key = SAVED_STATE_KEY,
+        hint_restore = hint_restore,
+        hint_delete = hint_delete,
     )
 }
 
@@ -1239,7 +1399,7 @@ mod tests {
     }
 
     #[test]
-    fn no_extension_api_objects_are_installed() {
+    fn only_minimal_chrome_runtime_is_installed_during_execution() {
         let mut registry = ExtensionRegistry::new();
         install(
             &mut registry,
@@ -1250,7 +1410,11 @@ mod tests {
         let mut rt = Runtime::new();
         let src = source_map(&[("a.js", "console.log(typeof chrome, typeof browser);")]);
         ContentScriptRunner::new().run(&mut registry, PAGE, &mut rt, src);
-        assert_eq!(rt.console(), vec!["undefined undefined"]);
+        // During the script: the minimal `chrome` global exists, `browser`
+        // does not. Afterwards (shared world) neither is left behind.
+        assert_eq!(rt.console(), vec!["object undefined"]);
+        assert_eq!(debug(&mut rt, "typeof chrome"), "\"undefined\"");
+        assert_eq!(debug(&mut rt, "typeof browser"), "\"undefined\"");
     }
 
     // ---- 8b. isolated global environments (not a security realm) ---------
@@ -1582,5 +1746,340 @@ mod tests {
         clone.reset();
         assert!(runner.has_run(PAGE, ExtensionId::from_u64(1), "a.js"));
         assert!(!clone.has_run(PAGE, ExtensionId::from_u64(1), "a.js"));
+    }
+
+    // ---- 12. per-runtime window + hint/chrome cleanup + chrome.runtime ---
+
+    #[test]
+    fn two_isolated_runtimes_from_same_page_do_not_share_globals_or_window() {
+        let mut page = Runtime::new();
+        page.eval("window.marker = 'page'; var pageOnly = 1;")
+            .unwrap();
+        let mut iso_a = page.isolated_from();
+        let mut iso_b = page.isolated_from();
+
+        iso_a.eval("window.marker = 'a'; var onlyA = 2;").unwrap();
+        assert_eq!(debug(&mut iso_b, "typeof window.marker"), "\"undefined\"");
+        assert_eq!(debug(&mut iso_b, "typeof onlyA"), "\"undefined\"");
+        assert_eq!(debug(&mut iso_b, "typeof pageOnly"), "\"undefined\"");
+
+        iso_b.eval("window.marker = 'b';").unwrap();
+        assert_eq!(debug(&mut iso_a, "window.marker"), "\"a\"");
+        assert_eq!(debug(&mut page, "window.marker"), "\"page\"");
+        assert_eq!(debug(&mut page, "typeof onlyA"), "\"undefined\"");
+    }
+
+    #[test]
+    fn isolated_extensions_do_not_share_window_mutations_via_runner() {
+        let mut registry = ExtensionRegistry::new();
+        install(
+            &mut registry,
+            "[\"https://example.com/*\"]",
+            "[\"a.js\"]",
+            true,
+        );
+        install(
+            &mut registry,
+            "[\"https://example.com/*\"]",
+            "[\"b.js\"]",
+            true,
+        );
+        let mut rt = Runtime::new();
+        rt.eval("window.marker = 'page-marker'; var pageOnly = 'P';")
+            .unwrap();
+        let src = source_map(&[
+            (
+                "a.js",
+                "console.log('a-sees', typeof window.marker); \
+                 window.marker = 'from-a'; var onlyA = 'A';",
+            ),
+            (
+                "b.js",
+                "console.log('b-sees', typeof window.marker, typeof onlyA); \
+                 window.marker = 'from-b';",
+            ),
+        ]);
+        let report = ContentScriptRunner::new().with_world(World::Isolated).run(
+            &mut registry,
+            PAGE,
+            &mut rt,
+            src,
+        );
+        assert_eq!(report.error_count(), 0);
+        assert_eq!(
+            rt.console(),
+            vec!["a-sees undefined", "b-sees undefined undefined"]
+        );
+        assert_eq!(debug(&mut rt, "window.marker"), "\"page-marker\"");
+        assert_eq!(debug(&mut rt, "typeof onlyA"), "\"undefined\"");
+        assert_eq!(debug(&mut rt, "pageOnly"), "\"P\"");
+    }
+
+    #[test]
+    fn isolated_run_leaves_page_window_hint_and_chrome_unchanged_on_error() {
+        let mut registry = ExtensionRegistry::new();
+        install(
+            &mut registry,
+            "[\"https://example.com/*\"]",
+            "[\"a.js\"]",
+            true,
+        );
+        let mut rt = Runtime::new();
+        rt.eval(
+            "window.marker = 'page-marker'; \
+             document.__gudeaCurrentScript = 'page-own-hint'; \
+             chrome = { runtime: { id: 'page-chrome' } }; \
+             window.chrome = chrome; \
+             var pageVar = 'page-var';",
+        )
+        .unwrap();
+        let src = source_map(&[(
+            "a.js",
+            "window.marker = 'iso-marker'; \
+             document.__gudeaCurrentScript = 'iso-hint'; \
+             chrome.runtime.id = 'iso-chrome'; \
+             var pageVar = 'hacked'; \
+             throw new Error('boom');",
+        )]);
+        let report = ContentScriptRunner::new().with_world(World::Isolated).run(
+            &mut registry,
+            PAGE,
+            &mut rt,
+            src,
+        );
+        assert_eq!(report.error_count(), 1);
+        // The page global state is exactly as it was before the run, even
+        // though the isolated script overwrote all of these names (in its
+        // own world) and then threw.
+        assert_eq!(debug(&mut rt, "window.marker"), "\"page-marker\"");
+        assert_eq!(
+            debug(&mut rt, "document.__gudeaCurrentScript"),
+            "\"page-own-hint\""
+        );
+        assert_eq!(debug(&mut rt, "chrome.runtime.id"), "\"page-chrome\"");
+        assert_eq!(
+            debug(&mut rt, "window.chrome.runtime.id"),
+            "\"page-chrome\""
+        );
+        assert_eq!(debug(&mut rt, "pageVar"), "\"page-var\"");
+    }
+
+    #[test]
+    fn isolated_run_leaves_page_without_hint_or_chrome_after_success() {
+        let mut registry = ExtensionRegistry::new();
+        install(
+            &mut registry,
+            "[\"https://example.com/*\"]",
+            "[\"a.js\"]",
+            true,
+        );
+        let mut rt = Runtime::new();
+        rt.eval("window.marker = 'page-marker';").unwrap();
+        let src = source_map(&[(
+            "a.js",
+            "console.log(typeof window.marker, \
+                          typeof document.__gudeaCurrentScript, \
+                          typeof chrome); \
+             window.marker = 'iso'; \
+             document.__gudeaCurrentScript = 'iso-hint';",
+        )]);
+        let report = ContentScriptRunner::new().with_world(World::Isolated).run(
+            &mut registry,
+            PAGE,
+            &mut rt,
+            src,
+        );
+        assert_eq!(report.error_count(), 0);
+        // Inside the isolated world: the page's window.marker is not
+        // inherited, while hint + chrome are installed for the script.
+        assert_eq!(rt.console(), vec!["undefined object object"]);
+        // On the page afterwards: nothing was installed or left behind.
+        assert_eq!(debug(&mut rt, "window.marker"), "\"page-marker\"");
+        assert_eq!(
+            debug(&mut rt, "typeof document.__gudeaCurrentScript"),
+            "\"undefined\""
+        );
+        assert_eq!(debug(&mut rt, "typeof chrome"), "\"undefined\"");
+        assert_eq!(debug(&mut rt, "typeof window.chrome"), "\"undefined\"");
+    }
+
+    #[test]
+    fn shared_run_restores_page_hint_and_chrome_afterwards() {
+        let mut registry = ExtensionRegistry::new();
+        let id = install(
+            &mut registry,
+            "[\"https://example.com/*\"]",
+            "[\"a.js\"]",
+            true,
+        );
+        let mut rt = Runtime::new();
+        rt.eval(
+            "document.__gudeaCurrentScript = 'page-own-hint'; \
+             chrome = { runtime: { id: 'page-chrome' } }; \
+             window.chrome = chrome; \
+             var pageVar = 'page-var';",
+        )
+        .unwrap();
+        let src = source_map(&[(
+            "a.js",
+            "console.log(document.__gudeaCurrentScript.extension, \
+                          chrome.runtime.id, \
+                          window.chrome.runtime.id, \
+                          pageVar);",
+        )]);
+        let report = ContentScriptRunner::new().run(&mut registry, PAGE, &mut rt, src);
+        assert_eq!(report.error_count(), 0);
+        assert_eq!(rt.console(), vec![format!("{0} {0} {0} page-var", id)]);
+        // Shared world intentionally runs on the page runtime, but the
+        // runner's own hint/chrome installations are still restored away.
+        assert_eq!(
+            debug(&mut rt, "document.__gudeaCurrentScript"),
+            "\"page-own-hint\""
+        );
+        assert_eq!(debug(&mut rt, "chrome.runtime.id"), "\"page-chrome\"");
+        assert_eq!(
+            debug(&mut rt, "window.chrome.runtime.id"),
+            "\"page-chrome\""
+        );
+    }
+
+    #[test]
+    fn shared_world_still_sees_page_globals_and_window() {
+        let mut registry = ExtensionRegistry::new();
+        install(
+            &mut registry,
+            "[\"https://example.com/*\"]",
+            "[\"a.js\"]",
+            true,
+        );
+        let mut rt = Runtime::new();
+        rt.eval("var pageValue = 'from-page'; window.marker = 'page-marker';")
+            .unwrap();
+        let src = source_map(&[(
+            "a.js",
+            "console.log(pageValue, window.marker); \
+             window.marker = 'shared-write'; var sharedGlobal = 5;",
+        )]);
+        let report = ContentScriptRunner::new().run(&mut registry, PAGE, &mut rt, src);
+        assert_eq!(report.error_count(), 0);
+        assert_eq!(rt.console(), vec!["from-page page-marker"]);
+        // Shared-world writes are deliberately visible to later page scripts.
+        assert_eq!(debug(&mut rt, "window.marker"), "\"shared-write\"");
+        assert_eq!(debug(&mut rt, "sharedGlobal"), "5");
+    }
+
+    #[test]
+    fn chrome_runtime_id_is_the_extension_id_per_isolated_world() {
+        let mut registry = ExtensionRegistry::new();
+        let first = install(
+            &mut registry,
+            "[\"https://example.com/*\"]",
+            "[\"a.js\"]",
+            true,
+        );
+        let second = install(
+            &mut registry,
+            "[\"https://example.com/*\"]",
+            "[\"b.js\"]",
+            true,
+        );
+        let mut rt = Runtime::new();
+        let src = source_map(&[
+            (
+                "a.js",
+                "console.log(chrome.runtime.id, window.chrome.runtime.id);",
+            ),
+            (
+                "b.js",
+                "console.log(chrome.runtime.id, window.chrome.runtime.id);",
+            ),
+        ]);
+        let report = ContentScriptRunner::new().with_world(World::Isolated).run(
+            &mut registry,
+            PAGE,
+            &mut rt,
+            src,
+        );
+        assert_eq!(report.error_count(), 0);
+        assert_eq!(
+            rt.console(),
+            vec![format!("{0} {0}", first), format!("{0} {0}", second)]
+        );
+        assert_eq!(first.to_string(), "ext-1");
+        assert_eq!(second.to_string(), "ext-2");
+    }
+
+    #[test]
+    fn chrome_runtime_exposes_no_messaging_or_storage_surface() {
+        let mut registry = ExtensionRegistry::new();
+        install(
+            &mut registry,
+            "[\"https://example.com/*\"]",
+            "[\"a.js\"]",
+            true,
+        );
+        let mut rt = Runtime::new();
+        let src = source_map(&[(
+            "a.js",
+            "console.log(typeof chrome.runtime.sendMessage, \
+                          typeof chrome.storage, \
+                          typeof chrome.tabs, \
+                          typeof chrome.runtime.getURL);",
+        )]);
+        let report = ContentScriptRunner::new().with_world(World::Isolated).run(
+            &mut registry,
+            PAGE,
+            &mut rt,
+            src,
+        );
+        assert_eq!(report.error_count(), 0);
+        assert_eq!(rt.console(), vec!["undefined undefined undefined function"]);
+    }
+
+    #[test]
+    fn chrome_runtime_get_url_joins_safely_and_rejects_traversal() {
+        let mut registry = ExtensionRegistry::new();
+        let id = install(
+            &mut registry,
+            "[\"https://example.com/*\"]",
+            "[\"a.js\"]",
+            true,
+        );
+        let mut rt = Runtime::new();
+        let src = source_map(&[(
+            "a.js",
+            "console.log(chrome.runtime.getURL('content.js')); \
+             console.log(chrome.runtime.getURL('/content.js')); \
+             console.log(chrome.runtime.getURL('a/b/c.js')); \
+             console.log(chrome.runtime.getURL('/a//b/./c.js')); \
+             console.log(chrome.runtime.getURL('')); \
+             try { chrome.runtime.getURL('../secret.js'); console.log('no-throw'); } \
+             catch (e) { console.log('threw'); } \
+             try { chrome.runtime.getURL('a/../../b'); console.log('no-throw'); } \
+             catch (e) { console.log('threw'); } \
+             try { chrome.runtime.getURL(42); console.log('no-throw'); } \
+             catch (e) { console.log('threw'); }",
+        )]);
+        let report = ContentScriptRunner::new().with_world(World::Isolated).run(
+            &mut registry,
+            PAGE,
+            &mut rt,
+            src,
+        );
+        assert_eq!(report.error_count(), 0);
+        let base = format!("chrome-extension://{}/", id);
+        assert_eq!(
+            rt.console(),
+            vec![
+                format!("{}content.js", base),
+                format!("{}content.js", base),
+                format!("{}a/b/c.js", base),
+                format!("{}a/b/c.js", base),
+                base,
+                "threw".to_string(),
+                "threw".to_string(),
+                "threw".to_string(),
+            ]
+        );
     }
 }

@@ -300,6 +300,7 @@ pub fn build_workloads(
         width: width as f32,
         height: VIEWPORT_HEIGHT,
         device_pixel_ratio: 1.0,
+        ..Viewport::default()
     };
 
     // Flexbox, float and grid layout workloads each own a prepared pipeline.

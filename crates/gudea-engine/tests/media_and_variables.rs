@@ -67,6 +67,7 @@ fn vp(w: f32, h: f32, dpr: f32) -> Viewport {
         width: w,
         height: h,
         device_pixel_ratio: dpr,
+        ..Viewport::default()
     }
 }
 
@@ -365,14 +366,18 @@ fn malformed_media_prelude_excludes_the_block() {
 }
 
 #[test]
-fn other_at_rules_are_still_skipped() {
+fn container_without_size_is_skipped_but_supports_applies() {
     let (doc, div) = simple_doc();
     let mut engine = StyleEngine::new();
     add(
         &mut engine,
         "@supports (display: grid) { div { color: red } } @container (min-width: 1px) { div { color: green } }",
     );
-    assert_eq!(engine.compute(&doc, div).color, Color::BLACK);
+    assert_eq!(
+        engine.compute(&doc, div).color,
+        red(),
+        "@supports (display: grid) holds; @container without a size never matches"
+    );
 }
 
 #[test]

@@ -68,7 +68,10 @@
 //!   The `Error` family has real prototypes (`instanceof` works),
 //!   `Function.prototype.call`/`apply` work for JS and native functions,
 //!   and [`crate::json`] supplies `JSON.parse`/`JSON.stringify`.
-//!   `Map`/`Set`/`globalThis`, boxed wrappers and full property attributes —
+//!   [`crate::mapset`] supplies `Map`/`Set` (documented subset, incl.
+//!   `Object.create`/`getPrototypeOf`/`setPrototypeOf` cycle semantics in
+//!   [`crate::builtins`]).
+//!   `globalThis`, boxed wrappers and full property attributes —
 //!   **Planned**. [`crate::promise`] supplies `Promise` and the host-driven
 //!   microtask queue.
 //! - Property attributes (writable/enumerable/configurable), symbols,
@@ -651,6 +654,7 @@ fn install_builtins(global: &EnvRef, source: &str) -> HashMap<String, ObjectRef>
     let error_protos = crate::builtins::install_error_constructors(global);
     crate::builtins::install_function_global(global, source);
     crate::builtins::install(global, source);
+    crate::mapset::install(global, source);
     crate::json::install(global, source);
     crate::promise::install(global, source);
     error_protos
@@ -2050,7 +2054,12 @@ impl Interp {
             Value::Object(o) => Some(o.clone()),
             _ => None,
         };
+        // Cycle-guarded: a forged prototype cycle ends the walk as `false`.
+        let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
         while let Some(o) = cur {
+            if !seen.insert(Rc::as_ptr(&o) as usize) {
+                return Ok(Value::Bool(false));
+            }
             let next = o.borrow().proto.clone();
             if let Some(n) = &next {
                 if std::rc::Rc::ptr_eq(n, &proto) {
@@ -2679,7 +2688,14 @@ impl Interp {
         span: Span,
     ) -> Result<Value, JsError> {
         let mut cur = o.clone();
+        // Cycle guard: a forged prototype cycle (direct Rust `proto`
+        // writes) must terminate as "not found", never loop. JS-level
+        // cycles are rejected at set time (see `set_property`).
+        let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
         loop {
+            if !seen.insert(Rc::as_ptr(&cur) as usize) {
+                return Ok(Value::Undefined);
+            }
             let (own, proto) = {
                 let obj = cur.borrow();
                 let own = if let Some(idx) = parse_array_index(key) {
@@ -2802,13 +2818,21 @@ impl Interp {
             }
             None => {}
         }
-        // `__proto__` setter (documented minimal path).
+        // `__proto__` setter (documented minimal path; legacy accessor
+        // semantics): only an object or `null` is accepted — any other
+        // value is ignored — and a prototype that would create a cycle is
+        // rejected (the assignment is a silent no-op, matching the legacy
+        // setter returning `false`; the prototype is left unchanged).
         if key == "__proto__" {
-            let mut obj = o.borrow_mut();
-            obj.proto = match value {
-                Value::Object(p) => Some(p),
-                _ => None,
+            let new_proto = match &value {
+                Value::Object(p) => Some(p.clone()),
+                Value::Null => None,
+                _ => return Ok(()),
             };
+            if crate::value::would_create_proto_cycle(&o, &new_proto) {
+                return Ok(());
+            }
+            o.borrow_mut().proto = new_proto;
             return Ok(());
         }
         // Array `length`.
@@ -2819,9 +2843,13 @@ impl Interp {
             obj.elements.resize(n, None);
             return Ok(());
         }
-        // Inherited accessor setter?
+        // Inherited accessor setter? (cycle-guarded walk, as in reads)
         let mut cur = o.borrow().proto.clone();
+        let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
         while let Some(p) = cur {
+            if !seen.insert(Rc::as_ptr(&p) as usize) {
+                break;
+            }
             let (prop, next) = {
                 let obj = p.borrow();
                 (obj.props.get(key).cloned(), obj.proto.clone())
@@ -2944,7 +2972,12 @@ impl Interp {
     fn has_property(&mut self, base: &Value, key: &str) -> bool {
         if let Value::Object(o) = base {
             let mut cur = Some(o.clone());
+            // Cycle-guarded: a forged prototype cycle ends the walk.
+            let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
             while let Some(o) = cur {
+                if !seen.insert(Rc::as_ptr(&o) as usize) {
+                    return false;
+                }
                 let (found, proto) = {
                     let obj = o.borrow();
                     let found = if let Some(idx) = parse_array_index(key) {
@@ -3511,10 +3544,12 @@ impl Interp {
     }
 
     /// Minimal iteration values: arrays (holes → `undefined`), strings
-    /// (code points) and iterators produced by generator functions.
-    /// User-defined `Symbol.iterator` — **Planned**.
+    /// (code points), iterators produced by generator functions, and
+    /// `Map`/`Set` instances plus the iterators their prototype methods
+    /// return (see [`crate::mapset`]).
+    /// User-defined `Symbol.iterator` — **Planned** (no `Symbol` exists).
     fn iter_values(&mut self, v: &Value, span: Span) -> Result<Vec<Value>, JsError> {
-        if is_generator_iterator(v) {
+        if is_generator_iterator(v) || crate::mapset::is_mapset_iterator(v) {
             let mut out = Vec::new();
             loop {
                 let r = self.iterator_next(v, Value::Undefined, span)?;
@@ -3527,6 +3562,9 @@ impl Interp {
         }
         match v {
             Value::Object(o) => {
+                if let Some(items) = crate::mapset::iterable_snapshot(v) {
+                    return Ok(items);
+                }
                 let obj = o.borrow();
                 match &obj.kind {
                     ObjectKind::Array => Ok(obj
@@ -3536,7 +3574,7 @@ impl Interp {
                         .collect()),
                     _ => Err(self.terr(
                         format!(
-                            "{} is not iterable (arrays, strings and generators supported)",
+                            "{} is not iterable (arrays, strings, generators, Map and Set supported)",
                             v.to_debug_string()
                         ),
                         span,
@@ -3546,7 +3584,7 @@ impl Interp {
             Value::String(s) => Ok(s.chars().map(|c| Value::str(c.to_string())).collect()),
             _ => Err(self.terr(
                 format!(
-                    "{} is not iterable (arrays, strings and generators supported)",
+                    "{} is not iterable (arrays, strings, generators, Map and Set supported)",
                     v.to_debug_string()
                 ),
                 span,
@@ -3684,6 +3722,14 @@ fn is_array_iterator(v: &Value) -> bool {
         find_property_raw(v, ARRAY_ITERATOR_MARKER),
         Some(Property::Data(Value::Bool(true)))
     )
+}
+
+/// True for values this engine's minimal iteration protocol can drive via
+/// `next()`: generator iterators and array iterators (Map/Set iterators are
+/// recognized by [`crate::mapset`] separately). Used by the `Map`/`Set`
+/// constructor iterable handling in [`crate::mapset`].
+pub(crate) fn is_engine_iterator(v: &Value) -> bool {
+    is_generator_iterator(v) || is_array_iterator(v)
 }
 
 fn iterator_result(value: Value, done: bool) -> Value {
@@ -3846,15 +3892,21 @@ impl Interp {
         }
     }
 
-    /// `yield*` over an array, string or generator iterator. Delegation state
-    /// (including cached `next()` results) lives in the trace so replay never
-    /// advances the delegated iterator twice.
+    /// `yield*` over an array, string, generator iterator or `Map`/`Set`
+    /// (and their iterators). Delegation state (including cached `next()`
+    /// results) lives in the trace so replay never advances the delegated
+    /// iterator twice.
     fn eval_yield_star(&mut self, value: Value, id: usize, span: Span) -> Result<Value, JsError> {
         let mut ds = match trace_delegate(id) {
             Some(d) => d,
             None => {
-                let iterator = if is_generator_iterator(&value) || is_array_iterator(&value) {
+                let iterator = if is_generator_iterator(&value)
+                    || is_array_iterator(&value)
+                    || crate::mapset::is_mapset_iterator(&value)
+                {
                     value.clone()
+                } else if let Some(it) = crate::mapset::make_iterator(&value) {
+                    it
                 } else {
                     self.make_array_iterator(&value, span)?
                 };
@@ -3933,7 +3985,7 @@ impl Interp {
             _ => {
                 return Err(self.terr(
                     format!(
-                        "{} is not iterable (arrays, strings and generators supported)",
+                        "{} is not iterable (arrays, strings, generators, Map and Set supported)",
                         value.to_debug_string()
                     ),
                     span,
@@ -3967,7 +4019,10 @@ impl Interp {
         arg: Value,
         span: Span,
     ) -> Result<(Value, bool, Value), JsError> {
-        if !is_generator_iterator(iter) && !is_array_iterator(iter) {
+        if !is_generator_iterator(iter)
+            && !is_array_iterator(iter)
+            && !crate::mapset::is_mapset_iterator(iter)
+        {
             return Err(self.terr("value is not an iterator", span));
         }
         let next = self.get_property(iter, "next", span)?;

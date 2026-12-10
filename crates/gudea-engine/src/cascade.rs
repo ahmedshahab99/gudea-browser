@@ -38,7 +38,14 @@
 //!   enclosing rule's selector ([`gudea_css::expand_selector_list`]) before
 //!   matching, so `& .child` and `.parent &` work and `&` never needs a
 //!   special case in the matcher.
-//! - `@supports` and other at-rules remain skipped (documented non-goals).
+//! - Rules inside an `@supports` block are flattened **only** when the
+//!   parsed condition holds for this engine ([`crate::supports`]): known
+//!   property with a valid value (or a deferred `var()`/`env()` value).
+//!   Nesting composes to the same extent as `@media` nesting, because
+//!   gating happens at every level of the walk (`@supports` inside
+//!   `@media`, inside a style rule, and vice versa all require every
+//!   enclosing condition to hold).
+//! - Other at-rules remain skipped (documented non-goals).
 //!
 //! # Custom properties
 //!
@@ -76,7 +83,8 @@
 //!
 //! - `@import` is not fetched/processed — **Planned**.
 //! - Unknown property names are ignored (normal CSS behavior).
-//! - `@supports` conditions are not evaluated — **Planned**.
+//! - `@supports` tests for custom properties (`--x: …`) are unsupported in
+//!   this subset (see [`crate::supports`]).
 //! - Only a single layer level is tracked for nested `@layer a { @layer b { … } }`
 //!   (the innermost name is used); full dotted layer names are **Planned**.
 
@@ -377,6 +385,17 @@ fn walk_at<'a>(
         walk_rules(inner, next, parent, out);
         return;
     }
+    if at.name.eq_ignore_ascii_case("supports") {
+        let cond = match at.supports.as_ref() {
+            Some(cond) => cond,
+            None => return, // malformed prelude: never matches
+        };
+        if !crate::supports::matches_supports_condition(cond) {
+            return;
+        }
+        walk_rules(inner, ctx, parent, out);
+        return;
+    }
     if at.name.eq_ignore_ascii_case("container") {
         let size = match ctx.container {
             Some(size) => size,
@@ -392,7 +411,7 @@ fn walk_at<'a>(
         walk_rules(inner, ctx, parent, out);
         return;
     }
-    // @supports and all other at-rules are skipped (documented non-goal).
+    // All other at-rules are skipped (documented non-goal).
 }
 
 /// The UA-origin `display` default for a lower-cased element tag name.

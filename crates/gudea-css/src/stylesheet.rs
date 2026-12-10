@@ -32,6 +32,9 @@
 //! - Structured [`crate::math::MathExpr`] on declarations whose value starts
 //!   with `calc()`/`min()`/`max()`/`clamp()` (raw value retained for
 //!   serialization) — **Implemented and tested**.
+//! - Structured [`crate::property::PropertyRule`] on `@property` at-rules
+//!   (raw prelude/block retained for serialization) — **Implemented and
+//!   tested**.
 //! - `@import` / `@charset` / `@namespace` stored as at-rules with raw
 //!   preludes — **Implemented and tested** (preludes are not interpreted).
 //! - Custom property values preserved verbatim (raw source text) —
@@ -136,6 +139,12 @@ pub struct AtRule {
     /// whose `size`/`margin` descriptors were recognized as data. Additive:
     /// serialization always uses `prelude` and `block` verbatim.
     pub page: Option<crate::page::PageRule>,
+    /// Structured [`crate::property::PropertyRule`], present only for
+    /// `@property` rules whose `syntax`/`inherits`/`initial-value`
+    /// descriptors were recognized as data. `None` on a malformed rule (a
+    /// parse error is recorded) means "not registered" to the engine.
+    /// Serialization always uses `prelude` and `block` verbatim.
+    pub property_rule: Option<crate::property::PropertyRule>,
     /// The block, if any.
     pub block: AtRuleBlock,
 }
@@ -217,6 +226,17 @@ impl Stylesheet {
         collect_page_rules(&self.rules, &mut out);
         out
     }
+
+    /// Structured `@property` rules in source order (top-level and nested
+    /// inside other at-rule blocks or style rules), in the same order the
+    /// stylesheet serializes. This exposes registration **data**; applying
+    /// it (initial values, inheritance, syntax validation) is the style
+    /// engine's job (`gudea-engine`).
+    pub fn property_rules(&self) -> Vec<&crate::property::PropertyRule> {
+        let mut out = Vec::new();
+        collect_property_rules(&self.rules, &mut out);
+        out
+    }
 }
 
 fn collect_page_at<'a>(at: &'a AtRule, out: &mut Vec<&'a crate::page::PageRule>) {
@@ -238,6 +258,32 @@ fn collect_page_rules<'a>(rules: &'a [Rule], out: &mut Vec<&'a crate::page::Page
                 for nested in &style.nested_rules {
                     if let NestedRule::At(at) = nested {
                         collect_page_at(at, out);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn collect_property_at<'a>(at: &'a AtRule, out: &mut Vec<&'a crate::property::PropertyRule>) {
+    if at.name.eq_ignore_ascii_case("property") {
+        if let Some(p) = &at.property_rule {
+            out.push(p);
+        }
+    }
+    if let AtRuleBlock::Rules(rules) = &at.block {
+        collect_property_rules(rules, out);
+    }
+}
+
+fn collect_property_rules<'a>(rules: &'a [Rule], out: &mut Vec<&'a crate::property::PropertyRule>) {
+    for rule in rules {
+        match rule {
+            Rule::At(at) => collect_property_at(at, out),
+            Rule::Qualified(style) => {
+                for nested in &style.nested_rules {
+                    if let NestedRule::At(at) = nested {
+                        collect_property_at(at, out);
                     }
                 }
             }

@@ -1401,6 +1401,7 @@ fn check_media(row: &Row, out: &mut ScenarioOutcome) {
             width,
             height,
             device_pixel_ratio: dpr,
+            ..Viewport::default()
         },
     )
     .to_string();

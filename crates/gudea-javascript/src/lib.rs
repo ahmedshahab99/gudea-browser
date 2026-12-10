@@ -143,7 +143,9 @@
 //!   `pop`/`join`/`slice`/`indexOf`/`includes`), `String.prototype` (`charAt`/
 //!   `indexOf`/`slice`/`substring`/`split`/`toUpperCase`/`toLowerCase`/`trim`/
 //!   `repeat`, plus `match`/`search`/`replace` backed by the RegExp engine),
-//!   `Object` (`keys`/`values`/`entries`/`assign`), `Math` (`abs`/
+//!   `Object` (`keys`/`values`/`entries`/`assign`/`create`/`getPrototypeOf`/
+//!   `setPrototypeOf`), `Map`/`Set` (documented subset, see [`mapset`]),
+//!   `Math` (`abs`/
 //!   `min`/`max`/`floor`/`ceil`/`round`/`pow`/`sqrt`/`sign`/`trunc` — no
 //!   `random`), global `Number`/`Boolean`/`String` conversions and
 //!   `Array.isArray`, alongside `undefined`/`NaN`/`Infinity`. The `Error`
@@ -153,7 +155,7 @@
 //!   [`json`] supplies first-party `JSON.parse`/`JSON.stringify` (full JSON
 //!   grammar with unicode escapes/surrogate pairs, duplicate keys last-wins,
 //!   replacer function/array, indentation, and a typed `RangeError` for
-//!   cycles). The rest (`Map`/`Set`/`globalThis`, boxed
+//!   cycles). The rest (`globalThis`, boxed
 //!   `new Number(...)`, `Math.random`, `toJSON`, full property attributes) is
 //!   **Planned**. BigInt — **Planned** (literals error at runtime). `with` and
 //!   direct `eval` — **Planned**. `Promise` is implemented in [`promise`].
@@ -196,6 +198,7 @@ pub mod error;
 pub mod gc;
 pub mod interp;
 pub mod json;
+pub mod mapset;
 pub mod module;
 pub mod parser;
 pub mod promise;

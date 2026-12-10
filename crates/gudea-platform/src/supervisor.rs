@@ -20,9 +20,12 @@
 //!   namespace, seccomp filter, privilege drop, resource limit or sandbox
 //!   profile is applied. `--child-mode` is just an argv marker.
 //! * Process keys are strings from `gudea-security`, not PIDs or handles.
-//! * Attestation checks are applied by [`ProcessSupervisor::dispatch`] before
-//!   a request is sent, but they are data-model checks: the child itself is
-//!   not isolated or constrained by them at the OS level.
+//! * Attestation checks are applied by [`ProcessSupervisor::send`] and
+//!   [`ProcessSupervisor::dispatch`] before any bytes are written; a denied
+//!   attempt writes nothing to the child. Every attempt appends one record to
+//!   the read-only audit log ([`ProcessSupervisor::audit_log`]). These are
+//!   data-model checks: the child itself is not isolated or constrained by
+//!   them at the OS level, and children are still **not sandboxed**.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
@@ -506,6 +509,114 @@ impl Default for SupervisorOptions {
     }
 }
 
+/// Attestation-gate decision recorded for one send attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SendDecision {
+    /// The attestation gate allowed the attempt. This records the gate
+    /// decision only: a later transport failure is returned to the caller as
+    /// [`SupervisorError::Ipc`] and does not rewrite this entry.
+    Allow,
+    /// The attestation gate refused the attempt; no bytes were written.
+    Deny,
+}
+
+impl SendDecision {
+    /// Stable lowercase identifier.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Allow => "allow",
+            Self::Deny => "deny",
+        }
+    }
+
+    /// Whether the gate allowed the attempt.
+    pub fn is_allowed(self) -> bool {
+        matches!(self, Self::Allow)
+    }
+
+    /// Whether the gate denied the attempt.
+    pub fn is_denied(self) -> bool {
+        matches!(self, Self::Deny)
+    }
+}
+
+impl fmt::Display for SendDecision {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Typed reason for a recorded send decision. This is an enum, not free text;
+/// the only string payloads are the wire values carried by
+/// [`AttestationDeny`] itself.
+///
+/// The attestation model in `gudea-security` has no expired/revoked states
+/// and no validity timestamps, so there is no such reason to record: an
+/// attestation that grants nothing denies via
+/// [`AttestationDeny::NoGrant`] / [`AttestationDeny::OperationNotAttested`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SendAuditReason {
+    /// A registered (or explicitly supplied) attestation allowed the request.
+    /// Paired with [`SendDecision::Allow`].
+    Attested,
+    /// No child with the requested id is in the pool.
+    NoSuchChild,
+    /// No attestation is registered for the target child's process key.
+    AttestationMissing,
+    /// The supplied attestation is bound to a different process key than the
+    /// target child's.
+    ProcessKeyMismatch,
+    /// The request's `process_key` does not match the target child's key.
+    RequestProcessKeyMismatch,
+    /// `ProcessCapabilityAttestation::check_strings` denied the request
+    /// (unknown operation, invalid origin, no grant, or operation not
+    /// attested for this origin).
+    AttestationDenied(AttestationDeny),
+}
+
+impl fmt::Display for SendAuditReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Attested => f.write_str("attested"),
+            Self::NoSuchChild => f.write_str("no-such-child"),
+            Self::AttestationMissing => f.write_str("attestation-missing"),
+            Self::ProcessKeyMismatch => f.write_str("process-key-mismatch"),
+            Self::RequestProcessKeyMismatch => f.write_str("request-process-key-mismatch"),
+            Self::AttestationDenied(reason) => write!(f, "attestation-denied:{}", reason),
+        }
+    }
+}
+
+/// One decision-audit record for a single send attempt.
+///
+/// Records carry a monotonic [`sequence`](Self::sequence) starting at 1 per
+/// supervisor. No wall-clock time is recorded: the supervisor has no injected
+/// clock, so ordering is expressed by the sequence number alone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SendAuditRecord {
+    /// Monotonic sequence number, starting at 1 and increasing by 1 per
+    /// recorded attempt.
+    pub sequence: u64,
+    /// Child the attempt targeted (the requested id, even when unknown).
+    pub child_id: u64,
+    /// Gate decision for this attempt.
+    pub decision: SendDecision,
+    /// Typed reason for the decision (`Attested` iff `decision` is `Allow`).
+    pub reason: SendAuditReason,
+}
+
+impl SendAuditRecord {
+    /// Whether this attempt was allowed by the gate.
+    pub fn is_allowed(&self) -> bool {
+        self.decision.is_allowed()
+    }
+
+    /// Whether this attempt was denied by the gate.
+    pub fn is_denied(&self) -> bool {
+        self.decision.is_denied()
+    }
+}
+
 /// Errors from supervision and dispatch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SupervisorError {
@@ -613,6 +724,8 @@ pub struct ProcessSupervisor {
     attestations: BTreeMap<String, ProcessCapabilityAttestation>,
     next_child_id: u64,
     clock: u64,
+    audit_records: Vec<SendAuditRecord>,
+    next_audit_sequence: u64,
 }
 
 impl ProcessSupervisor {
@@ -643,6 +756,8 @@ impl ProcessSupervisor {
             attestations: BTreeMap::new(),
             next_child_id: 1,
             clock: 0,
+            audit_records: Vec::new(),
+            next_audit_sequence: 1,
         })
     }
 
@@ -779,10 +894,132 @@ impl ProcessSupervisor {
         self.attestations.get(process_key.as_str())
     }
 
-    /// Sends a request to a specific child without an attestation check.
+    /// Read-only audit log of send attempts, in sequence order.
     ///
-    /// Prefer [`Self::dispatch`], which enforces attestation first.
+    /// Exactly one record is appended per [`Self::send`],
+    /// [`Self::dispatch`] or [`Self::dispatch_with_attestation`] attempt,
+    /// whether the attestation gate allowed or denied it. `recv` is not a
+    /// send attempt and is not recorded. Records carry monotonic sequence
+    /// numbers only; no wall-clock time is read.
+    pub fn audit_log(&self) -> &[SendAuditRecord] {
+        &self.audit_records
+    }
+
+    fn record_send_decision(
+        &mut self,
+        child_id: u64,
+        decision: SendDecision,
+        reason: SendAuditReason,
+    ) {
+        let sequence = self.next_audit_sequence;
+        self.next_audit_sequence = self.next_audit_sequence.saturating_add(1);
+        self.audit_records.push(SendAuditRecord {
+            sequence,
+            child_id,
+            decision,
+            reason,
+        });
+    }
+
+    /// Resolves the target child's key and its registered attestation,
+    /// auditing (once) and failing before any gate check when the child is
+    /// unknown or no attestation is registered for its key.
+    fn resolve_registered_attestation(
+        &mut self,
+        child_id: u64,
+    ) -> Result<(ProcessKey, ProcessCapabilityAttestation), SupervisorError> {
+        let Some(index) = self.index_of(child_id) else {
+            self.record_send_decision(child_id, SendDecision::Deny, SendAuditReason::NoSuchChild);
+            return Err(SupervisorError::NoSuchChild(child_id));
+        };
+        let process_key = self.children[index].process_key.clone();
+        let Some(attestation) = self.attestations.get(process_key.as_str()).cloned() else {
+            self.record_send_decision(
+                child_id,
+                SendDecision::Deny,
+                SendAuditReason::AttestationMissing,
+            );
+            return Err(SupervisorError::AttestationMissing {
+                process_key: process_key.as_str().to_string(),
+            });
+        };
+        Ok((process_key, attestation))
+    }
+
+    /// Runs the attestation gate shared by `send`/`dispatch`, appending
+    /// exactly one audit record. On denial no bytes have been written (the
+    /// caller has not touched the channel yet) and the returned error is the
+    /// same typed error `dispatch` has always produced.
+    fn gate_attestation(
+        &mut self,
+        child_id: u64,
+        process_key: &ProcessKey,
+        attestation: &ProcessCapabilityAttestation,
+        request: &IpcRequest,
+    ) -> Result<(), SupervisorError> {
+        if attestation.process_key() != process_key {
+            self.record_send_decision(
+                child_id,
+                SendDecision::Deny,
+                SendAuditReason::ProcessKeyMismatch,
+            );
+            return Err(SupervisorError::AttestationDenied {
+                process_key: process_key.as_str().to_string(),
+                reason: AttestationDecision::Deny(AttestationDeny::ProcessKeyMismatch {
+                    expected: attestation.process_key().clone(),
+                    actual: process_key.clone(),
+                })
+                .to_string(),
+            });
+        }
+        if request.process_key != process_key.as_str() {
+            self.record_send_decision(
+                child_id,
+                SendDecision::Deny,
+                SendAuditReason::RequestProcessKeyMismatch,
+            );
+            return Err(SupervisorError::AttestationDenied {
+                process_key: process_key.as_str().to_string(),
+                reason: "request process key does not match target child".to_string(),
+            });
+        }
+        if let AttestationDecision::Deny(reason) =
+            attestation.check_strings(process_key, &request.origin, &request.operation)
+        {
+            self.record_send_decision(
+                child_id,
+                SendDecision::Deny,
+                SendAuditReason::AttestationDenied(reason.clone()),
+            );
+            return Err(SupervisorError::AttestationDenied {
+                process_key: process_key.as_str().to_string(),
+                reason: reason.to_string(),
+            });
+        }
+        self.record_send_decision(child_id, SendDecision::Allow, SendAuditReason::Attested);
+        Ok(())
+    }
+
+    /// Sends a request to a specific child, gated by its registered
+    /// attestation.
+    ///
+    /// The gate runs **before** any bytes are written and refuses (with zero
+    /// bytes written to the child) when the target child has no valid
+    /// attestation for this request: no attestation registered for the
+    /// child's process key ([`SupervisorError::AttestationMissing`]), or the
+    /// registered attestation's process key, the request's process key, or
+    /// `check_strings` denies the origin/operation
+    /// ([`SupervisorError::AttestationDenied`]). The attestation model has
+    /// no expired/revoked states, so there is nothing of that kind to check.
+    /// Attested sends behave exactly as before: the framed request is
+    /// written to the child's stdin and no response is read here (see
+    /// [`Self::dispatch`] for the round-trip form).
+    ///
+    /// Every attempt, allowed or denied, appends one record to
+    /// [`Self::audit_log`].
     pub fn send(&mut self, child_id: u64, request: &IpcRequest) -> Result<(), SupervisorError> {
+        let (process_key, attestation) = self.resolve_registered_attestation(child_id)?;
+        self.gate_attestation(child_id, &process_key, &attestation, request)?;
         let index = self
             .index_of(child_id)
             .ok_or(SupervisorError::NoSuchChild(child_id))?;
@@ -800,41 +1037,33 @@ impl ProcessSupervisor {
 
     /// Dispatches a request to a child, enforcing its registered attestation
     /// **before** any bytes are written.
+    ///
+    /// The attempt is recorded in [`Self::audit_log`] exactly once, as for
+    /// [`Self::send`]; a denied dispatch writes nothing to the child.
     pub fn dispatch(
         &mut self,
         child_id: u64,
         request: &IpcRequest,
     ) -> Result<IpcResponse, SupervisorError> {
-        let (process_key, attestation) = {
-            let index = self
-                .index_of(child_id)
-                .ok_or(SupervisorError::NoSuchChild(child_id))?;
-            let key = self.children[index].process_key.clone();
-            let attestation = self
-                .attestations
-                .get(key.as_str())
-                .cloned()
-                .ok_or_else(|| SupervisorError::AttestationMissing {
-                    process_key: key.as_str().to_string(),
-                })?;
-            (key, attestation)
-        };
+        let (process_key, attestation) = self.resolve_registered_attestation(child_id)?;
         self.dispatch_checked(child_id, &process_key, &attestation, request)
     }
 
     /// Like [`Self::dispatch`] but with an explicitly supplied attestation.
     ///
     /// The attestation's process key must still match the target child, so a
-    /// caller cannot replay a grant from a different process.
+    /// caller cannot replay a grant from a different process. The attempt is
+    /// recorded in [`Self::audit_log`] exactly once.
     pub fn dispatch_with_attestation(
         &mut self,
         child_id: u64,
         request: &IpcRequest,
         attestation: &ProcessCapabilityAttestation,
     ) -> Result<IpcResponse, SupervisorError> {
-        let index = self
-            .index_of(child_id)
-            .ok_or(SupervisorError::NoSuchChild(child_id))?;
+        let Some(index) = self.index_of(child_id) else {
+            self.record_send_decision(child_id, SendDecision::Deny, SendAuditReason::NoSuchChild);
+            return Err(SupervisorError::NoSuchChild(child_id));
+        };
         let process_key = self.children[index].process_key.clone();
         self.dispatch_checked(child_id, &process_key, attestation, request)
     }
@@ -846,30 +1075,7 @@ impl ProcessSupervisor {
         attestation: &ProcessCapabilityAttestation,
         request: &IpcRequest,
     ) -> Result<IpcResponse, SupervisorError> {
-        if attestation.process_key() != process_key {
-            return Err(SupervisorError::AttestationDenied {
-                process_key: process_key.as_str().to_string(),
-                reason: AttestationDecision::Deny(AttestationDeny::ProcessKeyMismatch {
-                    expected: attestation.process_key().clone(),
-                    actual: process_key.clone(),
-                })
-                .to_string(),
-            });
-        }
-        if request.process_key != process_key.as_str() {
-            return Err(SupervisorError::AttestationDenied {
-                process_key: process_key.as_str().to_string(),
-                reason: "request process key does not match target child".to_string(),
-            });
-        }
-        if let AttestationDecision::Deny(reason) =
-            attestation.check_strings(process_key, &request.origin, &request.operation)
-        {
-            return Err(SupervisorError::AttestationDenied {
-                process_key: process_key.as_str().to_string(),
-                reason: reason.to_string(),
-            });
-        }
+        self.gate_attestation(child_id, process_key, attestation, request)?;
         let index = self
             .index_of(child_id)
             .ok_or(SupervisorError::NoSuchChild(child_id))?;
@@ -1381,5 +1587,262 @@ mod tests {
         supervisor.shutdown();
         assert_eq!(supervisor.child_count(), 0);
         assert_eq!(factory.borrow().killed_ids(), vec![1, 2]);
+    }
+
+    #[test]
+    fn send_without_attestation_is_denied_writes_nothing_and_audits() {
+        let factory = Rc::new(RefCell::new(FakeChildFactory::new()));
+        let mut supervisor = supervisor(
+            Rc::clone(&factory),
+            SiteIsolationPolicy::default(),
+            options(4),
+        );
+        let target = site("https://example.com");
+        let id = supervisor.ensure_child(&target).unwrap();
+        assert!(supervisor.audit_log().is_empty());
+        let request = request_for(id, &target, "read-dom", "https://example.com");
+        assert_eq!(
+            supervisor.send(id, &request),
+            Err(SupervisorError::AttestationMissing {
+                process_key: target.process_key().as_str().to_string(),
+            })
+        );
+        assert_eq!(factory.borrow().queued_input(0), Some(0));
+        assert_eq!(factory.borrow().queued_output(0), Some(0));
+        assert_eq!(
+            supervisor.audit_log(),
+            &[SendAuditRecord {
+                sequence: 1,
+                child_id: id,
+                decision: SendDecision::Deny,
+                reason: SendAuditReason::AttestationMissing,
+            }]
+        );
+        assert!(supervisor.audit_log()[0].is_denied());
+    }
+
+    #[test]
+    fn send_with_attestation_writes_and_audits_allow() {
+        let mut supervisor = supervisor(
+            FakeChildFactory::new(),
+            SiteIsolationPolicy::default(),
+            options(4),
+        );
+        let target = site("https://example.com");
+        let id = supervisor.ensure_child(&target).unwrap();
+        supervisor.register_attestation(attestation_for(&target, &[Operation::ReadDom]));
+        let request = request_for(id, &target, "read-dom", "https://example.com");
+        supervisor.send(id, &request).unwrap();
+        // The attested send really reached the fake child: it echoed back.
+        let response = supervisor.recv(id).unwrap();
+        assert_eq!(response.child_id, id);
+        assert_eq!(response.payload, "ping");
+        assert_eq!(
+            supervisor.audit_log(),
+            &[SendAuditRecord {
+                sequence: 1,
+                child_id: id,
+                decision: SendDecision::Allow,
+                reason: SendAuditReason::Attested,
+            }]
+        );
+        assert!(supervisor.audit_log()[0].is_allowed());
+    }
+
+    #[test]
+    fn send_denies_unattested_operation_and_wrong_request_key_without_writing() {
+        let factory = Rc::new(RefCell::new(FakeChildFactory::new()));
+        let mut supervisor = supervisor(
+            Rc::clone(&factory),
+            SiteIsolationPolicy::default(),
+            options(4),
+        );
+        let target = site("https://example.com");
+        let other = site("https://example.org");
+        let id = supervisor.ensure_child(&target).unwrap();
+        supervisor.register_attestation(attestation_for(&target, &[Operation::ReadDom]));
+
+        let bad_operation = request_for(id, &target, "file-write", "https://example.com");
+        assert!(matches!(
+            supervisor.send(id, &bad_operation),
+            Err(SupervisorError::AttestationDenied { .. })
+        ));
+        assert_eq!(factory.borrow().queued_input(0), Some(0));
+        assert_eq!(factory.borrow().queued_output(0), Some(0));
+
+        let mut wrong_key = request_for(id, &target, "read-dom", "https://example.com");
+        wrong_key.process_key = other.process_key().as_str().to_string();
+        assert!(matches!(
+            supervisor.send(id, &wrong_key),
+            Err(SupervisorError::AttestationDenied { .. })
+        ));
+        assert_eq!(factory.borrow().queued_input(0), Some(0));
+        assert_eq!(factory.borrow().queued_output(0), Some(0));
+
+        assert_eq!(
+            supervisor.audit_log(),
+            &[
+                SendAuditRecord {
+                    sequence: 1,
+                    child_id: id,
+                    decision: SendDecision::Deny,
+                    reason: SendAuditReason::AttestationDenied(
+                        AttestationDeny::OperationNotAttested {
+                            process_key: target.process_key().clone(),
+                            origin: "https://example.com".to_string(),
+                            operation: Operation::FileWrite,
+                        },
+                    ),
+                },
+                SendAuditRecord {
+                    sequence: 2,
+                    child_id: id,
+                    decision: SendDecision::Deny,
+                    reason: SendAuditReason::RequestProcessKeyMismatch,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn denied_then_attested_then_allowed_send_flow_audits_in_sequence_order() {
+        let factory = Rc::new(RefCell::new(FakeChildFactory::new()));
+        let mut supervisor = supervisor(
+            Rc::clone(&factory),
+            SiteIsolationPolicy::default(),
+            options(4),
+        );
+        let target = site("https://example.com");
+        let id = supervisor.ensure_child(&target).unwrap();
+        let request = request_for(id, &target, "read-dom", "https://example.com");
+
+        // 1. No attestation registered yet: denied, nothing written.
+        assert!(matches!(
+            supervisor.send(id, &request),
+            Err(SupervisorError::AttestationMissing { .. })
+        ));
+        assert_eq!(factory.borrow().queued_input(0), Some(0));
+
+        // 2. An attestation that grants nothing is still a denial.
+        supervisor.register_attestation(ProcessCapabilityAttestation::new(
+            target.process_key().clone(),
+        ));
+        assert!(matches!(
+            supervisor.send(id, &request),
+            Err(SupervisorError::AttestationDenied { .. })
+        ));
+        assert_eq!(factory.borrow().queued_input(0), Some(0));
+        assert_eq!(factory.borrow().queued_output(0), Some(0));
+
+        // 3. Attesting after spawn allows the same request through.
+        supervisor.register_attestation(attestation_for(&target, &[Operation::ReadDom]));
+        supervisor.send(id, &request).unwrap();
+        assert_eq!(supervisor.recv(id).unwrap().payload, "ping");
+
+        // 4. An attempt at an unknown child is also audited, as a denial.
+        assert_eq!(
+            supervisor.send(99, &request),
+            Err(SupervisorError::NoSuchChild(99))
+        );
+
+        let log = supervisor.audit_log();
+        assert_eq!(
+            log,
+            &[
+                SendAuditRecord {
+                    sequence: 1,
+                    child_id: id,
+                    decision: SendDecision::Deny,
+                    reason: SendAuditReason::AttestationMissing,
+                },
+                SendAuditRecord {
+                    sequence: 2,
+                    child_id: id,
+                    decision: SendDecision::Deny,
+                    reason: SendAuditReason::AttestationDenied(AttestationDeny::NoGrant {
+                        process_key: target.process_key().clone(),
+                        origin: "https://example.com".to_string(),
+                    }),
+                },
+                SendAuditRecord {
+                    sequence: 3,
+                    child_id: id,
+                    decision: SendDecision::Allow,
+                    reason: SendAuditReason::Attested,
+                },
+                SendAuditRecord {
+                    sequence: 4,
+                    child_id: 99,
+                    decision: SendDecision::Deny,
+                    reason: SendAuditReason::NoSuchChild,
+                },
+            ]
+        );
+        // Sequence numbers are strictly monotonic in log order.
+        for pair in log.windows(2) {
+            assert!(pair[0].sequence < pair[1].sequence, "{log:?}");
+        }
+        assert_eq!(SendDecision::Allow.as_str(), "allow");
+        assert_eq!(
+            SendAuditReason::AttestationMissing.to_string(),
+            "attestation-missing"
+        );
+    }
+
+    #[test]
+    fn dispatch_attempts_append_exactly_one_audit_record_each() {
+        let factory = Rc::new(RefCell::new(FakeChildFactory::new()));
+        let mut supervisor = supervisor(
+            Rc::clone(&factory),
+            SiteIsolationPolicy::default(),
+            options(4),
+        );
+        let target = site("https://example.com");
+        let other = site("https://example.org");
+        let id = supervisor.ensure_child(&target).unwrap();
+        let request = request_for(id, &target, "read-dom", "https://example.com");
+
+        // dispatch with no registered attestation: denied, audited once.
+        assert!(matches!(
+            supervisor.dispatch(id, &request),
+            Err(SupervisorError::AttestationMissing { .. })
+        ));
+        // Explicit attestation bound to another process key: audited once.
+        let foreign = attestation_for(&other, &[Operation::ReadDom]);
+        assert!(matches!(
+            supervisor.dispatch_with_attestation(id, &request, &foreign),
+            Err(SupervisorError::AttestationDenied { reason, .. })
+                if reason.contains("process key mismatch")
+        ));
+        assert_eq!(factory.borrow().queued_input(0), Some(0));
+        assert_eq!(factory.borrow().queued_output(0), Some(0));
+
+        // Registered attestation: allowed round trip, audited once.
+        supervisor.register_attestation(attestation_for(&target, &[Operation::ReadDom]));
+        assert_eq!(supervisor.dispatch(id, &request).unwrap().payload, "ping");
+
+        assert_eq!(
+            supervisor.audit_log(),
+            &[
+                SendAuditRecord {
+                    sequence: 1,
+                    child_id: id,
+                    decision: SendDecision::Deny,
+                    reason: SendAuditReason::AttestationMissing,
+                },
+                SendAuditRecord {
+                    sequence: 2,
+                    child_id: id,
+                    decision: SendDecision::Deny,
+                    reason: SendAuditReason::ProcessKeyMismatch,
+                },
+                SendAuditRecord {
+                    sequence: 3,
+                    child_id: id,
+                    decision: SendDecision::Allow,
+                    reason: SendAuditReason::Attested,
+                },
+            ]
+        );
     }
 }

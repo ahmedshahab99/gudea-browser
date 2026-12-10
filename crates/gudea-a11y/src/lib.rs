@@ -18,6 +18,11 @@
 //! * [`AxTree::find_by_node`] maps a DOM [`NodeId`] to its accessibility id.
 //! * [`to_text_tree`] / [`AxTree::to_text_tree`] render a compact, indented
 //!   text-only view intended for snapshots and tests.
+//! * [`diff`] compares two built trees and reports added, removed, and
+//!   updated nodes under stable [`AxKey`]s (DOM node ids where available).
+//! * [`apply_action`] / [`apply`] purely validate an [`AxAction`] (focus,
+//!   activate, expand, collapse) against a tree and record what would be
+//!   dispatched; they perform no platform call and mutate nothing.
 //!
 //! ## Hidden subtrees
 //!
@@ -29,18 +34,24 @@
 //!
 //! ## Non-goals
 //!
-//! No platform accessibility API bindings, no focus navigation, no live
-//! events. `<label>` association, tri-state `checked` (`aria-checked="mixed"`
-//! is reported as `checked == false`) and incremental tree updates are not
-//! implemented.
+//! No platform accessibility API bindings, no actual focus navigation or
+//! action dispatch (the action core only validates and records what would
+//! be dispatched), no live events. `<label>` association, tri-state
+//! `checked` (`aria-checked="mixed"` is reported as `checked == false`) and
+//! incremental tree rebuilding are not implemented; [`diff`] only compares
+//! two already-built trees.
 
 #![forbid(unsafe_code)]
 
+mod action;
 mod build;
+mod diff;
 mod model;
 mod query;
 
+pub use action::{apply, apply_action, AxAction, AxActionError, AxActionOutcome};
 pub use build::build_tree;
+pub use diff::{diff, AxChange, AxKey, AxUpdateFlags};
 pub use gudea_dom::NodeId;
 pub use gudea_layout::Rect;
 pub use model::{AxNode, AxNodeId, AxRole, AxState, AxTree};

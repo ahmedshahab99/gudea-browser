@@ -50,7 +50,8 @@
 //! * Process config validation and typed, default-empty environment policy.
 //! * Strict IPC framing, JSON decoding, typed messages and timeouts.
 //! * Process supervision, pool reuse/LRU eviction and attestation-gated
-//!   dispatch using an in-memory fake child (no external processes in tests).
+//!   send/dispatch (denied attempts write nothing) with a read-only decision
+//!   audit log, using an in-memory fake child (no external processes in tests).
 //!
 //! ## Explicit non-goals
 //!
@@ -86,8 +87,8 @@ pub use sandbox_plan::{
 };
 pub use supervisor::{
     echo_responder, ChildFactory, ChildSpec, FakeChild, FakeChildFactory, FakeResponder,
-    ManagedProcess, NavigationPlan, Placement, ProcessSupervisor, StdChildFactory, StdChildHandle,
-    SupervisorError, SupervisorOptions,
+    ManagedProcess, NavigationPlan, Placement, ProcessSupervisor, SendAuditReason, SendAuditRecord,
+    SendDecision, StdChildFactory, StdChildHandle, SupervisorError, SupervisorOptions,
 };
 
 /// Explicit status string shared by all serialized plans.

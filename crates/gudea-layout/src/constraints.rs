@@ -14,6 +14,16 @@
 //! auto-height containing block) computes to `auto` and is ignored, matching
 //! the documented percentage-height rule elsewhere in this crate.
 //!
+//! Grid track lists follow the same pattern for `minmax()`: the engine's
+//! `TrackBreadth` (owned by `gudea-css`, re-exported by `gudea-engine`) has
+//! no `MinMax` variant yet and its parser rejects `minmax()`, so layout
+//! models the extended track model here ([`LayoutTrackBreadth`]) and a grid
+//! container's [`LayoutExtras::grid_template_columns`] /
+//! [`LayoutExtras::grid_template_rows`] override, when `Some`, replaces the
+//! computed-style list during grid sizing. When the engine gains a `MinMax`
+//! variant, the `From<TrackBreadth>` conversion below is the single point to
+//! extend, after which callers can stop supplying the override.
+//!
 //! # `box-sizing` interaction
 //!
 //! Per CSS Sizing 3, min/max sizes are subject to `box-sizing`:
@@ -28,6 +38,7 @@
 //! `min`, `min` wins (CSS clamps to `max` first, then to `min`).
 
 use gudea_engine::style::{BoxSizing, ComputedStyle, SizeValue};
+use gudea_engine::{TrackBreadth, TrackList};
 
 /// The four CSS min/max size constraints of one box.
 ///
@@ -116,6 +127,133 @@ impl From<gudea_engine::style::JustifyContent> for LayoutJustifyContent {
     }
 }
 
+/// Maximum number of tracks per axis in a [`LayoutTrackList`].
+///
+/// Mirrors the engine track list's capacity of 16 (that constant is not
+/// re-exported by `gudea-engine`), so an override list and a computed-style
+/// list are interchangeable in length.
+pub const MAX_LAYOUT_TRACKS: usize = 16;
+
+/// One grid track breadth in the layout-owned track model.
+///
+/// This mirrors the engine's [`TrackBreadth`] and adds the `MinMax` variant
+/// the engine model cannot yet express. `minmax()` *sizing* semantics (fixed
+/// max, flexible max, bound resolution and documented simplifications) live
+/// in the `grid` module's sizing passes; this type is only the model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum LayoutTrackBreadth {
+    /// An absolute `px` length (non-negative when produced by a parser).
+    Px(f32),
+    /// A percentage of the grid container's content-box size in that axis.
+    Percent(f32),
+    /// A flexible fraction of the leftover definite space (strictly positive
+    /// when produced by a parser).
+    Fr(f32),
+    /// Content-sized track (implicit tracks synthesized by layout).
+    Auto,
+    /// `minmax(min, max)`. Both bounds use the existing engine
+    /// representation, so a bound is `Px`/`Percent`/`Fr`/`Auto` and nested
+    /// `minmax()` is not representable.
+    MinMax {
+        /// The minimum breadth constraint.
+        min: TrackBreadth,
+        /// The maximum breadth constraint.
+        max: TrackBreadth,
+    },
+}
+
+impl LayoutTrackBreadth {
+    /// Convenience constructor for [`LayoutTrackBreadth::MinMax`].
+    pub const fn minmax(min: TrackBreadth, max: TrackBreadth) -> Self {
+        LayoutTrackBreadth::MinMax { min, max }
+    }
+}
+
+impl From<TrackBreadth> for LayoutTrackBreadth {
+    fn from(value: TrackBreadth) -> Self {
+        match value {
+            TrackBreadth::Px(v) => LayoutTrackBreadth::Px(v),
+            TrackBreadth::Percent(v) => LayoutTrackBreadth::Percent(v),
+            TrackBreadth::Fr(v) => LayoutTrackBreadth::Fr(v),
+            TrackBreadth::Auto => LayoutTrackBreadth::Auto,
+        }
+    }
+}
+
+/// A fixed-capacity, [`Copy`] list of [`LayoutTrackBreadth`] (the layout
+/// counterpart of the engine's `TrackList`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LayoutTrackList {
+    items: [LayoutTrackBreadth; MAX_LAYOUT_TRACKS],
+    len: usize,
+}
+
+impl LayoutTrackList {
+    /// The empty track list.
+    pub const fn empty() -> Self {
+        LayoutTrackList {
+            items: [LayoutTrackBreadth::Auto; MAX_LAYOUT_TRACKS],
+            len: 0,
+        }
+    }
+
+    /// Builds a list from a slice. Returns `None` when
+    /// `s.len() > MAX_LAYOUT_TRACKS`.
+    pub fn from_slice(s: &[LayoutTrackBreadth]) -> Option<Self> {
+        if s.len() > MAX_LAYOUT_TRACKS {
+            return None;
+        }
+        let mut out = Self::empty();
+        out.items[..s.len()].copy_from_slice(s);
+        out.len = s.len();
+        Some(out)
+    }
+
+    /// Number of tracks in the list.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// `true` when the list is empty.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// The breadths in declaration order.
+    pub fn as_slice(&self) -> &[LayoutTrackBreadth] {
+        &self.items[..self.len]
+    }
+
+    /// Breadth at index `i`, if present.
+    pub fn get(&self, i: usize) -> Option<LayoutTrackBreadth> {
+        if i < self.len {
+            Some(self.items[i])
+        } else {
+            None
+        }
+    }
+}
+
+impl Default for LayoutTrackList {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl From<TrackList> for LayoutTrackList {
+    /// Converts a computed-style track list. Always succeeds: the engine list
+    /// is itself capped at the same capacity. This is the conversion point
+    /// to extend if the engine's `TrackBreadth` gains a `MinMax` variant.
+    fn from(list: TrackList) -> Self {
+        let mut out = Self::empty();
+        for &b in list.as_slice() {
+            out.items[out.len] = LayoutTrackBreadth::from(b);
+            out.len += 1;
+        }
+        out
+    }
+}
+
 /// All layout-only style inputs attached to a box.
 ///
 /// This is the additive extension carried by `StyleSource` and stored on
@@ -132,6 +270,14 @@ pub struct LayoutExtras {
     /// When set, overrides the container's `justify-content`, allowing the
     /// layout-only `space-evenly` value. `None` falls back to the engine enum.
     pub justify_content: Option<LayoutJustifyContent>,
+    /// Layout-owned `grid-template-columns` override (the only current way
+    /// to supply `minmax()` tracks, which the engine model cannot express).
+    /// When `Some`, it replaces the computed-style column list during grid
+    /// sizing; an empty list behaves like CSS `none` (no declared tracks).
+    /// `None` falls back to the computed style. Only read on grid containers.
+    pub grid_template_columns: Option<LayoutTrackList>,
+    /// Row-axis counterpart of [`LayoutExtras::grid_template_columns`].
+    pub grid_template_rows: Option<LayoutTrackList>,
 }
 
 impl Default for LayoutExtras {
@@ -145,6 +291,8 @@ impl Default for LayoutExtras {
             // keep their existing geometry.
             align_content: AlignContent::FlexStart,
             justify_content: None,
+            grid_template_columns: None,
+            grid_template_rows: None,
         }
     }
 }
@@ -329,5 +477,49 @@ mod tests {
             LayoutJustifyContent::from(J::SpaceAround),
             LayoutJustifyContent::SpaceAround
         );
+    }
+
+    #[test]
+    fn layout_track_list_capacity_and_engine_conversion() {
+        let engine = TrackList::from_slice(&[
+            TrackBreadth::Px(10.0),
+            TrackBreadth::Percent(25.0),
+            TrackBreadth::Fr(2.0),
+            TrackBreadth::Auto,
+        ])
+        .expect("engine list within capacity");
+        let layout = LayoutTrackList::from(engine);
+        assert_eq!(layout.len(), 4);
+        assert_eq!(
+            layout.as_slice(),
+            &[
+                LayoutTrackBreadth::Px(10.0),
+                LayoutTrackBreadth::Percent(25.0),
+                LayoutTrackBreadth::Fr(2.0),
+                LayoutTrackBreadth::Auto,
+            ]
+        );
+        assert_eq!(layout.get(4), None);
+        let mm = LayoutTrackBreadth::minmax(TrackBreadth::Px(10.0), TrackBreadth::Fr(1.0));
+        assert_eq!(
+            mm,
+            LayoutTrackBreadth::MinMax {
+                min: TrackBreadth::Px(10.0),
+                max: TrackBreadth::Fr(1.0),
+            }
+        );
+        assert_eq!(LayoutTrackList::default(), LayoutTrackList::empty());
+        assert!(LayoutTrackList::empty().is_empty());
+        let full = [LayoutTrackBreadth::Fr(1.0); MAX_LAYOUT_TRACKS];
+        assert!(LayoutTrackList::from_slice(&full).is_some());
+        let over = [LayoutTrackBreadth::Fr(1.0); MAX_LAYOUT_TRACKS + 1];
+        assert_eq!(LayoutTrackList::from_slice(&over), None);
+    }
+
+    #[test]
+    fn layout_extras_default_has_no_track_override() {
+        let e = LayoutExtras::default();
+        assert_eq!(e.grid_template_columns, None);
+        assert_eq!(e.grid_template_rows, None);
     }
 }

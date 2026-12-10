@@ -17,6 +17,7 @@ fn viewport(width: f32, height: f32, dpr: f32) -> Viewport {
         width,
         height,
         device_pixel_ratio: dpr,
+        ..Viewport::default()
     }
 }
 

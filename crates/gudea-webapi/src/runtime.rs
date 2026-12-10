@@ -49,6 +49,16 @@ pub const DEFAULT_STORAGE_QUOTA: u64 = 5 * 1024 * 1024;
 pub struct Runtime {
     host: HostRef,
     interp: Interp,
+    /// This runtime's **own** `window` object. It is deliberately *not* part
+    /// of the shared [`Host`] state: every `Runtime` — including each one
+    /// created by [`Runtime::isolated_from`] — gets a fresh `window` object,
+    /// and host globals added later via [`Runtime::install_host_value`] are
+    /// mirrored onto this runtime's window only. Mutations a script makes
+    /// through its own `window` therefore stay in that runtime and never
+    /// touch the page's (or a sibling isolated runtime's) window object.
+    /// This is data-level isolation only; it is not a security realm (the
+    /// document/console/timers/storage behind the globals remain shared).
+    window_value: Value,
 }
 
 /// Errors surfaced by host operations that cannot be represented as a plain
@@ -251,10 +261,11 @@ pub(crate) struct Host {
     /// One cached `URLSearchParams` JS object per `URL` token, so repeated
     /// `url.searchParams` reads are reference-identical (as in the DOM).
     pub(crate) search_params_values: RefCell<HashMap<u64, Value>>,
-    /// The `window` object installed in this host, so host globals added after
-    /// construction (for example the Web Worker `Worker` constructor) can be
-    /// mirrored onto it (see [`Runtime::install_host_value`]).
-    window_value: RefCell<Value>,
+    // NOTE: there is intentionally no shared `window` slot here. The
+    // `window` object belongs to each individual `Runtime` (see
+    // `Runtime::window_value`); a single host-wide slot would be overwritten
+    // by every `isolated_from()` call and would mirror later host globals
+    // onto whichever runtime was created last.
 }
 
 pub(crate) type HostRef = Rc<Host>;
@@ -289,7 +300,6 @@ impl Host {
             param_states: RefCell::new(HashMap::new()),
             blob_states: RefCell::new(HashMap::new()),
             search_params_values: RefCell::new(HashMap::new()),
-            window_value: RefCell::new(Value::Undefined),
         })
     }
 
@@ -1774,7 +1784,10 @@ fn document_value(host: &HostRef) -> HostGlobals {
         set_data(&mut guard, "structuredClone", structured_clone.clone());
         set_data(&mut guard, "window", Value::Object(window.clone()));
     }
-    *host.window_value.borrow_mut() = Value::Object(window.clone());
+    // The fresh `window` object is returned to the caller (see the tuple
+    // below) and stored on that one `Runtime`; it is intentionally not
+    // written into shared host state, so creating an isolated runtime can
+    // never clobber the page runtime's window.
 
     {
         let mut guard = obj.borrow_mut();
@@ -1944,8 +1957,15 @@ impl Runtime {
     ///
     /// The document, console, timers, event registry, storage and fetch session
     /// are shared through `Rc<Host>`; only the interpreter's globals and call
-    /// stack are fresh. This is a distinct global environment, **not** a
-    /// security realm, isolated world in the spec sense, or sandbox.
+    /// stack are fresh. Each runtime also owns its **own** `window` object
+    /// (see `Runtime::window_value`): creating an isolated runtime never
+    /// replaces the page runtime's window, script mutations through an
+    /// isolated `window` stay in that runtime, and
+    /// [`Runtime::install_host_value`] mirrors a host global onto the window
+    /// of the runtime it was installed on — and only that runtime. This is a
+    /// distinct global environment, **not** a security realm, isolated world
+    /// in the spec sense, or sandbox: the shared host state behind the
+    /// globals remains fully visible to both sides.
     pub fn isolated_from(&self) -> Self {
         Self::from_host(self.host.clone())
     }
@@ -1975,6 +1995,10 @@ impl Runtime {
             blob_ctor,
             structured_clone,
         ) = document_value(&host);
+        // This runtime's own freshly built `window` object. Kept on the
+        // `Runtime` itself (not in shared host state) so isolated runtimes
+        // cannot clobber each other's — or the page's — window.
+        let window_value = window.clone();
         let hosts = vec![
             ("document".to_string(), document),
             ("console".to_string(), console),
@@ -2000,7 +2024,11 @@ impl Runtime {
             ("structuredClone".to_string(), structured_clone),
         ];
         let interp = Interp::new_with_hosts("", hosts);
-        Runtime { host, interp }
+        Runtime {
+            host,
+            interp,
+            window_value,
+        }
     }
 
     /// Document URL whose tuple origin scopes `localStorage` and
@@ -2043,12 +2071,12 @@ impl Runtime {
     }
 
     /// Install (or replace) one host binding after construction, mirroring it
-    /// onto `window`. Used by embedding modules such as the deterministic Web
-    /// Worker model to inject their constructors/scheduler into a Runtime.
+    /// onto **this runtime's own** `window` (and no other runtime's window).
+    /// Used by embedding modules such as the deterministic Web Worker model
+    /// to inject their constructors/scheduler into a Runtime.
     pub(crate) fn install_host_value(&mut self, name: &str, value: Value) {
         self.interp.install_host(name, value.clone());
-        let window = self.host.window_value.borrow().clone();
-        if let Value::Object(o) = window {
+        if let Value::Object(o) = self.window_value.clone() {
             set_data(&mut o.borrow_mut(), name, value);
         }
     }
@@ -2175,5 +2203,64 @@ impl Runtime {
 impl Default for Runtime {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn debug(rt: &mut Runtime, expression: &str) -> String {
+        rt.eval(expression)
+            .unwrap_or_else(|e| panic!("eval failed: {e}"))
+            .to_debug_string()
+    }
+
+    /// Each runtime owns its own `window` object: creating an isolated
+    /// runtime must not clobber the page's window, and mutations through one
+    /// runtime's `window` must not be visible through another's.
+    #[test]
+    fn isolated_runtimes_have_independent_windows() {
+        let mut page = Runtime::new();
+        page.eval("window.marker = 'page'; var pageOnly = 1;")
+            .unwrap();
+
+        let mut iso_a = page.isolated_from();
+        let mut iso_b = page.isolated_from();
+
+        // Neither isolated runtime inherits the page window's mutations,
+        // and they do not share globals with each other either.
+        assert_eq!(debug(&mut iso_a, "typeof window.marker"), "\"undefined\"");
+        assert_eq!(debug(&mut iso_b, "typeof window.marker"), "\"undefined\"");
+        assert_eq!(debug(&mut iso_a, "typeof pageOnly"), "\"undefined\"");
+
+        iso_a.eval("window.marker = 'a'; var onlyA = 2;").unwrap();
+        assert_eq!(debug(&mut iso_b, "typeof window.marker"), "\"undefined\"");
+        assert_eq!(debug(&mut iso_b, "typeof onlyA"), "\"undefined\"");
+        assert_eq!(debug(&mut page, "window.marker"), "\"page\"");
+        assert_eq!(debug(&mut page, "typeof onlyA"), "\"undefined\"");
+    }
+
+    /// `install_host_value` mirrors onto the installing runtime's own window
+    /// only. Regression test for the former shared host-wide window slot,
+    /// which was overwritten by every `isolated_from()` call — installing a
+    /// global on the page after creating an isolated runtime used to mirror
+    /// it onto the isolated runtime's window instead of the page's.
+    #[test]
+    fn install_host_value_mirrors_only_onto_the_installing_runtimes_window() {
+        let mut page = Runtime::new();
+        let mut iso = page.isolated_from();
+
+        page.install_host_value("PageProbe", Value::Number(7.0));
+        assert_eq!(debug(&mut page, "typeof PageProbe"), "\"number\"");
+        assert_eq!(debug(&mut page, "typeof window.PageProbe"), "\"number\"");
+        assert_eq!(debug(&mut iso, "typeof PageProbe"), "\"undefined\"");
+        assert_eq!(debug(&mut iso, "typeof window.PageProbe"), "\"undefined\"");
+
+        iso.install_host_value("IsoProbe", Value::Number(9.0));
+        assert_eq!(debug(&mut iso, "typeof IsoProbe"), "\"number\"");
+        assert_eq!(debug(&mut iso, "typeof window.IsoProbe"), "\"number\"");
+        assert_eq!(debug(&mut page, "typeof IsoProbe"), "\"undefined\"");
+        assert_eq!(debug(&mut page, "typeof window.IsoProbe"), "\"undefined\"");
     }
 }

@@ -72,6 +72,11 @@
 //!   AST (`(property: value)`, `not`, `and`, `or`, nested parentheses) with
 //!   canonical serialization fixed point — **Implemented and tested**.
 //!   Conditions are *evaluated* by `gudea-engine`, not here.
+//! - [`property`]: `@property` bodies → structured
+//!   [`property::PropertyRule`] data (`syntax` string, `inherits` flag,
+//!   optional `initial-value`) on the at-rule, collected by
+//!   [`stylesheet::Stylesheet::property_rules`] — **Implemented and
+//!   tested**. Registration semantics are applied by `gudea-engine`.
 //! - Ident classification per CSS Syntax L3 (ASCII letters, `_`, `-`,
 //!   digits, all non-ASCII `>= U+0080`) — **Implemented and tested**.
 //! - CSS Nesting: `&` selectors, nested style rules and nested at-rules are
@@ -148,6 +153,7 @@ pub mod media;
 pub mod nesting;
 pub mod page;
 pub mod parser;
+pub mod property;
 pub mod selector;
 pub mod stylesheet;
 pub mod supports;
@@ -172,6 +178,7 @@ pub use media::{
 pub use nesting::expand_selector_list;
 pub use page::{parse_page_rule, PageMargin, PageRule, PageSize};
 pub use parser::{parse_stylesheet, ParsedStylesheet};
+pub use property::{parse_property_rule, PropertyParseError, PropertyRule};
 pub use selector::{
     parse_selectors, AttrOp, CaseFlag, Combinator, CompoundSelector, NsPrefix, PseudoClass,
     PseudoElement, RelativeSelector, RelativeSelectorList, Selector, SelectorList, SimpleSelector,

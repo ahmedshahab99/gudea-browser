@@ -130,8 +130,9 @@ pub struct LayoutBox {
     /// The computed style driving this box (inherited for text boxes).
     pub style: ComputedStyle,
     /// Layout-only style inputs not carried by the frozen [`ComputedStyle`]:
-    /// min/max size constraints, flex `order`, `align-content` and the
-    /// `space-evenly` `justify-content` value (see [`crate::constraints`]).
+    /// min/max size constraints, flex `order`, `align-content`, the
+    /// `space-evenly` `justify-content` value and grid `minmax()` track
+    /// overrides (see [`crate::constraints`]).
     /// Supplied by the style source; defaults to "no constraints".
     pub extras: LayoutExtras,
     /// The text of [`BoxKind::Text`] / [`BoxKind::Marker`] boxes.

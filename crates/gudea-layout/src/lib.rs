@@ -22,8 +22,9 @@
 //!    Flex containers use [`flex`] instead (main-axis sizing and
 //!    distribution, cross-axis alignment, wrapping, item `order`,
 //!    `align-content` and `justify-content: space-evenly`); grid containers
-//!    use [`grid`] (explicit tracks, gaps, sparse auto-placement, numeric
-//!    line/span placement, block-axis alignment). The four min/max size
+//!    use [`grid`] (explicit tracks incl. layout-owned `minmax()`, gaps,
+//!    sparse auto-placement, numeric line/span placement, block-axis
+//!    alignment). The four min/max size
 //!    constraints are clamped in every path with exact
 //!    [`BoxSizing`](gudea_engine::style::BoxSizing) interaction (see
 //!    [`constraints`]). Table containers use [`table`] (rows/cells, fixed and
@@ -97,7 +98,10 @@
 //! * Grid: `px`/`%`/`fr` tracks with `repeat()`, row/column gaps, sparse
 //!   row-major auto-placement, explicit line numbers (incl. negative) and
 //!   `span N`, mixed explicit/auto items, `align-items`/`align-self`,
-//!   nested grids and `inline-grid`.
+//!   nested grids and `inline-grid`. `minmax()` track *sizing* is
+//!   implemented against the layout-owned track model supplied via
+//!   [`LayoutExtras`] (authored-CSS parsing is blocked in
+//!   `gudea-css`/`gudea-engine`; see [`grid`]).
 //! * Size constraints: `min-width`/`max-width`/`min-height`/`max-height` on
 //!   block, flex and grid items with `px`/percentage values, `min` winning
 //!   over `max`, and exact `content-box`/`border-box` interaction.
@@ -157,7 +161,9 @@
 //!   non-goals (all unsupported,
 //!   never faked): implicit named lines/areas, `auto-fit`/`auto-fill`,
 //!   dense packing, subgrid, `justify-items`/`justify-self`/`align-content`,
-//!   `minmax()`/`fit-content()`, grid item `order`, grid fragmentation.
+//!   `fit-content()`, grid item `order`, grid fragmentation, and `minmax()`
+//!   in authored CSS (parser-owned by `gudea-css`/`gudea-engine`; layout-side
+//!   `minmax()` sizing via [`LayoutExtras`] is implemented, see [`grid`]).
 //!   `calc()`-based constraints are unsupported: the CSS/engine crates reject
 //!   `calc()` and [`SizeValue`](gudea_engine::style::SizeValue) has no variant
 //!   for it; a pre-resolved `px` result is of course accepted.
@@ -198,7 +204,10 @@ mod position;
 mod table;
 mod tree;
 
-pub use constraints::{AlignContent, LayoutConstraints, LayoutExtras, LayoutJustifyContent};
+pub use constraints::{
+    AlignContent, LayoutConstraints, LayoutExtras, LayoutJustifyContent, LayoutTrackBreadth,
+    LayoutTrackList, MAX_LAYOUT_TRACKS,
+};
 pub use geometry::Rect;
 pub use hit::{hit_test, HitPath};
 pub use image::{

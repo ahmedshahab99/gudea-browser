@@ -38,8 +38,8 @@
 //! - RegExp exotic objects with a first-party matcher (see [`crate::regexp`])
 //!   are **Implemented and tested**; RegExp literals and the `RegExp`
 //!   constructor produce them. `JSON` is implemented in [`crate::json`];
-//!   the remaining builtin prototypes (`Map`/`Set`, ...) are still **Planned**;
-//!   `Promise` lives in [`crate::promise`].
+//!   `Map`/`Set` (documented subset) live in [`crate::mapset`]; `Promise`
+//!   lives in [`crate::promise`].
 //! - **Planned** (never faked): BigInt, Symbol, full builtin prototypes
 //!   (`Object`/`Array`/`String`/`Number`/`Math`/`Map`/`Set`),
 //!   property attributes (writable/enumerable/configurable), Proxy, typed
@@ -58,7 +58,7 @@ use crate::env::EnvRef;
 use crate::error::JsError;
 use crate::regexp::RegExpRef;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::rc::Rc;
 
@@ -674,7 +674,22 @@ fn default_to_string_tag(v: &Value) -> String {
                     let re = re.borrow();
                     format!("/{}/{}", re.source(), re.flags_string())
                 }
-                _ => "[object Object]".to_string(),
+                _ => {
+                    // Map/Set instances and their iterators are Ordinary
+                    // objects branded by marker accessors/data properties
+                    // (see `crate::mapset`); give them their spec tags.
+                    if obj.props.contains_key(crate::mapset::MAP_MARKER) {
+                        "[object Map]".to_string()
+                    } else if obj.props.contains_key(crate::mapset::SET_MARKER) {
+                        "[object Set]".to_string()
+                    } else if obj.props.contains_key(crate::mapset::MAP_ITERATOR_MARKER) {
+                        "[object Map Iterator]".to_string()
+                    } else if obj.props.contains_key(crate::mapset::SET_ITERATOR_MARKER) {
+                        "[object Set Iterator]".to_string()
+                    } else {
+                        "[object Object]".to_string()
+                    }
+                }
             }
         }
         _ => "[object Object]".to_string(),
@@ -683,12 +698,23 @@ fn default_to_string_tag(v: &Value) -> String {
 
 /// Synchronous property lookup used by coercion: returns the raw
 /// [`Property`] (data or accessor) from the object or its prototype chain.
+///
+/// Cycle guard: the walk records every visited object identity and stops
+/// (returning `None`, i.e. "not found") if a node repeats. Prototype cycles
+/// cannot be created through JavaScript — `Object.setPrototypeOf` and the
+/// `__proto__` setter reject them (see [`would_create_proto_cycle`]) — but
+/// `JsObject::proto` is a public Rust field, so a host could forge one;
+/// lookups must still terminate instead of looping forever.
 pub fn find_property_raw(base: &Value, key: &str) -> Option<Property> {
     let mut cur = match base {
         Value::Object(o) => o.clone(),
         _ => return None,
     };
+    let mut seen: HashSet<usize> = HashSet::new();
     loop {
+        if !seen.insert(Rc::as_ptr(&cur) as usize) {
+            return None;
+        }
         let proto = {
             let obj = cur.borrow();
             let own = if let Some(idx) = parse_array_index(key) {
@@ -717,6 +743,49 @@ impl JsObject {
     pub fn is_callable(&self) -> bool {
         matches!(self.kind, ObjectKind::Function(_) | ObjectKind::Native(_))
     }
+}
+
+/// True when walking prototype links starting at `start` (inclusive) reaches
+/// `target`. The walk is cycle-guarded: a repeated node (a forged cycle, see
+/// [`find_property_raw`]) stops the walk and reports `false` unless `target`
+/// was already found.
+pub(crate) fn prototype_chain_contains(start: &ObjectRef, target: &ObjectRef) -> bool {
+    let mut cur = Some(start.clone());
+    let mut seen: HashSet<usize> = HashSet::new();
+    while let Some(o) = cur {
+        if Rc::ptr_eq(&o, target) {
+            return true;
+        }
+        if !seen.insert(Rc::as_ptr(&o) as usize) {
+            return false;
+        }
+        cur = o.borrow().proto.clone();
+    }
+    false
+}
+
+/// True when setting `obj`'s prototype to `new_proto` would be invalid:
+///
+/// - `new_proto` is `obj` itself or its prototype chain contains `obj`
+///   (ECMA-262 `OrdinarySetPrototypeOf` rejects this cycle), or
+/// - the proposed chain already contains a repeated node — a pre-existing
+///   forged cycle (only reachable by direct Rust manipulation of the public
+///   `proto` field), which must not be propagated.
+///
+/// `None` (null prototype) can never create a cycle.
+pub(crate) fn would_create_proto_cycle(obj: &ObjectRef, new_proto: &Option<ObjectRef>) -> bool {
+    let mut cur = new_proto.clone();
+    let mut seen: HashSet<usize> = HashSet::new();
+    while let Some(o) = cur {
+        if Rc::ptr_eq(&o, obj) {
+            return true;
+        }
+        if !seen.insert(Rc::as_ptr(&o) as usize) {
+            return true;
+        }
+        cur = o.borrow().proto.clone();
+    }
+    false
 }
 
 // ---------------------------------------------------------------------------

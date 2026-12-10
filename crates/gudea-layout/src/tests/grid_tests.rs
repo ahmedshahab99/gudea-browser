@@ -8,7 +8,8 @@ use gudea_engine::style::{
 use gudea_engine::{GridLine, TrackBreadth, TrackList};
 
 use super::{approx, block_style, find, run};
-use crate::{BoxKind, StyleMap};
+use crate::constraints::{LayoutExtras, LayoutTrackBreadth, LayoutTrackList};
+use crate::{BoxKind, LayoutResult, StyleMap};
 
 fn tracks(items: &[TrackBreadth]) -> TrackList {
     TrackList::from_slice(items).expect("test track list within capacity")
@@ -25,6 +26,51 @@ fn item(w: f32, h: f32) -> ComputedStyle {
     s.width = SizeValue::Px(w);
     s.height = SizeValue::Px(h);
     s
+}
+
+/// An auto-width item of height 20: its border-box width stretches to the
+/// track, so track sizes are directly observable.
+fn stretch_item() -> ComputedStyle {
+    let mut s = block_style();
+    s.height = SizeValue::Px(20.0);
+    s
+}
+
+fn mm(min: TrackBreadth, max: TrackBreadth) -> LayoutTrackBreadth {
+    LayoutTrackBreadth::MinMax { min, max }
+}
+
+fn mm_px_fr(min_px: f32, fr: f32) -> LayoutTrackBreadth {
+    mm(TrackBreadth::Px(min_px), TrackBreadth::Fr(fr))
+}
+
+fn layout_tracks(items: &[LayoutTrackBreadth]) -> LayoutTrackList {
+    LayoutTrackList::from_slice(items).expect("test layout track list within capacity")
+}
+
+/// Single-row grid whose columns come from the layout-owned override (the
+/// engine track model cannot express `minmax()` yet), items stretching to
+/// their tracks. Returns the result plus container id and item ids.
+fn minmax_run(
+    n: usize,
+    cols: &[LayoutTrackBreadth],
+    viewport: f32,
+) -> (LayoutResult, NodeId, Vec<NodeId>) {
+    let (doc, r, g, kids, mut styles) = fixture(n);
+    styles.insert(r, block_style());
+    styles.insert(g, grid_style());
+    for &k in &kids {
+        styles.insert(k, stretch_item());
+    }
+    styles.insert_extras(
+        g,
+        LayoutExtras {
+            grid_template_columns: Some(layout_tracks(cols)),
+            ..LayoutExtras::default()
+        },
+    );
+    let res = run(&doc, g, &styles, viewport);
+    (res, g, kids)
 }
 
 fn fixture(n: usize) -> (Document, NodeId, NodeId, Vec<NodeId>, StyleMap) {
@@ -490,4 +536,278 @@ fn grid_item_margins_sit_outside_the_border_box() {
     approx(find(&res, kids[0]).border_box.y, 3.0);
     approx(find(&res, kids[1]).border_box.x, 100.0);
     approx(find(&res, kids[1]).border_box.y, 0.0);
+}
+
+// ---- minmax() tracks (layout-owned model via LayoutExtras overrides) ----
+
+#[test]
+fn minmax_fr_track_fills_container_above_min() {
+    let (res, _, kids) = minmax_run(1, &[mm_px_fr(100.0, 1.0)], 300.0);
+    approx(find(&res, kids[0]).border_box.x, 0.0);
+    approx(find(&res, kids[0]).border_box.width, 300.0);
+}
+
+#[test]
+fn minmax_fr_min_freezes_and_redistributes() {
+    // Equal fr shares would be 150/150; the 200px floor freezes the second
+    // track and the first track absorbs only the remaining 100px.
+    let (res, _, kids) = minmax_run(2, &[mm_px_fr(0.0, 1.0), mm_px_fr(200.0, 1.0)], 300.0);
+    approx(find(&res, kids[0]).border_box.width, 100.0);
+    approx(find(&res, kids[1]).border_box.x, 100.0);
+    approx(find(&res, kids[1]).border_box.width, 200.0);
+}
+
+#[test]
+fn minmax_fr_tracks_above_min_share_normally() {
+    let (res, _, kids) = minmax_run(2, &[mm_px_fr(100.0, 1.0), mm_px_fr(0.0, 1.0)], 300.0);
+    approx(find(&res, kids[0]).border_box.width, 150.0);
+    approx(find(&res, kids[1]).border_box.x, 150.0);
+    approx(find(&res, kids[1]).border_box.width, 150.0);
+}
+
+#[test]
+fn minmax_fixed_max_sizes_at_max_in_roomy_container() {
+    let (res, _, kids) = minmax_run(
+        2,
+        &[
+            mm(TrackBreadth::Px(50.0), TrackBreadth::Px(120.0)),
+            LayoutTrackBreadth::Px(80.0),
+        ],
+        500.0,
+    );
+    approx(find(&res, kids[0]).border_box.width, 120.0);
+    approx(find(&res, kids[1]).border_box.x, 120.0);
+    approx(find(&res, kids[1]).border_box.width, 80.0);
+}
+
+#[test]
+fn minmax_min_wins_over_smaller_fixed_max() {
+    let (res, _, kids) = minmax_run(
+        1,
+        &[mm(TrackBreadth::Px(150.0), TrackBreadth::Px(120.0))],
+        500.0,
+    );
+    approx(find(&res, kids[0]).border_box.width, 150.0);
+}
+
+#[test]
+fn minmax_fixed_max_overflows_small_container() {
+    // Documented simplification: a fixed max is taken at face value, never
+    // shrunk toward the min, so the track overflows a smaller container.
+    let (res, g, kids) = minmax_run(
+        1,
+        &[mm(TrackBreadth::Px(0.0), TrackBreadth::Px(200.0))],
+        100.0,
+    );
+    approx(find(&res, kids[0]).border_box.width, 200.0);
+    approx(find(&res, g).border_box.width, 100.0);
+}
+
+#[test]
+fn minmax_fr_mins_overflow_when_container_too_small() {
+    // Floors alone (200 + 200) exceed the 300px container: both tracks sit
+    // at their floor and the grid overflows, per the documented algorithm.
+    let (res, _, kids) = minmax_run(2, &[mm_px_fr(200.0, 1.0), mm_px_fr(200.0, 1.0)], 300.0);
+    approx(find(&res, kids[0]).border_box.width, 200.0);
+    approx(find(&res, kids[1]).border_box.x, 200.0);
+    approx(find(&res, kids[1]).border_box.width, 200.0);
+}
+
+#[test]
+fn minmax_percent_min_freezes_fr_track() {
+    // min = 50% of 300 = 150; equal shares would be 100 each, so the first
+    // track freezes at 150 and the plain fr tracks split the remaining 150.
+    let (res, _, kids) = minmax_run(
+        3,
+        &[
+            mm(TrackBreadth::Percent(50.0), TrackBreadth::Fr(1.0)),
+            LayoutTrackBreadth::Fr(1.0),
+            LayoutTrackBreadth::Fr(1.0),
+        ],
+        300.0,
+    );
+    approx(find(&res, kids[0]).border_box.width, 150.0);
+    approx(find(&res, kids[1]).border_box.x, 150.0);
+    approx(find(&res, kids[1]).border_box.width, 75.0);
+    approx(find(&res, kids[2]).border_box.x, 225.0);
+    approx(find(&res, kids[2]).border_box.width, 75.0);
+}
+
+#[test]
+fn minmax_fr_min_is_zero_basis() {
+    // An fr minimum contributes no basis (documented simplification), so it
+    // behaves exactly like minmax(0, 1fr).
+    let (res, _, kids) = minmax_run(
+        2,
+        &[
+            mm(TrackBreadth::Fr(1.0), TrackBreadth::Fr(1.0)),
+            mm_px_fr(0.0, 1.0),
+        ],
+        200.0,
+    );
+    approx(find(&res, kids[0]).border_box.width, 100.0);
+    approx(find(&res, kids[1]).border_box.x, 100.0);
+    approx(find(&res, kids[1]).border_box.width, 100.0);
+}
+
+#[test]
+fn minmax_percent_bounds_resolve() {
+    // Track 1: max(10%, bound 25%) of 400 -> 100. Track 2: min 60% (240)
+    // wins over max 50% (200) -> 240.
+    let (res, _, kids) = minmax_run(
+        2,
+        &[
+            mm(TrackBreadth::Percent(10.0), TrackBreadth::Percent(25.0)),
+            mm(TrackBreadth::Percent(60.0), TrackBreadth::Percent(50.0)),
+        ],
+        400.0,
+    );
+    approx(find(&res, kids[0]).border_box.width, 100.0);
+    approx(find(&res, kids[1]).border_box.x, 100.0);
+    approx(find(&res, kids[1]).border_box.width, 240.0);
+}
+
+#[test]
+fn minmax_auto_bounds_simplify() {
+    // Auto min -> zero basis, so minmax(auto, 90px) is 90px; auto max on a
+    // definite axis sizes at the min, so minmax(40px, auto) is 40px.
+    let (res, _, kids) = minmax_run(
+        2,
+        &[
+            mm(TrackBreadth::Auto, TrackBreadth::Px(90.0)),
+            mm(TrackBreadth::Px(40.0), TrackBreadth::Auto),
+        ],
+        300.0,
+    );
+    approx(find(&res, kids[0]).border_box.width, 90.0);
+    approx(find(&res, kids[1]).border_box.x, 90.0);
+    approx(find(&res, kids[1]).border_box.width, 40.0);
+}
+
+#[test]
+fn minmax_tracks_with_gap_redistribute_after_gap() {
+    let (doc, r, g, kids, mut styles) = fixture(2);
+    styles.insert(r, block_style());
+    let mut gs = grid_style();
+    gs.column_gap = SizeValue::Px(10.0);
+    styles.insert(g, gs);
+    for &k in &kids {
+        styles.insert(k, stretch_item());
+    }
+    styles.insert_extras(
+        g,
+        LayoutExtras {
+            grid_template_columns: Some(layout_tracks(&[mm_px_fr(0.0, 1.0), mm_px_fr(200.0, 1.0)])),
+            ..LayoutExtras::default()
+        },
+    );
+    let res = run(&doc, g, &styles, 310.0);
+    // Available is 310 - 10 (gap) = 300, so the split is 100 / 200 as in the
+    // gapless case, offset by the gap.
+    approx(find(&res, kids[0]).border_box.width, 100.0);
+    approx(find(&res, kids[1]).border_box.x, 110.0);
+    approx(find(&res, kids[1]).border_box.width, 200.0);
+}
+
+#[test]
+fn minmax_auto_placement_wraps_rows() {
+    let (res, g, kids) = minmax_run(4, &[mm_px_fr(0.0, 1.0), mm_px_fr(200.0, 1.0)], 300.0);
+    approx(find(&res, kids[0]).border_box.x, 0.0);
+    approx(find(&res, kids[0]).border_box.y, 0.0);
+    approx(find(&res, kids[1]).border_box.x, 100.0);
+    approx(find(&res, kids[1]).border_box.y, 0.0);
+    approx(find(&res, kids[2]).border_box.x, 0.0);
+    approx(find(&res, kids[2]).border_box.y, 20.0);
+    approx(find(&res, kids[3]).border_box.x, 100.0);
+    approx(find(&res, kids[3]).border_box.y, 20.0);
+    approx(find(&res, g).border_box.height, 40.0);
+}
+
+#[test]
+fn minmax_repeat_copies_size_independently() {
+    // repeat(3, minmax(0, 1fr)) once the parser expands it is exactly this
+    // list of three copies; each copy sizes independently (100px here),
+    // which distinguishes it from one shared minmax track.
+    let (res, _, kids) = minmax_run(3, &[mm_px_fr(0.0, 1.0); 3], 300.0);
+    for (i, &k) in kids.iter().enumerate() {
+        approx(find(&res, k).border_box.x, (i * 100) as f32);
+        approx(find(&res, k).border_box.width, 100.0);
+    }
+}
+
+#[test]
+fn minmax_override_replaces_computed_columns() {
+    let (doc, r, g, kids, mut styles) = fixture(2);
+    styles.insert(r, block_style());
+    let mut gs = grid_style();
+    gs.grid_template_columns = tracks(&[TrackBreadth::Px(50.0); 2]);
+    styles.insert(g, gs);
+    for &k in &kids {
+        styles.insert(k, stretch_item());
+    }
+    styles.insert_extras(
+        g,
+        LayoutExtras {
+            grid_template_columns: Some(layout_tracks(&[mm_px_fr(0.0, 1.0), mm_px_fr(0.0, 1.0)])),
+            ..LayoutExtras::default()
+        },
+    );
+    let res = run(&doc, g, &styles, 300.0);
+    approx(find(&res, kids[0]).border_box.width, 150.0);
+    approx(find(&res, kids[1]).border_box.x, 150.0);
+    approx(find(&res, kids[1]).border_box.width, 150.0);
+}
+
+#[test]
+fn minmax_rows_definite_and_indefinite() {
+    // Definite container height: row 1 is minmax(50px, 100px) = 100px, so an
+    // item placed in row 2 starts at y = 100.
+    let (doc, r, g, kids, mut styles) = fixture(2);
+    styles.insert(r, block_style());
+    let mut gs = grid_style();
+    gs.height = SizeValue::Px(300.0);
+    styles.insert(g, gs);
+    styles.insert(kids[0], item(30.0, 20.0));
+    let mut second = item(30.0, 20.0);
+    second.grid_row_start = GridLine::Line(2);
+    second.grid_column_start = GridLine::Line(1);
+    styles.insert(kids[1], second);
+    styles.insert_extras(
+        g,
+        LayoutExtras {
+            grid_template_columns: Some(layout_tracks(&[LayoutTrackBreadth::Px(80.0)])),
+            grid_template_rows: Some(layout_tracks(&[
+                mm(TrackBreadth::Px(50.0), TrackBreadth::Px(100.0)),
+                mm_px_fr(0.0, 1.0),
+            ])),
+            ..LayoutExtras::default()
+        },
+    );
+    let res = run(&doc, g, &styles, 200.0);
+    approx(find(&res, kids[0]).border_box.y, 0.0);
+    approx(find(&res, kids[1]).border_box.y, 100.0);
+
+    // Indefinite container height: a minmax(60px, 1fr) row floors its
+    // content height (20px) at 60px; a minmax(10px, 45px) row is 45px.
+    let (doc, r, g, kids, mut styles) = fixture(2);
+    styles.insert(r, block_style());
+    styles.insert(g, grid_style());
+    for &k in &kids {
+        styles.insert(k, stretch_item());
+    }
+    styles.insert_extras(
+        g,
+        LayoutExtras {
+            grid_template_columns: Some(layout_tracks(&[LayoutTrackBreadth::Px(80.0)])),
+            grid_template_rows: Some(layout_tracks(&[
+                mm(TrackBreadth::Px(60.0), TrackBreadth::Fr(1.0)),
+                mm(TrackBreadth::Px(10.0), TrackBreadth::Px(45.0)),
+            ])),
+            ..LayoutExtras::default()
+        },
+    );
+    let res = run(&doc, g, &styles, 200.0);
+    approx(find(&res, kids[0]).border_box.y, 0.0);
+    approx(find(&res, kids[1]).border_box.y, 60.0);
+    approx(find(&res, g).border_box.height, 105.0);
 }

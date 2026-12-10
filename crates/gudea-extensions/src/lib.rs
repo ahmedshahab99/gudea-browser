@@ -12,8 +12,9 @@
 //! The one integration point is [`runner::ContentScriptRunner`]: it selects
 //! scripts with [`matcher::ContentScriptMatcher`], gates each one through an
 //! audited permission decision, loads source from a caller-supplied provider
-//! and evaluates it with `gudea_webapi::Runtime::eval`. Scripts run in the
-//! **same runtime as the page — no isolated world** (see [`runner`]).
+//! and evaluates it with `gudea_webapi::Runtime::eval`. Scripts run either in
+//! the **same runtime as the page** or in a per-extension isolated global
+//! environment over the shared host state (see [`runner`]).
 //!
 //! ## Modules
 //!
@@ -30,8 +31,10 @@
 //! * [`matcher`] — [`ContentScriptMatcher`]: URL → (extension, file list)
 //!   decisions, with no script execution.
 //! * [`runner`] — [`ContentScriptRunner`]: audited, permission-gated execution
-//!   of matched scripts in a shared `gudea_webapi::Runtime`, with per-extension
-//!   console capture and duplicate-run prevention. **No isolated realm.**
+//!   of matched scripts in a `gudea_webapi::Runtime` (shared with the page, or
+//!   a per-extension isolated global environment), with per-extension console
+//!   capture, duplicate-run prevention, save/restore hint cleanup and a
+//!   minimal `chrome.runtime`. **No isolated security realm.**
 //!
 //! ## Example
 //!
@@ -69,16 +72,22 @@
 //!
 //! ## Explicit non-goals (nothing here is claimed as implemented)
 //!
-//! * **No isolated world / sandbox.** Content scripts are evaluated in the
-//!   *same* runtime and JS realm as the page (see [`runner`]). There is no
-//!   separate interpreter, no wrapped globals and no post-injection capability
-//!   gate; adding one would be an engine change, not a change here.
+//! * **No isolated-world sandbox.** In [`World::Shared`] (the default)
+//!   content scripts are evaluated in the *same* runtime and JS realm as the
+//!   page. [`World::Isolated`] gives each extension its own globals and
+//!   `window` object over the shared host state, but that is data-level
+//!   separation only — **not** a security realm: there is no post-injection
+//!   capability gate and DOM/console/timer/storage effects remain shared
+//!   (see [`runner`]).
 //! * **No background pages / service workers** and no extension lifecycle
 //!   beyond install/enable/disable/uninstall.
 //! * **No messaging between extension and page beyond the shared runtime.**
-//!   Interaction happens only through shared DOM, globals, timers and console;
-//!   there are no `chrome.*`/`browser.*` APIs, no native messaging and no
-//!   message-passing channel.
+//!   Interaction happens only through shared DOM, globals, timers and console.
+//!   The single exception is a minimal `chrome.runtime` (`id` and `getURL`
+//!   only) installed on the target runtime for the duration of each script's
+//!   evaluation and removed/restored afterwards; there are no other
+//!   `chrome.*`/`browser.*` APIs, no native messaging and no message-passing
+//!   channel.
 //! * **No extension UI** (no toolbar, popup, options page, or dashboard).
 //! * **No signed or verified packages** — manifests are plain JSON; integrity
 //!   and provenance are out of scope.
