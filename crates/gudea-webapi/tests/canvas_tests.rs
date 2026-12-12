@@ -567,6 +567,104 @@ fn raster_oversize_backing_store_is_refused() {
 }
 
 #[test]
+fn ctx_canvas_back_reference_is_the_element() {
+    let mut rt = fixture();
+    assert_eq!(
+        debug(
+            &mut rt,
+            "var c = document.getElementById('c'); c.getContext('2d').canvas === c"
+        ),
+        "true"
+    );
+}
+
+#[test]
+fn get_image_data_reads_raster_pixels() {
+    let mut rt = fixture();
+    eval(
+        &mut rt,
+        "var c = document.getElementById('c'); c.width = 2; c.height = 1; \
+         var ctx = c.getContext('2d'); ctx.fillStyle = '#00ff00'; \
+         ctx.fillRect(1, 0, 1, 1); \
+         var d = ctx.getImageData(0, 0, 2, 1); \
+         console.log(d.width + 'x' + d.height + ':' + d.data.length + ':' + \
+                     d.data[0] + ',' + d.data[3] + ';' + d.data[4] + ',' + d.data[7])",
+    );
+    assert_eq!(rt.console(), vec!["2x1:8:0,0;0,255".to_string()]);
+}
+
+#[test]
+fn get_image_data_out_of_bounds_is_transparent_and_negative_flips() {
+    let mut rt = fixture();
+    eval(
+        &mut rt,
+        "var c = document.getElementById('c'); c.width = 2; c.height = 1; \
+         var ctx = c.getContext('2d'); ctx.fillStyle = 'blue'; \
+         ctx.fillRect(0, 0, 2, 1); \
+         var d = ctx.getImageData(1, 0, -2, 1); \
+         console.log(d.width + ':' + d.data[2] + ',' + d.data[6]); \
+         var e = ctx.getImageData(5, 5, 1, 1); \
+         console.log(e.data[0] + ',' + e.data[3])",
+    );
+    // Negative width flips to x in [-1,1): first output pixel is the
+    // out-of-canvas (-1) transparent pixel, second is canvas pixel 0.
+    assert_eq!(rt.console(), vec!["2:0,255".to_string(), "0,0".to_string()]);
+}
+
+#[test]
+fn get_image_data_zero_size_throws() {
+    let mut rt = fixture();
+    let err = rt.eval(
+        "var ctx = document.getElementById('c').getContext('2d'); \
+         ctx.getImageData(0, 0, 0, 1)",
+    );
+    assert!(err.is_err(), "zero width must throw");
+}
+
+#[test]
+fn to_data_url_round_trips_a_red_pixel_png() {
+    let mut rt = fixture();
+    eval(
+        &mut rt,
+        "var c = document.getElementById('c'); c.width = 1; c.height = 1; \
+         var ctx = c.getContext('2d'); ctx.fillStyle = '#ff0000'; \
+         ctx.fillRect(0, 0, 1, 1)",
+    );
+    let url = eval(&mut rt, "document.getElementById('c').toDataURL()")
+        .to_js_string()
+        .unwrap();
+    let b64 = url
+        .strip_prefix("data:image/png;base64,")
+        .expect("png data url prefix");
+    let png = gudea_network::websocket::base64_decode(b64).expect("valid base64");
+    assert_eq!(&png[..8], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+    // IHDR width/height are 1x1.
+    assert_eq!(&png[12..16], b"IHDR");
+    assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), 1);
+    assert_eq!(u32::from_be_bytes(png[20..24].try_into().unwrap()), 1);
+    // The stored zlib stream ends the IDAT; a red 1x1 image's scanline is
+    // filter byte 0 + (255,0,0,255) — present verbatim in stored blocks.
+    assert!(
+        png.windows(5).any(|w| w == [0u8, 255, 0, 0, 255]),
+        "red pixel scanline must appear in the stored IDAT"
+    );
+}
+
+#[test]
+fn to_data_url_unknown_type_falls_back_to_png_and_non_canvas_throws() {
+    let mut rt = fixture();
+    let url = eval(
+        &mut rt,
+        "document.getElementById('c').toDataURL('image/jpeg')",
+    )
+    .to_js_string()
+    .unwrap();
+    assert!(url.starts_with("data:image/png;base64,"), "got: {url}");
+    let err = rt.eval("document.getElementById('plain').toDataURL()");
+    assert!(err.is_err(), "non-canvas toDataURL must throw");
+}
+
+#[test]
 fn canvas_context_methods_reject_a_foreign_this() {
     let mut rt = fixture();
     // Stashing a context method and calling it on a different receiver is

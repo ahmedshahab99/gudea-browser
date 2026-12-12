@@ -213,6 +213,9 @@ pub enum CanvasOp {
 /// [`Runtime::canvas_rgba_for_test`]. The recording grows unboundedly for
 /// the host's lifetime (no consumer drains it — honest non-goal).
 struct CanvasContextState {
+    /// The canvas element this context belongs to (for `ctx.canvas`,
+    /// `getImageData` sizing and `toDataURL`).
+    node: NodeId,
     fill_style: String,
     stack: Vec<String>,
     ops: Vec<CanvasOp>,
@@ -999,6 +1002,96 @@ fn canvas_number_arg(args: &[Value], index: usize) -> Result<f64, JsError> {
     }
 }
 
+/// CRC-32 (IEEE, reflected `0xEDB88320`) for PNG chunk checksums — the
+/// same table-free bitwise form the renderer's PNG writer uses.
+fn png_crc32(bytes: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+/// Encodes a straight-RGBA buffer as PNG bytes: signature, IHDR (8-bit
+/// RGBA), one IDAT with a stored (uncompressed) zlib stream of scanlines
+/// with filter type 0, IEND. Kept local so `gudea-webapi` needs no
+/// renderer dependency for `toDataURL` (stored blocks are larger but
+/// universally decodable, and encoder determinism aids tests). Zero-area
+/// buffers encode as a 0×0 IHDR with an empty IDAT stream (browsers
+/// throw for 0×0 `toDataURL` in some engines; here it simply encodes —
+/// documented divergence).
+fn encode_png_stored_rgba(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
+    fn write_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        let mut crc_data = Vec::with_capacity(4 + data.len());
+        crc_data.extend_from_slice(kind);
+        crc_data.extend_from_slice(data);
+        out.extend_from_slice(&png_crc32(&crc_data).to_be_bytes());
+    }
+    let stride = width as usize * 4;
+    let mut raw = Vec::with_capacity((stride + 1) * height as usize);
+    for y in 0..height as usize {
+        raw.push(0u8);
+        raw.extend_from_slice(&rgba[y * stride..(y + 1) * stride]);
+    }
+    // zlib stream of stored DEFLATE blocks (max 65535 bytes each):
+    // header 0x78 0x01, blocks, Adler-32 (big-endian) of the raw data.
+    let mut zlib: Vec<u8> = vec![0x78, 0x01];
+    if raw.is_empty() {
+        zlib.extend_from_slice(&[1, 0, 0, 0xFF, 0xFF]);
+    } else {
+        let mut chunks = raw.chunks(65_535).peekable();
+        while let Some(chunk) = chunks.next() {
+            let last = chunks.peek().is_none();
+            zlib.push(if last { 1 } else { 0 });
+            let len = chunk.len() as u16;
+            zlib.extend_from_slice(&len.to_le_bytes());
+            zlib.extend_from_slice(&(!len).to_le_bytes());
+            zlib.extend_from_slice(chunk);
+        }
+    }
+    let mut a: u32 = 1;
+    let mut b: u32 = 0;
+    for &byte in &raw {
+        a = (a + u32::from(byte)) % 65_521;
+        b = (b + a) % 65_521;
+    }
+    zlib.extend_from_slice(&((b << 16) | a).to_be_bytes());
+
+    let mut out = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    write_chunk(&mut out, b"IHDR", &ihdr);
+    write_chunk(&mut out, b"IDAT", &zlib);
+    write_chunk(&mut out, b"IEND", &[]);
+    out
+}
+
+/// The current RGBA raster plus dimensions for one canvas node, if it has
+/// a 2d context. Shared by `getImageData` and `toDataURL`.
+fn canvas_raster(host: &HostRef, id: NodeId) -> Option<(u32, u32, Vec<u8>)> {
+    host.canvas_context_tokens.borrow().get(&id)?;
+    let (ops, width, height) = {
+        let doc = host.doc.borrow();
+        (
+            host.canvas_ops_for_node(id),
+            canvas_dimension(&doc, id, "width", CANVAS_DEFAULT_WIDTH),
+            canvas_dimension(&doc, id, "height", CANVAS_DEFAULT_HEIGHT),
+        )
+    };
+    let (w, h) = (width as u32, height as u32);
+    let pixels = rasterize_canvas_ops(&ops, w, h)?;
+    Some((w, h, pixels))
+}
+
 /// Resolve the shared state hidden inside a JS canvas-context object.
 /// Non-context objects and primitives are rejected.
 fn canvas_context_state_of(
@@ -1034,13 +1127,14 @@ fn canvas_context_state_of(
 /// Build the JS `CanvasRenderingContext2D`-subset wrapper for a state
 /// registered under `token`.
 ///
-/// Documented subset: the `fillStyle` accessor plus `fillRect`, `clearRect`,
-/// `save` and `restore`, all of which **record** into
-/// [`CanvasContextState::ops`] instead of rasterizing (there is no canvas
-/// rasterizer; `Runtime::canvas_ops_for_test` exposes the recording as a
-/// test seam). Everything else on the real interface — `strokeRect`,
-/// `beginPath`/`arc`/`fill`, `fillText`, transforms, `globalAlpha`, gradients,
-/// `getImageData`, … — does not exist here and throws a `TypeError` on use
+/// Documented subset: the `fillStyle` accessor, `canvas` back-reference,
+/// `fillRect`/`clearRect`/`save`/`restore` (which **record** into
+/// [`CanvasContextState::ops`]), and `getImageData` (replays the recording
+/// on demand; `data` is a plain Array — see the method docs).
+/// `Runtime::canvas_ops_for_test` exposes the recording as a test seam.
+/// Everything else on the real interface — `strokeRect`,
+/// `beginPath`/`arc`/`fill`, `fillText`, transforms, `globalAlpha`,
+/// gradients, … — does not exist here and throws a `TypeError` on use
 /// ("… is not a function"), which is falsier than a browser but never
 /// silently wrong-painting.
 fn make_canvas_context_value(host: &HostRef, token: u64) -> Value {
@@ -1129,6 +1223,94 @@ fn make_canvas_context_value(host: &HostRef, token: u64) -> Value {
         Ok(Value::Undefined)
     });
 
+    // `ctx.canvas`: back-reference to the owning element (reference-stable
+    // through the host's element-value cache).
+    let canvas_get_host = host.clone();
+    let canvas_get = native("get CanvasRenderingContext2D.canvas", move |this, _| {
+        let state = canvas_context_state_of(&canvas_get_host, this.as_ref())?;
+        let node = state.borrow().node;
+        Ok(element_value(&canvas_get_host, node))
+    });
+
+    // `getImageData(x, y, w, h)`: reads pixels from the current raster
+    // (recorded ops replayed over a transparent buffer). Returns a plain
+    // object `{width, height, data}` where `data` is a plain JS Array of
+    // byte numbers — the documented stand-in for `ImageData`'s
+    // `Uint8ClampedArray` (this engine has no typed arrays). Pixels
+    // outside the canvas read as transparent black. Zero width/height
+    // throws a TypeError (stand-in for the spec's IndexSizeError);
+    // negative dimensions flip the rectangle, per spec.
+    let gid_host = host.clone();
+    let get_image_data = native(
+        "CanvasRenderingContext2D.getImageData",
+        move |this, args| {
+            let state = canvas_context_state_of(&gid_host, this.as_ref())?;
+            let node = state.borrow().node;
+            drop(state);
+            let sx = canvas_number_arg(args, 0)?;
+            let sy = canvas_number_arg(args, 1)?;
+            let sw = canvas_number_arg(args, 2)?;
+            let sh = canvas_number_arg(args, 3)?;
+            if sw == 0.0 || sh == 0.0 {
+                return Err(type_error(
+                    "CanvasRenderingContext2D.getImageData: width and height must be non-zero",
+                ));
+            }
+            let (x0f, x1f) = if sw >= 0.0 {
+                (sx, sx + sw)
+            } else {
+                (sx + sw, sx)
+            };
+            let (y0f, y1f) = if sh >= 0.0 {
+                (sy, sy + sh)
+            } else {
+                (sy + sh, sy)
+            };
+            let out_w = (x1f - x0f).abs().ceil() as u32;
+            let out_h = (y1f - y0f).abs().ceil() as u32;
+            if u64::from(out_w) * u64::from(out_h) > MAX_CANVAS_PIXELS {
+                return Err(type_error(
+                    "CanvasRenderingContext2D.getImageData: region too large",
+                ));
+            }
+            let (bw, bh, pixels) = canvas_raster(&gid_host, node).unwrap_or((0, 0, Vec::new()));
+            let mut data: Vec<f64> = Vec::with_capacity((out_w as usize) * (out_h as usize) * 4);
+            for oy in 0..out_h {
+                for ox in 0..out_w {
+                    // Sample at the source pixel containing the region point.
+                    let src_x = (x0f + f64::from(ox)).floor();
+                    let src_y = (y0f + f64::from(oy)).floor();
+                    let inside = src_x >= 0.0
+                        && src_y >= 0.0
+                        && src_x < f64::from(bw)
+                        && src_y < f64::from(bh);
+                    if inside {
+                        let i = ((src_y as usize) * (bw as usize) + (src_x as usize)) * 4;
+                        data.push(f64::from(pixels[i]));
+                        data.push(f64::from(pixels[i + 1]));
+                        data.push(f64::from(pixels[i + 2]));
+                        data.push(f64::from(pixels[i + 3]));
+                    } else {
+                        data.extend_from_slice(&[0.0, 0.0, 0.0, 0.0]);
+                    }
+                }
+            }
+            let obj = JsObject::ordinary(None);
+            let value = Value::Object(obj.clone());
+            let data_obj = JsObject::array();
+            data_obj.borrow_mut().elements =
+                data.into_iter().map(|n| Some(Value::Number(n))).collect();
+            let data_value = Value::Object(data_obj);
+            {
+                let mut guard = obj.borrow_mut();
+                set_data(&mut guard, "width", Value::Number(f64::from(out_w)));
+                set_data(&mut guard, "height", Value::Number(f64::from(out_h)));
+                set_data(&mut guard, "data", data_value);
+            }
+            Ok(value)
+        },
+    );
+
     {
         let mut guard = obj.borrow_mut();
         set_accessor(
@@ -1137,10 +1319,12 @@ fn make_canvas_context_value(host: &HostRef, token: u64) -> Value {
             Some(fill_style_get),
             Some(fill_style_set),
         );
+        set_accessor(&mut guard, "canvas", Some(canvas_get), None);
         set_data(&mut guard, "fillRect", fill_rect);
         set_data(&mut guard, "clearRect", clear_rect);
         set_data(&mut guard, "save", save);
         set_data(&mut guard, "restore", restore);
+        set_data(&mut guard, "getImageData", get_image_data);
     }
     Value::Object(obj)
 }
@@ -1154,6 +1338,7 @@ fn canvas_context_value(host: &HostRef, id: NodeId) -> Value {
     }
     let token = host.next_canvas_token();
     let state = Rc::new(RefCell::new(CanvasContextState {
+        node: id,
         fill_style: CANVAS_DEFAULT_FILL_STYLE.to_string(),
         stack: Vec::new(),
         ops: Vec::new(),
@@ -2585,6 +2770,33 @@ fn install_element_members(value: &Value, host: &HostRef) {
         store_canvas_dimension(&mut doc, id, "height", dimension)?;
         Ok(Value::Undefined)
     });
+    // `canvas.toDataURL(type?)`: PNG data URL of the current raster.
+    // Only `image/png` is encodable in this slice; any other/missing type
+    // falls back to PNG exactly as the spec prescribes for unsupported
+    // types (documented divergence: jpeg/webp are not encoders we ship).
+    // A canvas with no 2d context encodes as fully transparent.
+    let to_data_url_host = host.clone();
+    let to_data_url = native("toDataURL", move |this, _args| {
+        let id = this_token(this, &to_data_url_host)?;
+        let is_canvas = to_data_url_host.doc.borrow().tag_name(id) == Some("canvas");
+        if !is_canvas {
+            return Err(type_error("toDataURL is only available on canvas elements"));
+        }
+        let (w, h, pixels) = canvas_raster(&to_data_url_host, id).unwrap_or_else(|| {
+            let (w, h) = {
+                let doc = to_data_url_host.doc.borrow();
+                (
+                    canvas_dimension(&doc, id, "width", CANVAS_DEFAULT_WIDTH) as u32,
+                    canvas_dimension(&doc, id, "height", CANVAS_DEFAULT_HEIGHT) as u32,
+                )
+            };
+            let len = (w as usize).saturating_mul(h as usize) * 4;
+            (w, h, vec![0u8; len.min(MAX_CANVAS_PIXELS as usize * 4)])
+        });
+        let png = encode_png_stored_rgba(w, h, &pixels);
+        let b64 = gudea_network::websocket::base64_encode(&png);
+        Ok(Value::str(format!("data:image/png;base64,{b64}")))
+    });
     let get_context_host = host.clone();
     let get_context = native("getContext", move |this, args| {
         let id = this_token(this, &get_context_host)?;
@@ -2630,6 +2842,7 @@ fn install_element_members(value: &Value, host: &HostRef) {
         set_accessor(&mut guard, "width", Some(width_get), Some(width_set));
         set_accessor(&mut guard, "height", Some(height_get), Some(height_set));
         set_data(&mut guard, "getContext", get_context);
+        set_data(&mut guard, "toDataURL", to_data_url);
     }
 }
 

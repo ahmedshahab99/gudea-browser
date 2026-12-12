@@ -178,10 +178,13 @@
 //!   engine has no Promise or task engine. `structuredClone` copies engine
 //!   value data (objects/arrays/primitives) and throws on functions,
 //!   accessors, RegExp and host wrapper objects.
-//! - **Canvas 2D:** recording + host-side raster replay only — no page
-//!   blit, no `toDataURL`/`toBlob`, no `getImageData`, no paths, text,
-//!   transforms, gradients, patterns, images or `OffscreenCanvas`;
-//!   `hsl()`/`hsla()`/`var()` fill styles replay as transparent.
+//! - **Canvas 2D:** recording + host-side raster replay + page blit (the
+//!   browser pipeline paints canvas bitmaps created by scripts) — no
+//!   `toBlob`, `putImageData`, paths, text, transforms, gradients,
+//!   patterns, images or `OffscreenCanvas`; `hsl()`/`hsla()`/`var()` fill
+//!   styles replay as transparent. `toDataURL` encodes PNG only (other
+//!   types fall back to PNG, per spec) via a first-party stored-format
+//!   encoder; `getImageData` returns a plain Array (no typed arrays).
 //!   `width`/`height`
 //!   and `getContext` exist on every element (guarded: non-canvas reads
 //!   return the defaults / `null`, writes are ignored) instead of only
