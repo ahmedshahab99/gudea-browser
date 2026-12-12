@@ -400,7 +400,11 @@ mod tests {
     #[test]
     fn fixture_is_the_workspace_fixture() {
         assert!(FIXTURE_HTML.contains("GUDEA integration fixture"));
-        assert!(!FIXTURE_HTML.is_empty());
+        // Length assertion instead of `!is_empty()` (clippy::const_is_empty
+        // on the MSRV toolchain: the constant is known non-empty at
+        // compile time, so the predicate is vacuous — this pins the actual
+        // minimum size of the embedded fixture instead).
+        assert!(FIXTURE_HTML.len() > 100);
     }
 
     #[test]
