@@ -28,6 +28,14 @@ jobs:
           rustc --version
           cargo --version
 
+      # winit/wgpu Linux backends dlopen/link X11 + Wayland + Vulkan at build
+      # time via their -sys crates; GitHub's Ubuntu image lacks some dev
+      # packages, which fails the build before any test runs.
+      - name: Install Linux windowing libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libx11-dev libwayland-dev libxkbcommon-dev libvulkan-dev
+
       - name: Build workspace
         run: cargo build --workspace
 
