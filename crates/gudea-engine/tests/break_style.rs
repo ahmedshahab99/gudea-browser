@@ -32,7 +32,6 @@ fn compute(css: &str, id: &str) -> ComputedStyle {
     engine.add_stylesheet(parsed.stylesheet);
     let node = doc
         .walk(doc.root())
-        .into_iter()
         .find(|&n| doc.attribute(n, "id") == Some(id))
         .expect("node with id");
     engine.compute(&doc, node)
@@ -205,7 +204,6 @@ fn media_rule_can_cascade_break_values() {
     engine.add_stylesheet(parsed.stylesheet);
     let node = doc
         .walk(doc.root())
-        .into_iter()
         .find(|&n| doc.attribute(n, "id") == Some("x"))
         .unwrap();
     // Default viewport is `screen`, so the print rule does not apply.
