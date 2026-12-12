@@ -42,7 +42,7 @@ measurement behind it; where a number would go and none exists, the note says
 | Downloads | `gudea-downloads` / `gudea-ui` | **Partially implemented** | Download state machine, byte-range resume, safe filenames, bounded concurrency, injected clock (47 tests). Injected `DownloadTransport`/`DownloadSink` and deterministic `DownloadDriver` with per-record sinks via `run_one` (8 tests); real `FetchSession` range adapter and `.part` file sink in `gudea-ui` (5 tests). Native-shell wiring (Wave 17): `ShellDownloads` in `gudea-ui`, `download:<url>` address-bar trigger, `--download-dir`, synchronous `AboutToWait` pump with per-record file sinks. Shell records are memory-only (not persisted), pump blocks the UI thread, `file://` is not copied locally. No OS save dialog, pause/cancel buttons or virus scan |
 | Tabs / Smart Memory | `gudea-tabs` | **Implemented and tested** (model) | Tab tree, workspaces, sessions, suspension policy, downloads tab model. 61 tests |
 | Security | `gudea-security` | **Implemented and tested** (data model) | Origin/site model, CSP, capabilities, site isolation, credential checks, process attestation. 91 tests. No OS enforcement |
-| Platform | `gudea-platform` | **Implemented and tested** | OS detection, capability probes, sandbox plans as data, process supervisor with typed IPC and attestation-gated `send()`/`dispatch()` plus decision audit log (Wave 17); native window has an opt-in process-backed navigation demo. 100 tests. No OS sandbox applied; children are NOT sandboxed |
+| Platform | `gudea-platform` | **Implemented and tested** | OS detection, capability probes, sandbox plans as data, process supervisor with typed IPC and attestation-gated `send()`/`dispatch()` plus decision audit log (Wave 17); `ProcessConfig` template bridged into every spawn spec with env deny-by-default + working dir **applied** by the real factory (Wave 21 Phase 0; limits/plan carried as data); native window has an opt-in process-backed navigation demo. 105 tests. No OS sandbox applied; children are NOT sandboxed |
 | Native UI | `gudea-ui` | **Implemented but not fully tested** | winit/wgpu window, URL navigation, address bar/tabs, F3 reader, Ctrl+K palette, F12 DevTools, Ctrl+H/B/J data panels, settings JSON, left-click page-link targeting via layout hit-tests. 297 tests + hit tests. Chrome/panel mouse input, hover and JS click dispatch Planned |
 | CLI front end | `gudea-browser` | **Implemented and tested** | `gudea` parse/tokens/bench/render/run/eval/script/forms, privacy policy, images, visible form controls, viewport-aware rendering. 138 tests |
 | DevTools | `gudea-devtools` | **Implemented and tested** | DOM/style/layout/display-list inspectors, benchmark dashboards and an overlay model for the native window. 86 tests. No live protocol/mouse inspection |
@@ -52,6 +52,13 @@ measurement behind it; where a number would go and none exists, the note says
 | Benchmark harness | `gudea-benchmarks` | **Implemented and tested** | 16 live-measured stages, text/JSON reports. 51 tests. See [benchmarks.md](benchmarks.md) |
 | Cross-crate tests + conformance | `gudea-tests` | **Implemented and tested** | Fuzz robustness, test262-style JS, WPT-style contracts, wave 13–16 decision tables; real run: 111 files, 416 scenarios, 415 verified, 1 allowlisted (pre-existing c18 token line), 0 failing, 0 pending; 172 newer scenarios / 918 checks. 302 tests |
 | Dependency policy | workspace | **Implemented and tested** | Engine crates std-only; winit/wgpu, rustls, `image`, font stack, `flate2`, RustCrypto adopted per §3; **audits machine-run (Wave 20): `cargo deny check` exit 0, `cargo audit` exit 0 / 0 vulnerabilities** (3 documented unmaintained exceptions; 2 yanked transitives bumped in lockfile); no `unsafe` blocks. **Workspace total (Wave 19 final run, 2026-12-12): 4732 tests passed, 0 failed (27 ignored), 160 test suites; `cargo clippy --workspace --all-targets -- -D warnings` exit 0; `cargo fmt --all -- --check` clean** |
+
+Wave 21 Phase 0 (same day): `ProcessConfig` bridged into
+`gudea-platform` spawn specs — env policy (deny-by-default: `env_clear` +
+allowlist pass-through; full inheritance only via explicit `InheritAll`)
+and working directory are now **applied** by `StdChildFactory`; resource
+limits + sandbox plan ride along as data. 5 new tests (105 total).
+OS-enforcement phases (Job Objects/AppContainer) remain planned.
 
 Wave 20 (same day) adds: the Canvas 2D recording subset in `gudea-webapi`
 (20 tests), two Linux-CI test fixes (Unix key-file permission pinning in

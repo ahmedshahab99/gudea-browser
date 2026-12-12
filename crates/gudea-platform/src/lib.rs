@@ -23,6 +23,13 @@
 //! [`ProcessConfig`] are still inert data — the supervisor does not apply
 //! them. A future integration layer must implement all actual OS enforcement.
 //!
+//! One piece of launch shaping **is** applied (Wave 21 Phase 0): the
+//! supervisor's [`ProcessConfig`] template ([`ProcessSupervisor::set_process_template`])
+//! sets each child's environment policy (deny-by-default; the child no
+//! longer inherits the parent's full environment unless the template opts
+//! into [`EnvPolicy::InheritAll`]) and working directory. Limits and the
+//! sandbox plan are carried on each spawn spec as data only.
+//!
 //! ## Modules
 //!
 //! * [`platform`] — [`Platform`] detection from [`std::env::consts::OS`] and
@@ -33,7 +40,8 @@
 //!   deterministic JSON/manifest serialization with an explicit
 //!   "planned-not-applied" status.
 //! * [`process`] — typed argv, environment allowlist, working directory and
-//!   resource limits as inert data.
+//!   resource limits. The env policy and working directory are applied by
+//!   the supervisor's real factory; limits remain inert data.
 //! * [`ipc`] — length-prefixed JSON frames with strict caps ([`FrameCap`]),
 //!   typed [`ipc::IpcRequest`] / [`ipc::IpcResponse`], and a synchronous
 //!   [`ipc::IpcChannel`] with timeout-as-data and an explicit pump.
@@ -47,7 +55,9 @@
 //! * Static capability tables and deny-by-default gating (allowlist required,
 //!   plus consent/no-API checks).
 //! * Per-OS plan construction and deterministic serialization.
-//! * Process config validation and typed, default-empty environment policy.
+//! * Process config validation and typed, default-empty environment policy,
+//!   bridged into every spawn spec (env + working directory applied by the
+//!   real factory; limits/plan carried as data).
 //! * Strict IPC framing, JSON decoding, typed messages and timeouts.
 //! * Process supervision, pool reuse/LRU eviction and attestation-gated
 //!   send/dispatch (denied attempts write nothing) with a read-only decision

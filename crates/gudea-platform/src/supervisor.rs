@@ -19,6 +19,14 @@
 //! * Spawning a child is **not** sandboxing. No Job Object, AppContainer,
 //!   namespace, seccomp filter, privilege drop, resource limit or sandbox
 //!   profile is applied. `--child-mode` is just an argv marker.
+//! * Launch shaping **is** applied (Wave 21 Phase 0): each spawn carries a
+//!   [`ChildSpec`] whose environment policy and working directory come from
+//!   the supervisor's [`ProcessConfig`] template
+//!   ([`ProcessSupervisor::set_process_template`]) and are applied by
+//!   [`StdChildFactory`] (`env_clear` + allowlist pass-through, or full
+//!   inheritance only under the explicit [`EnvPolicy::InheritAll`] opt-in).
+//!   Resource limits and the sandbox plan ride along on the spec as data
+//!   for the future enforcement layer; they are not OS-applied yet.
 //! * Process keys are strings from `gudea-security`, not PIDs or handles.
 //! * Attestation checks are applied by [`ProcessSupervisor::send`] and
 //!   [`ProcessSupervisor::dispatch`] before any bytes are written; a denied
@@ -45,8 +53,20 @@ use crate::ipc::{
     decode_frame, encode_response, parse_request, ChildHandle, FrameCap, IpcChannel, IpcError,
     IpcRequest, IpcResponse, IpcTimeout,
 };
+use crate::process::{EnvPolicy, ProcessConfig, ProcessConfigError, ResourceLimits};
+use crate::sandbox_plan::SandboxPlan;
 
 /// Description of one child the supervisor wants to launch.
+///
+/// The launch-shaping fields (`env`, `working_dir`, `limits`, `plan`) come
+/// from a [`ProcessConfig`] template via [`ChildSpec::with_process_config`]
+/// (Wave 21 Phase 0 bridge). Of these, the environment policy and working
+/// directory are *applied* by [`StdChildFactory`] at spawn time (environ
+/// deny-by-default: the child no longer inherits the parent's full
+/// environment unless the policy is explicitly
+/// [`EnvPolicy::InheritAll`]); `limits` and `plan` are carried as data for
+/// the future OS-enforcement layer and are **not** applied yet — spawning
+/// is still not sandboxing (see the module docs).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChildSpec {
     /// Embedder-supplied path of the executable to re-run in child mode.
@@ -57,9 +77,57 @@ pub struct ChildSpec {
     pub process_key: ProcessKey,
     /// Site instance the child will host.
     pub site: SiteInstance,
+    /// Environment policy applied at spawn (deny-by-default).
+    pub env: EnvPolicy,
+    /// Working directory applied at spawn, if any.
+    pub working_dir: Option<PathBuf>,
+    /// Intended resource limits. Carried as data; not yet OS-enforced.
+    pub limits: ResourceLimits,
+    /// Intended sandbox plan. Carried as data; never applied by this crate.
+    pub plan: SandboxPlan,
 }
 
 impl ChildSpec {
+    /// Builds a spec with deny-by-default launch shaping: empty environment,
+    /// inherited working directory, no limits, and the caller-supplied
+    /// sandbox plan (this crate never guesses a platform — embedders pass
+    /// `SandboxPlan::for_platform(Platform::detect_or(..))`).
+    pub fn new(
+        binary_path: impl Into<PathBuf>,
+        child_id: u64,
+        process_key: ProcessKey,
+        site: SiteInstance,
+        plan: SandboxPlan,
+    ) -> Self {
+        Self {
+            binary_path: binary_path.into(),
+            child_id,
+            process_key,
+            site,
+            env: EnvPolicy::Empty,
+            working_dir: None,
+            limits: ResourceLimits::none(),
+            plan,
+        }
+    }
+
+    /// Layers a validated [`ProcessConfig`] template's launch shaping onto
+    /// this spec: environment policy, working directory, resource limits
+    /// and sandbox plan are copied verbatim. The config's argv is *not*
+    /// used — child argv is always the `--child-mode <id>` contract (see
+    /// [`ChildSpec::argv`]).
+    pub fn with_process_config(
+        mut self,
+        config: &ProcessConfig,
+    ) -> Result<Self, ProcessConfigError> {
+        config.validate()?;
+        self.env = config.env().clone();
+        self.working_dir = config.working_dir().map(Path::to_path_buf);
+        self.limits = *config.limits();
+        self.plan = config.plan().clone();
+        Ok(self)
+    }
+
     /// The exact arguments appended to the binary path.
     ///
     /// Both the real factory and the fake factory use this method, so tests
@@ -94,12 +162,58 @@ impl StdChildFactory {
     }
 }
 
+/// Resolves the environment a child should start with, as data.
+///
+/// * [`EnvPolicy::Empty`] → no variables.
+/// * [`EnvPolicy::AllowList`] → only the listed names, with values taken
+///   from `lookup` (the parent environment at spawn time); listed names
+///   absent from the parent are omitted, never invented.
+/// * [`EnvPolicy::InheritAll`] → reported as `None` ("inherit everything"),
+///   the explicit discouraged opt-in; the caller must not clear.
+///
+/// Split from [`StdChildFactory::spawn`] so the policy resolution is
+/// unit-testable without launching a process.
+fn resolve_child_env(
+    policy: &EnvPolicy,
+    lookup: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) -> Option<Vec<(std::ffi::OsString, std::ffi::OsString)>> {
+    match policy {
+        EnvPolicy::InheritAll => None,
+        EnvPolicy::Empty => Some(Vec::new()),
+        EnvPolicy::AllowList(keys) => Some(
+            keys.iter()
+                .filter_map(|key| lookup(key).map(|value| (key.into(), value)))
+                .collect(),
+        ),
+    }
+}
+
+/// Applies a spec's environment policy and working directory to a command.
+/// Resource limits and the sandbox plan are deliberately **not** applied
+/// here (Phase 1 enforcement has not landed); see the module docs.
+fn apply_launch_shaping(command: &mut Command, spec: &ChildSpec) {
+    match resolve_child_env(&spec.env, &|key| std::env::var_os(key)) {
+        // InheritAll: leave the command's environment untouched.
+        None => {}
+        Some(vars) => {
+            command.env_clear();
+            for (key, value) in vars {
+                command.env(key, value);
+            }
+        }
+    }
+    if let Some(dir) = &spec.working_dir {
+        command.current_dir(dir);
+    }
+}
+
 impl ChildFactory for StdChildFactory {
     fn spawn(&mut self, spec: &ChildSpec) -> Result<Box<dyn ChildHandle>, IpcError> {
         let mut command = Command::new(&spec.binary_path);
         for argument in spec.argv() {
             command.arg(argument);
         }
+        apply_launch_shaping(&mut command, spec);
         command.stdin(Stdio::piped()).stdout(Stdio::piped());
         let mut child = command
             .spawn()
@@ -638,6 +752,10 @@ pub enum SupervisorError {
     },
     /// A pool needs at least one child slot.
     InvalidMaxChildren,
+    /// The [`ProcessConfig`] template handed to the supervisor failed
+    /// validation; no template was installed and the previous one (if any)
+    /// is retained.
+    InvalidProcessTemplate(ProcessConfigError),
     /// The embedder supplied an empty binary path.
     EmptyBinaryPath,
     /// Child ids were exhausted.
@@ -659,6 +777,9 @@ impl fmt::Display for SupervisorError {
                 write!(f, "attestation denied for {}: {}", process_key, reason)
             }
             Self::InvalidMaxChildren => f.write_str("max_children must be at least 1"),
+            Self::InvalidProcessTemplate(error) => {
+                write!(f, "invalid process template: {}", error)
+            }
             Self::EmptyBinaryPath => f.write_str("binary path must not be empty"),
             Self::ChildIdExhausted => f.write_str("child ids exhausted"),
         }
@@ -720,6 +841,10 @@ pub struct ProcessSupervisor {
     factory: Box<dyn ChildFactory>,
     policy: SiteIsolationPolicy,
     options: SupervisorOptions,
+    /// Optional launch-shaping template applied to every spawned child
+    /// (Wave 21 Phase 0 bridge). `None` keeps the deny-by-default shaping
+    /// of [`ChildSpec::new`].
+    process_template: Option<ProcessConfig>,
     children: Vec<ManagedProcess>,
     attestations: BTreeMap<String, ProcessCapabilityAttestation>,
     next_child_id: u64,
@@ -752,6 +877,7 @@ impl ProcessSupervisor {
             factory,
             policy,
             options,
+            process_template: None,
             children: Vec::new(),
             attestations: BTreeMap::new(),
             next_child_id: 1,
@@ -774,6 +900,33 @@ impl ProcessSupervisor {
     /// Supervisor configuration.
     pub fn options(&self) -> &SupervisorOptions {
         &self.options
+    }
+
+    /// Installs (or clears, with `None`) the launch-shaping template applied
+    /// to every subsequently spawned child. The template is validated
+    /// eagerly: an invalid config is rejected and the previous template (if
+    /// any) is retained. Already-running children are unaffected.
+    ///
+    /// Only the template's environment policy and working directory are
+    /// *applied* at spawn time (by [`StdChildFactory`]); its resource limits
+    /// and sandbox plan are carried on each [`ChildSpec`] as data for the
+    /// future OS-enforcement layer.
+    pub fn set_process_template(
+        &mut self,
+        template: Option<ProcessConfig>,
+    ) -> Result<(), SupervisorError> {
+        if let Some(config) = &template {
+            config
+                .validate()
+                .map_err(SupervisorError::InvalidProcessTemplate)?;
+        }
+        self.process_template = template;
+        Ok(())
+    }
+
+    /// The currently installed process template, if any.
+    pub fn process_template(&self) -> Option<&ProcessConfig> {
+        self.process_template.as_ref()
     }
 
     /// Current number of live children.
@@ -834,12 +987,23 @@ impl ProcessSupervisor {
             .next_child_id
             .checked_add(1)
             .ok_or(SupervisorError::ChildIdExhausted)?;
-        let spec = ChildSpec {
-            binary_path: self.binary_path.clone(),
+        let mut spec = ChildSpec::new(
+            self.binary_path.clone(),
             child_id,
-            process_key: site.process_key().clone(),
-            site: site.clone(),
-        };
+            site.process_key().clone(),
+            site.clone(),
+            // Default plan when no template is installed. On the three
+            // supported OSes detection always succeeds; the fallback only
+            // labels inert data on unsupported targets.
+            SandboxPlan::for_platform(crate::platform::Platform::detect_or(
+                crate::platform::Platform::Linux,
+            )),
+        );
+        if let Some(template) = &self.process_template {
+            spec = spec
+                .with_process_config(template)
+                .map_err(SupervisorError::InvalidProcessTemplate)?;
+        }
         let handle = self.factory.spawn(&spec)?;
 
         if self.children.len() >= self.options.max_children {
@@ -1175,9 +1339,139 @@ mod tests {
             child_id: 9,
             process_key: key,
             site: target,
+            env: EnvPolicy::Empty,
+            working_dir: None,
+            limits: ResourceLimits::none(),
+            plan: SandboxPlan::for_platform(crate::platform::Platform::Linux),
         };
         assert_eq!(spec.argv(), vec!["--child-mode", "9"]);
         assert_eq!(spec.binary_path, PathBuf::from("/bin/gudea"));
+    }
+
+    #[test]
+    fn child_spec_new_is_deny_by_default() {
+        let target = site("https://example.com");
+        let spec = ChildSpec::new(
+            "/bin/gudea",
+            3,
+            target.process_key().clone(),
+            target,
+            SandboxPlan::for_platform(crate::platform::Platform::Windows),
+        );
+        assert_eq!(spec.env, EnvPolicy::Empty);
+        assert_eq!(spec.working_dir, None);
+        assert!(spec.limits.is_empty());
+        assert_eq!(spec.plan.platform(), crate::platform::Platform::Windows);
+        assert!(!spec.plan.is_enforced());
+    }
+
+    #[test]
+    fn child_spec_with_process_config_copies_launch_shaping() {
+        let target = site("https://example.com");
+        let mut env = EnvPolicy::allow_list();
+        env.allow("GUDEA_PROFILE").unwrap();
+        let config = ProcessConfig::new(
+            crate::platform::Platform::Windows,
+            &["/bin/gudea", "--child-mode", "0"],
+        )
+        .unwrap()
+        .with_env(env)
+        .with_working_dir("/srv/gudea-child")
+        .with_limits(ResourceLimits::none().with_max_memory_bytes(4096));
+        let spec = ChildSpec::new(
+            "/bin/gudea",
+            7,
+            target.process_key().clone(),
+            target,
+            SandboxPlan::for_platform(crate::platform::Platform::Linux),
+        )
+        .with_process_config(&config)
+        .unwrap();
+        assert_eq!(spec.env, config.env().clone());
+        assert_eq!(spec.working_dir.as_deref(), config.working_dir());
+        assert_eq!(spec.limits, *config.limits());
+        assert_eq!(spec.plan, *config.plan());
+        // argv stays the child-mode contract, never the template's argv.
+        assert_eq!(spec.argv(), vec!["--child-mode", "7"]);
+    }
+
+    #[test]
+    fn supervisor_applies_process_template_to_spawned_specs() {
+        let factory = Rc::new(RefCell::new(FakeChildFactory::new()));
+        let mut supervisor = supervisor(
+            Rc::clone(&factory),
+            SiteIsolationPolicy::default(),
+            options(4),
+        );
+        let mut env = EnvPolicy::allow_list();
+        env.allow("ONLY_THIS").unwrap();
+        let template = ProcessConfig::new(crate::platform::Platform::Linux, &["/fake/gudea"])
+            .unwrap()
+            .with_env(env)
+            .with_working_dir("/tmp/child")
+            .with_limits(ResourceLimits::none().with_max_cpu_seconds(30));
+        supervisor
+            .set_process_template(Some(template.clone()))
+            .unwrap();
+        assert_eq!(supervisor.process_template(), Some(&template));
+
+        let target = site("https://example.com");
+        supervisor.ensure_child(&target).unwrap();
+        let specs = factory.borrow().spawned_specs().to_vec();
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].env, *template.env());
+        assert_eq!(specs[0].working_dir.as_deref(), template.working_dir());
+        assert_eq!(specs[0].limits, *template.limits());
+        assert_eq!(specs[0].plan, *template.plan());
+    }
+
+    #[test]
+    fn supervisor_rejects_invalid_process_template_and_retains_previous() {
+        let mut supervisor = supervisor(
+            FakeChildFactory::new(),
+            SiteIsolationPolicy::default(),
+            options(4),
+        );
+        let good = ProcessConfig::new(crate::platform::Platform::Linux, &["/fake/gudea"]).unwrap();
+        supervisor.set_process_template(Some(good.clone())).unwrap();
+        // A config with a NUL-bearing working dir fails validation.
+        let bad = ProcessConfig::new(crate::platform::Platform::Linux, &["/fake/gudea"])
+            .unwrap()
+            .with_working_dir("bad\0path");
+        let err = supervisor.set_process_template(Some(bad)).unwrap_err();
+        assert!(matches!(
+            err,
+            SupervisorError::InvalidProcessTemplate(ProcessConfigError::InvalidArgument { .. })
+        ));
+        assert_eq!(supervisor.process_template(), Some(&good));
+        // Clearing works.
+        supervisor.set_process_template(None).unwrap();
+        assert_eq!(supervisor.process_template(), None);
+    }
+
+    #[test]
+    fn resolve_child_env_obeys_policies() {
+        let parent = |key: &str| match key {
+            "HOME" => Some(std::ffi::OsString::from("/home/test")),
+            "PATH" => Some(std::ffi::OsString::from("/usr/bin")),
+            _ => None,
+        };
+        // Empty: nothing passes.
+        assert_eq!(resolve_child_env(&EnvPolicy::Empty, &parent), Some(vec![]));
+        // AllowList: only listed + present keys pass; absent listed keys are
+        // omitted rather than invented.
+        let mut allow = EnvPolicy::allow_list();
+        allow.allow("HOME").unwrap();
+        allow.allow("MISSING").unwrap();
+        assert_eq!(
+            resolve_child_env(&allow, &parent),
+            Some(vec![(
+                std::ffi::OsString::from("HOME"),
+                std::ffi::OsString::from("/home/test"),
+            )])
+        );
+        // InheritAll: None means "leave the environment untouched".
+        assert_eq!(resolve_child_env(&EnvPolicy::InheritAll, &parent), None);
     }
 
     #[test]
