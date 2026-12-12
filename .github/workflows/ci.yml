@@ -37,7 +37,21 @@ jobs:
           sudo apt-get install -y libx11-dev libwayland-dev libxkbcommon-dev libvulkan-dev
 
       - name: Build workspace
-        run: cargo build --workspace
+        # tee the build log and surface the first errors in the job summary
+        # (summaries are visible without downloading full logs)
+        run: |
+          set +e
+          cargo build --workspace --message-format short 2>&1 | tee build.log
+          code=${PIPESTATUS[0]}
+          if [ "$code" -ne 0 ]; then
+            {
+              echo "## Build failed (first errors)"
+              echo '```'
+              grep -m 25 -E '^error' build.log || tail -40 build.log
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$code"
 
       - name: Test workspace
         run: cargo test --workspace
