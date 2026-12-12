@@ -77,6 +77,14 @@
 //! - `localStorage` / `sessionStorage` bound to
 //!   [`gudea_storage::webstorage::WebStorage`], scoped to the Runtime's
 //!   document URL origin; quota failures surface as JS `TypeError`s.
+//! - Canvas 2D recording subset: `document.createElement('canvas')`
+//!   elements expose reflected `width`/`height` (default 300×150),
+//!   `getContext('2d')` returning one stable context object per element
+//!   (any other mode returns `null`, as the spec requires), and on that
+//!   context `fillStyle` (get/set, initial `#000000`), `fillRect`,
+//!   `clearRect`, `save()` and `restore()` (a state stack holding at
+//!   least `fillStyle`). Operations are **recorded, not rasterized** —
+//!   see [`CanvasOp`] and the test seam [`Runtime::canvas_ops_for_test`].
 //! - High-value platform globals: `URL` (absolute URLs; `href`, `protocol`,
 //!   `host`, `hostname`, `port`, `pathname`, `search`, `hash`, `username`,
 //!   `password` getters and setters, plus a live `searchParams` view),
@@ -168,6 +176,13 @@
 //!   engine has no Promise or task engine. `structuredClone` copies engine
 //!   value data (objects/arrays/primitives) and throws on functions,
 //!   accessors, RegExp and host wrapper objects.
+//! - **Canvas 2D:** recording only — no rasterization, no bitmap, no
+//!   `toDataURL`/`toBlob`, no `getImageData`, no paths, text, transforms,
+//!   gradients, patterns, images or `OffscreenCanvas`. `width`/`height`
+//!   and `getContext` exist on every element (guarded: non-canvas reads
+//!   return the defaults / `null`, writes are ignored) instead of only
+//!   on `HTMLCanvasElement`. Recorded ops accumulate for the host's
+//!   lifetime (no consumer drains them).
 //! - **Animation / abort:** there is no vsync, compositor or frame clock —
 //!   `requestAnimationFrame` callbacks run only when the embedder pumps, in
 //!   registration order, with the injected pump time as the timestamp.
@@ -189,7 +204,7 @@ mod runtime;
 pub mod workers;
 
 pub use runtime::{
-    Runtime, StorageHandle, WebApiError, DEFAULT_DOCUMENT_URL, DEFAULT_STORAGE_QUOTA,
+    CanvasOp, Runtime, StorageHandle, WebApiError, DEFAULT_DOCUMENT_URL, DEFAULT_STORAGE_QUOTA,
 };
 pub use workers::{
     PumpResult, WorkerError, WorkerLimits, WorkerScheduler, DEFAULT_MAX_QUEUE, DEFAULT_MAX_STEPS,

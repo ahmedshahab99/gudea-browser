@@ -7,6 +7,36 @@ number appears here without a live measurement behind it; see
 feature matrix and [documentation/benchmarks.md](documentation/benchmarks.md)
 for how measurements are produced.
 
+## Wave 20
+
+- **Canvas 2D (recording subset)** in `gudea-webapi`: `canvas.width/height`
+  with spec defaults (300×150), attribute reflection and WebIDL conversion;
+  `getContext('2d')` stable per element (other modes → `null`);
+  `fillStyle` with spec serialization/ignore rules; `fillRect`/`clearRect`;
+  `save`/`restore`. Ops are recorded host-side (no rasterization yet) and
+  exposed via the documented `Runtime::canvas_ops_for_test` seam. 20 tests.
+- **Linux CI fixes** (first GitHub CI run failed at the Test step):
+  `gudea-storage` credential FileKey tests now pin `0o600` under
+  `#[cfg(unix)]` so the Unix permission check passes; `gudea-ui` href
+  resolution test split by `cfg(windows)` (Unix `Path` semantics differ).
+  GPU/winit, font-discovery, fixed-port and tempdir hypotheses were ruled
+  out by inspection. A green CI run still needs to be observed.
+- **Dependency audits completed**: `cargo-deny 0.22.3` and `cargo-audit
+  0.23.0` installed and run — `cargo deny check` exit 0 after bumping two
+  yanked transitive crates in `Cargo.lock` (`pin-project-lite` 0.2.18→0.2.19,
+  `owned_ttf_parser` 0.25.1→0.25.3); `cargo audit` exit 0 (0 vulnerabilities,
+  7 allowed warnings). CI pinned to Rust 1.88 (MSRV).
+- **Scouting reports** (no code): OS sandboxing (recommend ADR-first,
+  one audited `sandbox::windows` FFI module in `gudea-platform`, Windows
+  Job-Object limits → AppContainer; also found real children currently
+  inherit the full parent environment — `env_clear` bridge is Phase 0),
+  QUIC transport options, JIT feasibility vs the zero-unsafe policy, and
+  PDF viewer phasing. NEEDS-DECISION items; see the Wave 20 notes in
+  `documentation/status.md`.
+
+Verification: touched suites 887 passed / 0 failed; fmt + clippy `-D
+warnings` clean on touched crates. Full-suite re-run pending push/CI.
+
 ## Wave 19
 
 - **Dynamic `import()` and `import.meta`**: `import(specifier)` resolves

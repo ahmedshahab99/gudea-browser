@@ -159,9 +159,20 @@ mod tests {
             None
         );
         assert_eq!(resolve_href("https://example.test/", ""), None);
+        // `Path::parent`/`join` use the platform separator. On Windows the
+        // backslashes in the base split into components and the href joins
+        // under `C:\pages`; on Unix `C:\pages\index.html` is a single
+        // component (no `/`), so `parent()` is empty and `resolve_href`
+        // falls back to returning the href unchanged.
+        #[cfg(windows)]
         assert_eq!(
             resolve_href("C:\\pages\\index.html", "next.html").as_deref(),
             Some("C:\\pages\\next.html")
+        );
+        #[cfg(not(windows))]
+        assert_eq!(
+            resolve_href("C:\\pages\\index.html", "next.html").as_deref(),
+            Some("next.html")
         );
     }
 }

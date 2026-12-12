@@ -35,7 +35,7 @@ measurement behind it; where a number would go and none exists, the note says
 | Layout engine | `gudea-layout` | **Implemented and tested** (core) | Block/inline/flex/grid/float/table layout, `<img>` sizing, constraints, animated overrides, pagination by geometric slicing, hit-testing, atomic-inline `vertical-align`, flex `wrap-reverse` cross-axis mirroring + `space-evenly` (Wave 19), grid `minmax()` sizing via layout-owned track override (Wave 17) and authored-CSS `minmax()` parsing in `gudea-css`/`gudea-engine` (`TrackBreadth::MinMax`; `gudea-css/tests/grid.rs`, `gudea-engine/tests/grid_style.rs`). 290 tests. Pagination splits boxes geometrically, not by formatting-context rules |
 | Renderer | `gudea-renderer` | **Implemented and tested** | Software raster + opt-in wGPU backend with text atlas, gradients, shadows, offscreen group compositing; compressed PNG, image decode. 180 tests |
 | JavaScript engine | `gudea-javascript` | **Partially implemented** | Interpreter, builtins (incl. Map/Set and `Object.create/getPrototypeOf/setPrototypeOf` subset, Wave 17), RegExp, JSON, ES modules, Promises, cycle collector, `async`/`await`, generators via microtask replay, module top-level `await` via `evaluate_async` (documented subset, 9 tests), dynamic `import()` (registry-based V1, 10 tests) and `import.meta.url` (per-module object bound in the module env, 6 tests). JIT remains Planned |
-| Web APIs | `gudea-webapi` | **Implemented and tested** (subset) | DOM/selectors, events/timers/storage, URL/Text/Blob, Workers, MessageChannel/ports with transfers, per-Runtime `window_value` ownership (Wave 17), template-aware `innerHTML` (Wave 18), `element.style` CSSStyleDeclaration subset (Wave 19, 32 tests). 422 tests. No CORS/Canvas/threads |
+| Web APIs | `gudea-webapi` | **Implemented and tested** (subset) | DOM/selectors, events/timers/storage, URL/Text/Blob, Workers, MessageChannel/ports with transfers, per-Runtime `window_value` ownership (Wave 17), template-aware `innerHTML` (Wave 18), `element.style` CSSStyleDeclaration subset (Wave 19, 36 tests), Canvas 2D recording subset (Wave 20, 20 tests). 459 tests. No CORS/threads; Canvas has no rasterization yet |
 | Networking | `gudea-network` | **Partially implemented** | HTTP/1.1 + HTTP/2 multiplexed fetch, cookies, cache, rustls, WebSocket, DNS; protocol preference is data (no ALPN automation). HTTP/3 data slice (varints, frame tags, Alt-Svc discovery/selection; no QUIC transport) implemented Wave 17 |
 | Privacy Shield | `gudea-privacy` | **Partially implemented** | Rule precedence, regex filters, `$removeparam`/`$replace`, element hiding with combinators/`:has()`/has-text; enforced in fetch and rendering. 161 tests. Full uBO/scriptlets Planned |
 | Storage | `gudea-storage` | **Implemented and tested** | Crash-safe KV, history, bookmarks, download records, WebStorage quotas, credential store with ChaCha20-Poly1305 at rest (no OS keychain). 131 tests |
@@ -51,7 +51,19 @@ measurement behind it; where a number would go and none exists, the note says
 | Sync engine | `gudea-sync` | **Implemented and tested** | Change journal, LWW/conflict reconciliation, ChaCha20-Poly1305 encrypted transport and PBKDF2 key derivation; no key exchange/server auth. 99 tests. No network I/O |
 | Benchmark harness | `gudea-benchmarks` | **Implemented and tested** | 16 live-measured stages, text/JSON reports. 51 tests. See [benchmarks.md](benchmarks.md) |
 | Cross-crate tests + conformance | `gudea-tests` | **Implemented and tested** | Fuzz robustness, test262-style JS, WPT-style contracts, wave 13–16 decision tables; real run: 111 files, 416 scenarios, 415 verified, 1 allowlisted (pre-existing c18 token line), 0 failing, 0 pending; 172 newer scenarios / 918 checks. 302 tests |
-| Dependency policy | workspace | **Implemented and tested** | Engine crates std-only; winit/wgpu, rustls, `image`, font stack, `flate2`, RustCrypto adopted per §3 with audit pass (3 documented unmaintained exceptions); no `unsafe` blocks. **Workspace total (Wave 19 final run, 2026-12-12): 4732 tests passed, 0 failed (27 ignored), 160 test suites; `cargo clippy --workspace --all-targets -- -D warnings` exit 0; `cargo fmt --all -- --check` clean** |
+| Dependency policy | workspace | **Implemented and tested** | Engine crates std-only; winit/wgpu, rustls, `image`, font stack, `flate2`, RustCrypto adopted per §3; **audits machine-run (Wave 20): `cargo deny check` exit 0, `cargo audit` exit 0 / 0 vulnerabilities** (3 documented unmaintained exceptions; 2 yanked transitives bumped in lockfile); no `unsafe` blocks. **Workspace total (Wave 19 final run, 2026-12-12): 4732 tests passed, 0 failed (27 ignored), 160 test suites; `cargo clippy --workspace --all-targets -- -D warnings` exit 0; `cargo fmt --all -- --check` clean** |
+
+Wave 20 (same day) adds: the Canvas 2D recording subset in `gudea-webapi`
+(20 tests), two Linux-CI test fixes (Unix key-file permission pinning in
+`gudea-storage` tests; separator-dependent href assertion in `gudea-ui`),
+CI pinned to MSRV Rust 1.88, and the first completed dependency audits —
+`cargo deny check` exit 0 (advisories/bans/licenses/sources ok; yanked
+`pin-project-lite` and `owned_ttf_parser` bumped in the lockfile) and
+`cargo audit` exit 0 (0 vulnerabilities; 7 allowed warnings: 3 documented
+unmaintained + yanked-version notices allowed by the audit config).
+Note: the first GitHub CI run on `b17a370` failed at the Test step on
+Ubuntu; the two fixes above address the proven-by-inspection causes, but
+a green CI run still needs to be observed (logs require auth to fetch).
 
 Wave 19 additionally lands: dynamic `import()` + `import.meta.url` in
 `gudea-javascript` (16 tests), flexbox `wrap-reverse` geometry +
@@ -159,7 +171,7 @@ modes, forms, SVG/MathML foreign content, templates and fragment parsing
 | Web Workers | `gudea-webapi` | **Implemented and tested** | Threadless, host-pumped workers with structured-clone messaging (Wave 14) |
 | Timers / events | `gudea-webapi` | **Implemented and tested** | `Event`/`CustomEvent`, console and injected-clock timers (see row above) |
 | Web Storage / IndexedDB | `gudea-webapi` / `gudea-storage` | **Partially implemented** | Origin-scoped `localStorage`/`sessionStorage` with quotas and persistence (Wave 10); `gudea-storage` has 131 tests. IndexedDB Planned |
-| Canvas | `gudea-webapi` | **Planned** | |
+| Canvas | `gudea-webapi` | **Partially implemented** (Wave 20) | Recording-model subset: `canvas.width/height` (300×150 defaults, spec reflection + WebIDL conversion), `getContext('2d')` stable per element (other modes → `null`), `fillStyle` (spec serialization, invalid assignments ignored), `fillRect`/`clearRect`, `save`/`restore`. 20 tests. **No rasterization** — ops are recorded host-side only (`Runtime::canvas_ops_for_test` seam); no `toDataURL`, paths, text, transforms, or gradients yet |
 
 ## Networking
 

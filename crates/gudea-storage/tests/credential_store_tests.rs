@@ -520,6 +520,14 @@ fn file_key_loads_exactly_32_bytes() {
     let path = dir.path().join("key.bin");
     let bytes = [3u8; KEY_LEN];
     fs::write(&path, bytes).unwrap();
+    // On Unix `FileKey::open` rejects group/other-readable key files; the
+    // default create mode (0o666 & ~umask) can be 0o644, so pin owner-only
+    // access before opening under Unix (no-op on Windows).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
     let provider = FileKey::open(&path).unwrap();
     assert_eq!(provider.path(), path.as_path());
     assert_eq!(provider.key().unwrap(), bytes);
@@ -530,6 +538,13 @@ fn file_key_rejects_wrong_length() {
     let dir = TempDir::new("filekey-badlen");
     let path = dir.path().join("short.bin");
     fs::write(&path, [1u8; 31]).unwrap();
+    // Owner-only permissions so the Unix check passes and the length check
+    // is what actually fires (see `file_key_loads_exactly_32_bytes`).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
     assert_eq!(
         FileKey::open(&path).unwrap_err(),
         KeyProviderError::InvalidLength(31)
@@ -566,6 +581,13 @@ fn file_key_can_drive_the_store() {
     let dir = TempDir::new("filekey-store");
     let path = dir.path().join("key.bin");
     fs::write(&path, [6u8; KEY_LEN]).unwrap();
+    // Owner-only permissions for the Unix check (see
+    // `file_key_loads_exactly_32_bytes`); no-op on Windows.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
     let mut s = CredentialStore::new(MemoryKv::new(), FileKey::open(&path).unwrap());
     add(&mut s, &credential("alice"), 39);
     assert_eq!(

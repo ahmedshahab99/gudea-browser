@@ -28,6 +28,19 @@ const NODE_TOKEN_KEY: &str = "\u{0}gudea_node";
 /// snapshot) with the shared [`EventState`] it reads and mutates.
 const EVENT_STATE_KEY: &str = "\u{0}gudea_event";
 
+/// Hidden data property on a JS canvas 2d-context wrapper carrying the token
+/// that indexes [`Host::canvas_context_states`].
+const CANVAS_CONTEXT_TOKEN_KEY: &str = "\u{0}gudea_canvas_context";
+
+/// Default canvas backing-store width ([HTMLCanvasElement] default 300).
+const CANVAS_DEFAULT_WIDTH: u64 = 300;
+
+/// Default canvas backing-store height ([HTMLCanvasElement] default 150).
+const CANVAS_DEFAULT_HEIGHT: u64 = 150;
+
+/// Serialized initial `fillStyle` (`#000000` in the HTML spec).
+const CANVAS_DEFAULT_FILL_STYLE: &str = "#000000";
+
 /// Hidden data property on the platform API objects (`URL`,
 /// `URLSearchParams`, `Blob`) carrying the token that indexes their Rust state
 /// in the corresponding [`Host`] map.
@@ -157,6 +170,51 @@ struct AbortControllerState {
     signal_state: Rc<AbortSignalState>,
 }
 
+/// One recorded canvas 2d drawing operation.
+///
+/// This is a **test seam**, not a spec type: the WHATWG Canvas 2D API has no
+/// "list of operations" object, and this crate records ops purely so hosts
+/// and tests can observe what script code issued. Nothing is rasterized.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CanvasOp {
+    /// `ctx.fillRect(x, y, w, h)` with the then-current `fillStyle`
+    /// serialized alongside (the spec captures the style at fill time).
+    FillRect {
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        fill_style: String,
+    },
+    /// `ctx.clearRect(x, y, w, h)`.
+    ClearRect {
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+    },
+    /// `ctx.save()` — pushed the current drawing state.
+    Save,
+    /// `ctx.restore()` — popped the drawing state (a no-op when the stack
+    /// was empty, per spec).
+    Restore,
+}
+
+/// Rust-side state behind one canvas element's 2d context.
+///
+/// The context JS object is built once (at first `getContext('2d')`) and
+/// returned reference-identically by every later call, as the spec requires.
+/// `fill_style` is stored already serialized (see
+/// [`parse_canvas_style`]); `stack` holds saved copies of it for
+/// `save()`/`restore()`; `ops` is the recording exposed to hosts via
+/// [`Runtime::canvas_ops_for_test`] (it grows unboundedly — there is no
+/// rasterizer to consume it, which is an honest non-goal of this slice).
+struct CanvasContextState {
+    fill_style: String,
+    stack: Vec<String>,
+    ops: Vec<CanvasOp>,
+}
+
 /// Mutable state shared by an event object, every per-listener event snapshot
 /// and the dispatch that owns them. This is the bridge that lets a JS
 /// `preventDefault()` call (replayed after the arena borrow is released)
@@ -283,6 +341,15 @@ pub(crate) struct Host {
     abort_signal_states: RefCell<HashMap<u64, Rc<AbortSignalState>>>,
     /// Hidden token → shared `AbortController` state.
     abort_controller_states: RefCell<HashMap<u64, Rc<AbortControllerState>>>,
+    /// Hidden token → shared canvas 2d-context state (see
+    /// [`CANVAS_CONTEXT_TOKEN_KEY`]).
+    canvas_context_states: RefCell<HashMap<u64, Rc<RefCell<CanvasContextState>>>>,
+    /// Canvas node id → hidden context token, plus the one cached context JS
+    /// object per canvas, so repeated `getContext('2d')` reads are
+    /// reference-identical (as in the DOM).
+    canvas_context_tokens: RefCell<HashMap<NodeId, u64>>,
+    canvas_context_values: RefCell<HashMap<NodeId, Value>>,
+    next_canvas_token: Cell<u64>,
     events: RefCell<EventRegistry>,
     /// Document URL; its tuple origin scopes both storage areas.
     document_url: RefCell<String>,
@@ -348,6 +415,10 @@ impl Host {
             inflight_animation_frames: RefCell::new(HashSet::new()),
             abort_signal_states: RefCell::new(HashMap::new()),
             abort_controller_states: RefCell::new(HashMap::new()),
+            canvas_context_states: RefCell::new(HashMap::new()),
+            canvas_context_tokens: RefCell::new(HashMap::new()),
+            canvas_context_values: RefCell::new(HashMap::new()),
+            next_canvas_token: Cell::new(1),
             events: RefCell::new(EventRegistry::new()),
             document_url: RefCell::new(document_url),
             storage,
@@ -384,6 +455,26 @@ impl Host {
         let token = self.next_platform_token.get();
         self.next_platform_token.set(token + 1);
         token
+    }
+
+    /// Fresh, process-local token for a canvas 2d-context wrapper object.
+    fn next_canvas_token(&self) -> u64 {
+        let token = self.next_canvas_token.get();
+        self.next_canvas_token.set(token + 1);
+        token
+    }
+
+    /// The recorded 2d operations for one canvas node, if a context was
+    /// ever created for it. Empty when the canvas has no context yet.
+    fn canvas_ops_for_node(&self, id: NodeId) -> Vec<CanvasOp> {
+        let token = match self.canvas_context_tokens.borrow().get(&id) {
+            Some(token) => *token,
+            None => return Vec::new(),
+        };
+        match self.canvas_context_states.borrow().get(&token) {
+            Some(state) => state.borrow().ops.clone(),
+            None => Vec::new(),
+        }
     }
 }
 
@@ -563,6 +654,275 @@ fn validate_class_token(name: &str, method: &str) -> Result<(), JsError> {
         )));
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Canvas 2d recording model (subset; nothing is rasterized)
+// ---------------------------------------------------------------------------
+
+/// Serialize a `fillStyle` assignment per the HTML spec's "serializing a
+/// CSS color" rules for the supported subset: a `#rgb`/`#rrggbb` hex color
+/// normalizes to lowercase `#rrggbb` (`#rgb` is expanded), a named color or
+/// an `rgb()`/`rgba()` function is stored verbatim (trimmed), and anything
+/// else is **ignored** — the setter is a no-op and the previous value is
+/// kept, exactly like the spec's "if the new value cannot be parsed as a
+/// color, ignore it" rule. CSS-wide keywords (`inherit`, `initial`, …) are
+/// not colors and are likewise ignored. The initial value is `#000000`.
+///
+/// Documented divergences: functional colors are not re-serialized to a
+/// canonical form, `CanvasGradient`/`CanvasPattern` objects are not
+/// supported (assigning one is a silent no-op), and 4-/8-digit hex (with
+/// alpha) is accepted but kept in its shorter serialized form rather than
+/// expanded to `#rrggbbaa`.
+fn parse_canvas_style(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if let Some(hex) = trimmed.strip_prefix('#') {
+        if hex.len() == 3 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            let lower = hex.to_ascii_lowercase();
+            let mut out = String::with_capacity(7);
+            out.push('#');
+            for ch in lower.chars() {
+                out.push(ch);
+                out.push(ch);
+            }
+            return Some(out);
+        }
+        if matches!(hex.len(), 6 | 8) && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Some(trimmed.to_ascii_lowercase());
+        }
+        return None;
+    }
+    if is_color_value(trimmed) && !is_css_wide_keyword(&trimmed.to_ascii_lowercase()) {
+        return Some(trimmed.to_string());
+    }
+    None
+}
+
+/// Read one canvas dimension (`width`/`height`) from its content attribute:
+/// the attribute parsed as a non-negative integer, falling back to the
+/// spec default (300×150) when it is missing or unparsable. Negative values
+/// clamp to 0, matching the WebIDL `unsigned long` conversion the spec
+/// applies to the IDL attributes.
+fn canvas_dimension(doc: &Document, id: NodeId, attr: &str, default: u64) -> u64 {
+    match doc
+        .attribute(id, attr)
+        .and_then(|v| v.trim().parse::<i64>().ok())
+    {
+        Some(v) if v > 0 => v as u64,
+        Some(_) => 0,
+        None => default,
+    }
+}
+
+/// Serialize a canvas dimension assignment back to its content attribute.
+/// This is the spec's reflected-attribute behavior: the IDL setter writes
+/// the (WebIDL-converted) value into the `"width"`/`"height"` attribute, so
+/// `setAttribute('width', '50')` and `canvas.width = 50` interoperate.
+fn store_canvas_dimension(
+    doc: &mut Document,
+    id: NodeId,
+    attr: &str,
+    value: u64,
+) -> Result<(), JsError> {
+    doc.set_attribute(id, attr, &value.to_string())
+        .map_err(dom_error)
+}
+
+/// WebIDL `unsigned long` conversion for a canvas width/height assignment:
+/// ToNumber, then modulo 2^32, then clamp to the canvas maximum (the HTML
+/// spec caps both dimensions — 2^15−1 in the spec text — so absurd values
+/// cannot ask for an unbounded backing store). `NaN` converts to 0.
+fn canvas_dimension_from_js(value: &Value) -> Result<u64, JsError> {
+    let n = value.to_number()?;
+    if n.is_nan() {
+        return Ok(0);
+    }
+    // JS numbers are f64; fit them into u32 the way WebIDL does (mod 2^32),
+    // handling negatives and infinities the way `as u32` wrapping casts do.
+    let wrapped = n.rem_euclid(4_294_967_296.0) as u64;
+    Ok(wrapped.min(32_767))
+}
+
+/// WebIDL `double` conversion for a `fillRect`/`clearRect` argument: the
+/// script value's ToNumber, with `NaN` becoming 0 (the `unrestricted
+/// double` → finite conversion the Canvas spec applies). Missing arguments
+/// read as 0, matching the WebIDL default for omitted arguments.
+fn canvas_number_arg(args: &[Value], index: usize) -> Result<f64, JsError> {
+    match args.get(index) {
+        None => Ok(0.0),
+        Some(v) => {
+            let n = v.to_number()?;
+            Ok(if n.is_nan() { 0.0 } else { n })
+        }
+    }
+}
+
+/// Resolve the shared state hidden inside a JS canvas-context object.
+/// Non-context objects and primitives are rejected.
+fn canvas_context_state_of(
+    host: &HostRef,
+    this: Option<&Value>,
+) -> Result<Rc<RefCell<CanvasContextState>>, JsError> {
+    let obj = match this {
+        Some(Value::Object(o)) => o,
+        _ => {
+            return Err(type_error(
+                "CanvasRenderingContext2D method called with a non-object this",
+            ))
+        }
+    };
+    let token = {
+        let guard = obj.borrow();
+        match guard.props.get(CANVAS_CONTEXT_TOKEN_KEY) {
+            Some(Property::Data(Value::Number(n))) => *n as u64,
+            _ => {
+                return Err(type_error(
+                    "CanvasRenderingContext2D method called on an unexpected object",
+                ))
+            }
+        }
+    };
+    host.canvas_context_states
+        .borrow()
+        .get(&token)
+        .cloned()
+        .ok_or_else(|| type_error("CanvasRenderingContext2D state no longer exists"))
+}
+
+/// Build the JS `CanvasRenderingContext2D`-subset wrapper for a state
+/// registered under `token`.
+///
+/// Documented subset: the `fillStyle` accessor plus `fillRect`, `clearRect`,
+/// `save` and `restore`, all of which **record** into
+/// [`CanvasContextState::ops`] instead of rasterizing (there is no canvas
+/// rasterizer; `Runtime::canvas_ops_for_test` exposes the recording as a
+/// test seam). Everything else on the real interface — `strokeRect`,
+/// `beginPath`/`arc`/`fill`, `fillText`, transforms, `globalAlpha`, gradients,
+/// `getImageData`, … — does not exist here and throws a `TypeError` on use
+/// ("… is not a function"), which is falsier than a browser but never
+/// silently wrong-painting.
+fn make_canvas_context_value(host: &HostRef, token: u64) -> Value {
+    let obj = JsObject::ordinary(None);
+    {
+        let mut guard = obj.borrow_mut();
+        set_data(
+            &mut guard,
+            CANVAS_CONTEXT_TOKEN_KEY,
+            Value::Number(token as f64),
+        );
+    }
+
+    let fill_get_host = host.clone();
+    let fill_style_get = native("get CanvasRenderingContext2D.fillStyle", move |this, _| {
+        let state = canvas_context_state_of(&fill_get_host, this.as_ref())?;
+        let serialized = state.borrow().fill_style.clone();
+        Ok(Value::str(serialized))
+    });
+    let fill_set_host = host.clone();
+    let fill_style_set = native(
+        "set CanvasRenderingContext2D.fillStyle",
+        move |this, args| {
+            let state = canvas_context_state_of(&fill_set_host, this.as_ref())?;
+            let raw = args
+                .first()
+                .map(|v| v.to_js_string())
+                .transpose()?
+                .unwrap_or_default();
+            // An unparsable assignment is ignored (previous value kept), per
+            // the spec; see `parse_canvas_style`.
+            if let Some(serialized) = parse_canvas_style(&raw) {
+                state.borrow_mut().fill_style = serialized;
+            }
+            Ok(Value::Undefined)
+        },
+    );
+
+    let fill_rect_host = host.clone();
+    let fill_rect = native("CanvasRenderingContext2D.fillRect", move |this, args| {
+        let state = canvas_context_state_of(&fill_rect_host, this.as_ref())?;
+        let mut state = state.borrow_mut();
+        let op = CanvasOp::FillRect {
+            x: canvas_number_arg(args, 0)?,
+            y: canvas_number_arg(args, 1)?,
+            width: canvas_number_arg(args, 2)?,
+            height: canvas_number_arg(args, 3)?,
+            fill_style: state.fill_style.clone(),
+        };
+        state.ops.push(op);
+        Ok(Value::Undefined)
+    });
+
+    let clear_rect_host = host.clone();
+    let clear_rect = native("CanvasRenderingContext2D.clearRect", move |this, args| {
+        let state = canvas_context_state_of(&clear_rect_host, this.as_ref())?;
+        let op = CanvasOp::ClearRect {
+            x: canvas_number_arg(args, 0)?,
+            y: canvas_number_arg(args, 1)?,
+            width: canvas_number_arg(args, 2)?,
+            height: canvas_number_arg(args, 3)?,
+        };
+        state.borrow_mut().ops.push(op);
+        Ok(Value::Undefined)
+    });
+
+    let save_host = host.clone();
+    let save = native("CanvasRenderingContext2D.save", move |this, _| {
+        let state = canvas_context_state_of(&save_host, this.as_ref())?;
+        let mut state = state.borrow_mut();
+        let saved = state.fill_style.clone();
+        state.stack.push(saved);
+        state.ops.push(CanvasOp::Save);
+        Ok(Value::Undefined)
+    });
+
+    let restore_host = host.clone();
+    let restore = native("CanvasRenderingContext2D.restore", move |this, _| {
+        let state = canvas_context_state_of(&restore_host, this.as_ref())?;
+        let mut state = state.borrow_mut();
+        // Restoring an empty stack is a silent no-op, as in the spec.
+        if let Some(saved) = state.stack.pop() {
+            state.fill_style = saved;
+        }
+        state.ops.push(CanvasOp::Restore);
+        Ok(Value::Undefined)
+    });
+
+    {
+        let mut guard = obj.borrow_mut();
+        set_accessor(
+            &mut guard,
+            "fillStyle",
+            Some(fill_style_get),
+            Some(fill_style_set),
+        );
+        set_data(&mut guard, "fillRect", fill_rect);
+        set_data(&mut guard, "clearRect", clear_rect);
+        set_data(&mut guard, "save", save);
+        set_data(&mut guard, "restore", restore);
+    }
+    Value::Object(obj)
+}
+
+/// Return the one stable 2d context for a canvas element, creating its
+/// state and JS wrapper on first use. Repeated calls return the identical
+/// JS object (reference equality), as `getContext('2d')` requires.
+fn canvas_context_value(host: &HostRef, id: NodeId) -> Value {
+    if let Some(value) = host.canvas_context_values.borrow().get(&id) {
+        return value.clone();
+    }
+    let token = host.next_canvas_token();
+    let state = Rc::new(RefCell::new(CanvasContextState {
+        fill_style: CANVAS_DEFAULT_FILL_STYLE.to_string(),
+        stack: Vec::new(),
+        ops: Vec::new(),
+    }));
+    host.canvas_context_states.borrow_mut().insert(token, state);
+    host.canvas_context_tokens.borrow_mut().insert(id, token);
+    let value = make_canvas_context_value(host, token);
+    host.canvas_context_values
+        .borrow_mut()
+        .insert(id, value.clone());
+    value
 }
 
 // --- inline style helpers (used by element.style) --------------------------
@@ -1933,6 +2293,74 @@ fn install_element_members(value: &Value, host: &HostRef) {
         Ok(Value::Bool(!prevented))
     });
 
+    // Canvas members: installed on *every* element (like the generic
+    // members above) so behaviour is uniform, but guarded at call time:
+    // `width`/`height` reads on a non-canvas element return the spec
+    // defaults (the properties simply do not exist there in a browser —
+    // a documented divergence), writes are ignored, and `getContext`
+    // returns `null` unless the element is a `<canvas>` asking for
+    // `'2d'` (any other mode — `'webgl'`, missing, … — is `null`, as the
+    // spec requires for unsupported modes).
+    let width_get_host = host.clone();
+    let width_get = native("get width", move |this, _| {
+        let id = this_token(this, &width_get_host)?;
+        let doc = width_get_host.doc.borrow();
+        Ok(Value::Number(
+            canvas_dimension(&doc, id, "width", CANVAS_DEFAULT_WIDTH) as f64,
+        ))
+    });
+    let width_set_host = host.clone();
+    let width_set = native("set width", move |this, args| {
+        let id = this_token(this, &width_set_host)?;
+        let is_canvas = width_set_host.doc.borrow().tag_name(id) == Some("canvas");
+        if !is_canvas {
+            return Ok(Value::Undefined);
+        }
+        let value = args.first().cloned().unwrap_or(Value::Undefined);
+        let dimension = canvas_dimension_from_js(&value)?;
+        let mut doc = width_set_host.doc.borrow_mut();
+        store_canvas_dimension(&mut doc, id, "width", dimension)?;
+        Ok(Value::Undefined)
+    });
+    let height_get_host = host.clone();
+    let height_get = native("get height", move |this, _| {
+        let id = this_token(this, &height_get_host)?;
+        let doc = height_get_host.doc.borrow();
+        Ok(Value::Number(
+            canvas_dimension(&doc, id, "height", CANVAS_DEFAULT_HEIGHT) as f64,
+        ))
+    });
+    let height_set_host = host.clone();
+    let height_set = native("set height", move |this, args| {
+        let id = this_token(this, &height_set_host)?;
+        let is_canvas = height_set_host.doc.borrow().tag_name(id) == Some("canvas");
+        if !is_canvas {
+            return Ok(Value::Undefined);
+        }
+        let value = args.first().cloned().unwrap_or(Value::Undefined);
+        let dimension = canvas_dimension_from_js(&value)?;
+        let mut doc = height_set_host.doc.borrow_mut();
+        store_canvas_dimension(&mut doc, id, "height", dimension)?;
+        Ok(Value::Undefined)
+    });
+    let get_context_host = host.clone();
+    let get_context = native("getContext", move |this, args| {
+        let id = this_token(this, &get_context_host)?;
+        let is_canvas = get_context_host.doc.borrow().tag_name(id) == Some("canvas");
+        if !is_canvas {
+            return Ok(Value::Null);
+        }
+        let mode = args
+            .first()
+            .map(|v| v.to_js_string())
+            .transpose()?
+            .unwrap_or_default();
+        if mode != "2d" {
+            return Ok(Value::Null);
+        }
+        Ok(canvas_context_value(&get_context_host, id))
+    });
+
     if let Value::Object(o) = value {
         let mut guard = o.borrow_mut();
         let token = match guard.props.get(NODE_TOKEN_KEY) {
@@ -1957,6 +2385,9 @@ fn install_element_members(value: &Value, host: &HostRef) {
         set_data(&mut guard, "dispatchEvent", dispatch_event);
         set_data(&mut guard, "classList", make_class_list_value(host, token));
         set_data(&mut guard, "style", make_style_value(host, token));
+        set_accessor(&mut guard, "width", Some(width_get), Some(width_set));
+        set_accessor(&mut guard, "height", Some(height_get), Some(height_set));
+        set_data(&mut guard, "getContext", get_context);
     }
 }
 
@@ -3578,6 +4009,20 @@ impl Runtime {
     /// Number of registered DOM listeners (all nodes, all event types).
     pub fn listener_count(&self) -> usize {
         self.host.events.borrow().listener_count()
+    }
+
+    /// The canvas 2d operations recorded for one node so far, in call
+    /// order.
+    ///
+    /// **Test seam, not a spec API.** The WHATWG Canvas 2D API has no
+    /// operation-list concept; this returns the recording this crate
+    /// keeps because it never rasterizes (see [`CanvasOp`]). Returns an
+    /// empty vec for a node that is not a canvas or whose context was
+    /// never created with `getContext('2d')`. The recording is shared
+    /// across isolated runtimes over the same host (like the document),
+    /// and grows unboundedly for the lifetime of the host.
+    pub fn canvas_ops_for_test(&self, id: NodeId) -> Vec<CanvasOp> {
+        self.host.canvas_ops_for_node(id)
     }
 }
 

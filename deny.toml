@@ -30,8 +30,11 @@ yanked = "deny"
 #   * RUSTSEC-2024-0436 paste — pulled by wgpu-hal's macOS `metal` backend
 #     (compile-only on other platforms; no safe upgrade in wgpu 0.19).
 #   * RUSTSEC-2026-0192 ttf-parser — pulled by winit's Wayland `adwaita`
-#     decoration backend (not used on Windows; no safe upgrade available).
-# Neither is a vulnerability and neither is web-content parsing code.
+#     decoration backend (not used on Windows; no safe upgrade in winit 0.29 /
+#     ttf-parser 0.25). Note: `owned_ttf_parser` must stay un-yanked — bump it
+#     in Cargo.lock whenever cargo-deny flags it (Wave 20 bumped 0.25.1→0.25.3).
+#   * RUSTSEC-2026-0206 rustybuzz — the approved font-stack shaper (see below).
+# None of these is a vulnerability and none is web-content parsing code.
 ignore = [
     "RUSTSEC-2024-0436",
     "RUSTSEC-2026-0192",

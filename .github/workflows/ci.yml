@@ -21,10 +21,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install stable Rust (with rustfmt and clippy)
+      - name: Install Rust 1.88 (MSRV, with rustfmt and clippy)
         run: |
-          rustup toolchain install stable --profile minimal --component rustfmt,clippy
-          rustup default stable
+          rustup toolchain install 1.88 --profile minimal --component rustfmt,clippy
+          rustup default 1.88
           rustc --version
           cargo --version
 
