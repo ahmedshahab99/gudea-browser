@@ -275,6 +275,74 @@ fn image_cache_default_cap_is_documented() {
     assert_eq!(ImageCache::with_cap(0).cap(), 1);
 }
 
+/// A document whose only content is one `<canvas>`; returns (doc, root, canvas).
+fn one_canvas(attrs: &[(&str, &str)]) -> (Document, NodeId, NodeId) {
+    let mut doc = Document::new();
+    let root = doc.create_element("r");
+    doc.append_child(doc.root(), root).unwrap();
+    let canvas = doc.create_element("canvas");
+    for (k, v) in attrs {
+        doc.set_attribute(canvas, k, v).unwrap();
+    }
+    doc.append_child(root, canvas).unwrap();
+    (doc, root, canvas)
+}
+
+#[test]
+fn canvas_is_a_replaced_image_box_with_spec_default_intrinsic() {
+    let (doc, root, canvas) = one_canvas(&[]);
+    let mut styles = StyleMap::new();
+    styles.insert(root, block_style());
+    // Empty cache: layout-only path must still give the 300x150 default.
+    let res = run_images(&doc, root, &styles, 800.0, &ImageCache::new());
+    let b = find(&res, canvas);
+    assert_eq!(b.kind, BoxKind::Image);
+    let data = b.image.as_ref().expect("canvas image data");
+    assert!(data.src.starts_with(crate::CANVAS_CACHE_KEY_PREFIX));
+    assert_eq!(data.intrinsic, ImageSize::new(300, 150));
+    assert!(data.handle.is_none());
+    assert!(!data.broken, "a bare canvas is not a broken image");
+    approx(b.border_box.width, 300.0);
+    approx(b.border_box.height, 150.0);
+}
+
+#[test]
+fn canvas_attributes_drive_intrinsic_size() {
+    let (doc, root, canvas) = one_canvas(&[("width", "120"), ("height", "40")]);
+    let mut styles = StyleMap::new();
+    styles.insert(root, block_style());
+    let res = run_images(&doc, root, &styles, 800.0, &ImageCache::new());
+    let b = find(&res, canvas);
+    let data = b.image.as_ref().expect("canvas image data");
+    assert_eq!(data.intrinsic, ImageSize::new(120, 40));
+    approx(b.border_box.width, 120.0);
+    approx(b.border_box.height, 40.0);
+}
+
+#[test]
+fn canvas_cache_entry_supplies_bitmap_handle_and_size() {
+    let (doc, root, canvas) = one_canvas(&[("width", "10"), ("height", "5")]);
+    let mut cache = ImageCache::new();
+    cache.insert(crate::canvas_cache_key(canvas), decoded(10, 5));
+    let mut styles = StyleMap::new();
+    styles.insert(root, block_style());
+    let res = run_images(&doc, root, &styles, 800.0, &cache);
+    let b = find(&res, canvas);
+    let data = b.image.as_ref().expect("canvas image data");
+    assert_eq!(data.intrinsic, ImageSize::new(10, 5));
+    assert!(data.handle.is_some(), "cached bitmap handle flows through");
+    approx(b.border_box.width, 10.0);
+    approx(b.border_box.height, 5.0);
+}
+
+#[test]
+fn canvas_cache_key_is_stable_and_prefixed() {
+    let (_doc, _root, canvas) = one_canvas(&[]);
+    let key = crate::canvas_cache_key(canvas);
+    assert!(key.starts_with(crate::CANVAS_CACHE_KEY_PREFIX));
+    assert_eq!(key, crate::canvas_cache_key(canvas));
+}
+
 #[test]
 fn parse_length_attr_accepts_only_positive_integers() {
     assert_eq!(parse_length_attr(Some(" 30 ")), Some(30));

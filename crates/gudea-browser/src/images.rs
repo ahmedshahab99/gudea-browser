@@ -207,6 +207,50 @@ pub fn load_image(
     Ok((size, handle))
 }
 
+/// Rasterizes every `<canvas>` that has a 2d context into the image cache
+/// under gudea-layout's synthetic per-node key, so layout produces a
+/// replaced box at the canvas's intrinsic size and the renderer blits the
+/// bitmap. Canvases without a context get a handle-less entry at their
+/// attribute/default size (painted transparent, never a placeholder);
+/// canvases whose backing store exceeds the rasterizer's pixel cap fall
+/// back to the same handle-less entry. Must run **after** page scripts
+/// (the recording lives in the webapi runtime that executed them); the
+/// render pipeline calls it between script execution and layout.
+pub fn collect_canvases(runtime: &gudea_webapi::Runtime, doc: &Document, cache: &mut ImageCache) {
+    use gudea_renderer::RgbaImage;
+    for id in doc.walk(doc.root()) {
+        if !doc
+            .tag_name(id)
+            .is_some_and(|tag| tag.eq_ignore_ascii_case("canvas"))
+        {
+            continue;
+        }
+        let key = gudea_layout::canvas_cache_key(id);
+        // Intrinsic size mirrors layout's own fallback (attr or 300×150).
+        let dim = |attr: &str, default: u32| -> u32 {
+            doc.attribute(id, attr)
+                .and_then(|v| v.trim().parse::<i64>().ok())
+                .map(|v| if v > 0 { v as u32 } else { 0 })
+                .unwrap_or(default)
+        };
+        let fallback = CachedImage {
+            size: ImageSize::new(dim("width", 300), dim("height", 150)),
+            handle: None,
+            broken: false,
+        };
+        match runtime.canvas_rgba_for_test(id) {
+            Some((w, h, rgba)) if w > 0 && h > 0 => match RgbaImage::from_raw(w, h, rgba) {
+                Some(img) => {
+                    let handle: gudea_layout::ImageHandle = Arc::new(Arc::new(img));
+                    cache.insert(key, CachedImage::decoded(ImageSize::new(w, h), handle));
+                }
+                None => cache.insert(key, fallback),
+            },
+            _ => cache.insert(key, fallback),
+        }
+    }
+}
+
 /// Walks the DOM in document order and fills an [`ImageCache`] with every
 /// `<img src>` found. Broken/unsupported sources are inserted as documented
 /// placeholder entries (intrinsic size [`BROKEN_IMAGE_SIZE`], no handle).

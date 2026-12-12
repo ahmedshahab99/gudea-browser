@@ -136,7 +136,8 @@ pub use forms::{
 pub use gudea_engine::Viewport;
 pub use gudea_layout::{hit_test, HitPath, LayoutResult};
 pub use images::{
-    base64_decode, collect_images, load_image, resolve_src, Base64Error, ImageSourceError,
+    base64_decode, collect_canvases, collect_images, load_image, resolve_src, Base64Error,
+    ImageSourceError,
 };
 pub use privacy::{
     hide_elements_in_source, BlockedRequest, PolicyError, PrivacyPolicy, RequestDecision,
@@ -1143,7 +1144,11 @@ fn render_document_in_viewport(
     // placeholder; opt-in: see `render_html_source_with_measurer`).
     // <img> sources are resolved before layout: data: URLs and local files
     // only (no network). Failures become documented placeholder boxes.
-    let image_cache = collect_images(&doc, base_dir);
+    // <canvas> bitmaps are rasterized from the script recording (Stage 1a
+    // already ran) under layout's synthetic keys; canvases without a
+    // context/sane backing store stay transparent boxes.
+    let mut image_cache = collect_images(&doc, base_dir);
+    collect_canvases(&runtime, &doc, &mut image_cache);
     let viewport_width = width as f32;
     let layout = gudea_layout::layout_document_with_images(
         &doc,

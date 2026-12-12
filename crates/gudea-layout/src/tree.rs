@@ -33,12 +33,40 @@ use gudea_engine::style::{
     ComputedStyle, DisplayMode, EdgeF32, EdgeSizes, Float, PositionMode, SizeValue,
 };
 
-use crate::image::{parse_length_attr, CachedImage, ImageBox, ImageCache};
+use crate::image::{parse_length_attr, CachedImage, ImageBox, ImageCache, ImageSize};
 use crate::model::{BoxKind, LayoutBox};
 use crate::style_source::StyleSource;
 
 /// The simplified list-item marker text (bullet + space).
 pub const MARKER_TEXT: &str = "\u{2022} ";
+
+/// Synthetic [`ImageCache`] key prefix for `<canvas>` bitmaps. The leading
+/// NUL makes collisions with real `src` strings impossible in practice
+/// (a `src` attribute value containing NUL is not a resolvable URL anyway),
+/// and the renderer recognizes the prefix to skip painting handle-less
+/// canvas boxes (transparent) instead of the broken-image placeholder.
+pub const CANVAS_CACHE_KEY_PREFIX: &str = "\u{0}canvas:";
+
+/// The synthetic cache key under which the embedder supplies one canvas
+/// element's rasterized bitmap. Keyed by arena index: stable within a
+/// single layout pass over one document, which is the only lifetime a
+/// cache entry needs.
+pub fn canvas_cache_key(id: NodeId) -> String {
+    format!("{CANVAS_CACHE_KEY_PREFIX}{}", id.index())
+}
+
+/// Parses a `<canvas>` dimension attribute: a non-negative decimal integer
+/// (0 allowed — a zero-sized canvas is legal), falling back to `default`
+/// (300 for width, 150 for height) when missing or unparsable, mirroring
+/// the HTML spec's "rules for parsing non-negative integers" fallback.
+fn parse_canvas_dimension(value: Option<&str>, default: u32) -> u32 {
+    let Some(v) = value else { return default };
+    let v = v.trim();
+    if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
+        return default;
+    }
+    v.parse::<u32>().unwrap_or(default)
+}
 
 /// How a box participates in its parent's content model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,6 +135,7 @@ fn build_node(
             }
             let out_of_flow = is_out_of_flow(&style);
             let is_img = tag_name.eq_ignore_ascii_case("img");
+            let is_canvas = tag_name.eq_ignore_ascii_case("canvas");
             let kind = if out_of_flow {
                 // Absolutely/fixed positioned boxes are blockified
                 // (documented simplification). Out-of-flow wins over float:
@@ -117,9 +146,12 @@ fn build_node(
                 // as atomic inline-level boxes so surrounding line boxes can
                 // wrap around them (documented float subset).
                 BoxKind::Float
-            } else if is_img {
+            } else if is_img || is_canvas {
                 // A replaced element: atomic inline by default, block-like
                 // when CSS says so (see `LayoutBox::is_block_level`).
+                // `<canvas>` shares the image box machinery: its bitmap
+                // arrives through the same cache under a synthetic key
+                // (see `canvas_cache_key`).
                 BoxKind::Image
             } else {
                 match style.display {
@@ -155,6 +187,24 @@ fn build_node(
                 let aw = parse_length_attr(doc.attribute(id, "width"));
                 let ah = parse_length_attr(doc.attribute(id, "height"));
                 b.image = Some(ImageBox::from_cached(&src, &cached, aw, ah));
+            } else if is_canvas {
+                // `<canvas>` is a replaced element whose intrinsic size is
+                // its content attributes (defaults 300×150) and whose
+                // bitmap is supplied by the embedder through the image
+                // cache under a synthetic per-node key. On a cache miss
+                // (plain `layout_document` without a browser pipeline) the
+                // box still gets the spec intrinsic size with no handle;
+                // the renderer paints nothing for handle-less canvas boxes
+                // (transparent), never the broken-image placeholder.
+                let key = canvas_cache_key(id);
+                let aw = parse_canvas_dimension(doc.attribute(id, "width"), 300);
+                let ah = parse_canvas_dimension(doc.attribute(id, "height"), 150);
+                let cached = images.get(&key).cloned().unwrap_or_else(|| CachedImage {
+                    size: ImageSize::new(aw, ah),
+                    handle: None,
+                    broken: false,
+                });
+                b.image = Some(ImageBox::from_cached(&key, &cached, Some(aw), Some(ah)));
             }
             let level = if out_of_flow {
                 Level::OutOfFlow

@@ -144,6 +144,48 @@ fn builder_emits_draw_image_with_shared_handle() {
 }
 
 #[test]
+fn builder_emits_draw_image_for_canvas_handle() {
+    // A `<canvas>` box carries its bitmap under the layout synthetic key;
+    // with a handle present it blits exactly like an `<img>`.
+    let pixels: Arc<RgbaImage> = Arc::new(rgba_img(3, 2, [0, 200, 0, 255]));
+    let mut b = make_box(
+        BoxKind::Image,
+        ComputedStyle::default(),
+        Rect::new(0.0, 0.0, 3.0, 2.0),
+    );
+    let mut img = image_box(pixels.clone(), 3, 2, false);
+    img.src = format!("{}7", gudea_layout::CANVAS_CACHE_KEY_PREFIX);
+    b.image = Some(img);
+    let list = DisplayListBuilder::build(&b);
+    match &list.commands()[0] {
+        DisplayCommand::DrawImage { image, .. } => {
+            assert!(
+                Arc::ptr_eq(image, &pixels),
+                "canvas bitmap is shared, not copied"
+            );
+        }
+        other => panic!("expected DrawImage for canvas, got {other:?}"),
+    }
+}
+
+#[test]
+fn builder_paints_nothing_for_handle_less_canvas() {
+    // An unpainted canvas (no context / oversize backing store) must be
+    // transparent — never the broken-image placeholder.
+    let mut b = make_box(
+        BoxKind::Image,
+        ComputedStyle::default(),
+        Rect::new(0.0, 0.0, 300.0, 150.0),
+    );
+    let mut img = image_box(Arc::new(rgba_img(1, 1, red())), 300, 150, false);
+    img.handle = None;
+    img.src = format!("{}7", gudea_layout::CANVAS_CACHE_KEY_PREFIX);
+    b.image = Some(img);
+    let list = DisplayListBuilder::build(&b);
+    assert_eq!(list.len(), 0, "handle-less canvas emits no paint command");
+}
+
+#[test]
 fn builder_emits_placeholder_for_missing_handle() {
     let mut b = make_box(
         BoxKind::Image,

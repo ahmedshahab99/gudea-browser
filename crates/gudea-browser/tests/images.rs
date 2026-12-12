@@ -241,6 +241,55 @@ fn collect_images_fills_cache_for_every_img() {
 }
 
 #[test]
+fn script_painted_canvas_is_blitted_into_the_render() {
+    // Inline script paints the canvas; the pipeline runs scripts before
+    // layout, rasterizes the recording, and the renderer must blit it.
+    let html = "<html><head><script>\
+        var c = document.getElementsByTagName('canvas')[0];\
+        </script></head><body>\
+        <canvas id=\"cv\" width=\"20\" height=\"10\"></canvas>\
+        <script>\
+        var ctx = document.getElementById('cv').getContext('2d');\
+        ctx.fillStyle = '#ff0000'; ctx.fillRect(0, 0, 20, 10);\
+        </script></body></html>";
+    let page = render_html_source(html, 100).expect("render canvas page");
+    let red = Color {
+        r: 255,
+        g: 0,
+        b: 0,
+        a: 255,
+    };
+    assert!(
+        has_color(&page, red),
+        "script-painted canvas pixels must reach the page raster"
+    );
+}
+
+#[test]
+fn unpainted_canvas_stays_transparent_not_placeholder() {
+    // A canvas with no context and no painting: the page must contain no
+    // broken-image placeholder red-cross pixels — only the white page
+    // background where the (transparent) canvas box sits.
+    let html = "<html><body><canvas width=\"20\" height=\"10\"></canvas></body></html>";
+    let page = render_html_source(html, 100).expect("render bare canvas");
+    let placeholder_red = Color {
+        r: 224,
+        g: 224,
+        b: 224,
+        a: 255,
+    };
+    assert!(
+        !has_color(&page, placeholder_red),
+        "bare canvas must not paint the broken-image placeholder"
+    );
+    assert!(
+        page.content_height >= 10,
+        "canvas box still occupies its intrinsic height, got {}",
+        page.content_height
+    );
+}
+
+#[test]
 fn explicit_size_changes_content_height() {
     let url = format!("data:image/png;base64,{}", b64(&png(green())));
     let small = render_html_source(

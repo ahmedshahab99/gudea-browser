@@ -218,7 +218,10 @@ pub use model::{BoxKind, LayoutBox, LayoutResult, LineFragment, TextFragment};
 pub use pagination::{paginate, paginate_with_margins, paginate_with_style, PageBox};
 pub use style_source::{StyleMap, StyleSource};
 pub use text::{FixedWidthMeasurer, TextMeasurer};
-pub use tree::{build_box_tree, build_box_tree_with_images, MARKER_TEXT};
+pub use tree::{
+    build_box_tree, build_box_tree_with_images, canvas_cache_key, CANVAS_CACHE_KEY_PREFIX,
+    MARKER_TEXT,
+};
 
 use gudea_dom::{Document, NodeId};
 

@@ -116,22 +116,34 @@ fn paint_box(b: &LayoutBox, out: &mut DisplayList) {
     // 4a. Replaced image content over the box's content box. The handle is
     //     an opaque Any attached by gudea-layout; downcast failure is treated
     //     exactly like a broken image (placeholder), never a panic.
+    //     Exception: `<canvas>` boxes (synthetic cache key prefix) with no
+    //     handle paint **nothing** — an unpainted canvas is transparent,
+    //     not a broken image.
     if let Some(img) = &b.image {
         let rect = b.content_box;
         let w = rect.width.max(0.0) as u32;
         let h = rect.height.max(0.0) as u32;
+        let is_canvas = img.src.starts_with(gudea_layout::CANVAS_CACHE_KEY_PREFIX);
         let pixels = img
             .handle
             .as_ref()
             .and_then(|handle| handle.downcast_ref::<Arc<RgbaImage>>())
-            .cloned()
-            .unwrap_or_else(|| placeholder_image(w, h));
-        out.push(DisplayCommand::DrawImage {
-            rect,
-            image: pixels,
-            opacity: 1.0,
-            filter: ImageFilter::Bilinear,
-        });
+            .cloned();
+        match pixels {
+            Some(pixels) => out.push(DisplayCommand::DrawImage {
+                rect,
+                image: pixels,
+                opacity: 1.0,
+                filter: ImageFilter::Bilinear,
+            }),
+            None if is_canvas => {}
+            None => out.push(DisplayCommand::DrawImage {
+                rect,
+                image: placeholder_image(w, h),
+                opacity: 1.0,
+                filter: ImageFilter::Bilinear,
+            }),
+        }
     }
 
     // 5. Children in document order (later siblings paint above).
