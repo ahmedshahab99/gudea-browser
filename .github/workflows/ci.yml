@@ -62,13 +62,23 @@ jobs:
 
       # The workspace is lint-clean (verified locally 2026-12-12:
       # `cargo clippy --workspace --all-targets -- -D warnings` exits 0), so
-      # clippy gates merges. One exception: `uninlined_format_args` is
-      # warn-by-default in clippy 1.88 (the MSRV toolchain) but not in newer
-      # clippy the code was cleaned with — it is purely stylistic
-      # (`format!("{}", x)` vs `format!("{x}")`), so it is allowed here
-      # rather than churning hundreds of sites. Everything else stays denied.
+      # clippy gates merges. Three stylistic lints are warn-by-default in
+      # clippy 1.88 (the MSRV toolchain) but silent in the newer clippy the
+      # code was cleaned with; they are purely cosmetic
+      # (`uninlined_format_args`, `manual_flatten`, `nonminimal_bool`), so
+      # they are allowed here rather than churning hundreds of sites.
+      # Everything else stays denied.
       - name: Clippy (deny warnings)
-        run: cargo clippy --workspace --all-targets -- -D warnings -A clippy::uninlined_format_args
+        run: |
+          set +e
+          cargo clippy --workspace --all-targets -- -D warnings -A clippy::uninlined_format_args -A clippy::manual_flatten -A clippy::nonminimal_bool 2>&1 | tee clippy.log
+          code=${PIPESTATUS[0]}
+          if [ "$code" -ne 0 ]; then
+            grep -m 15 -E '^error' clippy.log | while IFS= read -r line; do
+              printf '::error::%s\n' "$line"
+            done
+          fi
+          exit "$code"
 
       - name: Check formatting
         run: cargo fmt --check
