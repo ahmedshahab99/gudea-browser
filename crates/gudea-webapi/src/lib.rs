@@ -83,8 +83,10 @@
 //!   (any other mode returns `null`, as the spec requires), and on that
 //!   context `fillStyle` (get/set, initial `#000000`), `fillRect`,
 //!   `clearRect`, `save()` and `restore()` (a state stack holding at
-//!   least `fillStyle`). Operations are **recorded, not rasterized** —
-//!   see [`CanvasOp`] and the test seam [`Runtime::canvas_ops_for_test`].
+//!   least `fillStyle`). Operations are recorded and can be replayed into
+//!   a straight-RGBA buffer via [`Runtime::canvas_rgba_for_test`] — see
+//!   [`CanvasOp`] and [`Runtime::canvas_ops_for_test`]. The page render
+//!   pipeline does not blit canvases yet.
 //! - High-value platform globals: `URL` (absolute URLs; `href`, `protocol`,
 //!   `host`, `hostname`, `port`, `pathname`, `search`, `hash`, `username`,
 //!   `password` getters and setters, plus a live `searchParams` view),
@@ -176,9 +178,11 @@
 //!   engine has no Promise or task engine. `structuredClone` copies engine
 //!   value data (objects/arrays/primitives) and throws on functions,
 //!   accessors, RegExp and host wrapper objects.
-//! - **Canvas 2D:** recording only — no rasterization, no bitmap, no
-//!   `toDataURL`/`toBlob`, no `getImageData`, no paths, text, transforms,
-//!   gradients, patterns, images or `OffscreenCanvas`. `width`/`height`
+//! - **Canvas 2D:** recording + host-side raster replay only — no page
+//!   blit, no `toDataURL`/`toBlob`, no `getImageData`, no paths, text,
+//!   transforms, gradients, patterns, images or `OffscreenCanvas`;
+//!   `hsl()`/`hsla()`/`var()` fill styles replay as transparent.
+//!   `width`/`height`
 //!   and `getContext` exist on every element (guarded: non-canvas reads
 //!   return the defaults / `null`, writes are ignored) instead of only
 //!   on `HTMLCanvasElement`. Recorded ops accumulate for the host's

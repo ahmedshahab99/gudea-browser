@@ -3,7 +3,8 @@
 //! `getContext('2d')` identity / non-`'2d'` `null`, `fillStyle`
 //! serialization and invalid-value rejection, and the recorded
 //! `fillRect`/`clearRect`/`save`/`restore` operations exposed through
-//! the `Runtime::canvas_ops_for_test` test seam. Nothing is rasterized.
+//! the `Runtime::canvas_ops_for_test` test seam, plus raster replay of
+//! the recording through `Runtime::canvas_rgba_for_test` (pixel-exact).
 
 use gudea_dom::NodeId;
 use gudea_javascript::Value;
@@ -433,6 +434,136 @@ fn canvas_ops_accumulate_across_isolated_runtimes_like_the_document() {
             },
         ]
     );
+}
+
+// ---------------------------------------------------------------------------
+// raster replay (canvas_rgba_for_test)
+// ---------------------------------------------------------------------------
+
+fn px(buf: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
+    let i = ((y * width + x) * 4) as usize;
+    [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+}
+
+#[test]
+fn raster_none_without_context_or_for_non_canvas() {
+    let mut rt = fixture();
+    // No getContext yet -> None (distinct from an empty recording).
+    assert!(rt.canvas_rgba_for_test(by_id(&rt, "c")).is_none());
+    // Non-canvas element -> None even after touching getContext.
+    eval(&mut rt, "document.getElementById('plain').getContext('2d')");
+    assert!(rt.canvas_rgba_for_test(by_id(&rt, "plain")).is_none());
+}
+
+#[test]
+fn raster_fills_rect_with_default_black() {
+    let mut rt = fixture();
+    eval(
+        &mut rt,
+        "var c = document.getElementById('c'); c.width = 4; c.height = 3; \
+         var ctx = c.getContext('2d'); ctx.fillRect(1, 1, 2, 1)",
+    );
+    let (w, h, buf) = rt.canvas_rgba_for_test(by_id(&rt, "c")).unwrap();
+    assert_eq!((w, h), (4, 3));
+    assert_eq!(buf.len(), 4 * 3 * 4);
+    assert_eq!(px(&buf, w, 1, 1), [0, 0, 0, 255]);
+    assert_eq!(px(&buf, w, 2, 1), [0, 0, 0, 255]);
+    assert_eq!(px(&buf, w, 0, 1), [0, 0, 0, 0]);
+    assert_eq!(px(&buf, w, 1, 0), [0, 0, 0, 0]);
+    assert_eq!(px(&buf, w, 3, 1), [0, 0, 0, 0]);
+}
+
+#[test]
+fn raster_respects_fill_style_and_src_over() {
+    let mut rt = fixture();
+    eval(
+        &mut rt,
+        "var c = document.getElementById('c'); c.width = 2; c.height = 1; \
+         var ctx = c.getContext('2d'); \
+         ctx.fillStyle = '#ff0000'; ctx.fillRect(0, 0, 2, 1); \
+         ctx.fillStyle = 'rgba(0, 0, 255, 0.5)'; ctx.fillRect(0, 0, 1, 1)",
+    );
+    let (w, _h, buf) = rt.canvas_rgba_for_test(by_id(&rt, "c")).unwrap();
+    assert_eq!(px(&buf, w, 1, 0), [255, 0, 0, 255]);
+    // Alpha 0.5 quantizes to byte 128 first (sa=128/255), so src-over
+    // gives r = 255*(1-128/255) = 127 and b = 255*(128/255) = 128.
+    assert_eq!(px(&buf, w, 0, 0), [127, 0, 128, 255]);
+}
+
+#[test]
+fn raster_named_and_rgb_functional_colors() {
+    let mut rt = fixture();
+    eval(
+        &mut rt,
+        "var c = document.getElementById('c'); c.width = 3; c.height = 1; \
+         var ctx = c.getContext('2d'); \
+         ctx.fillStyle = 'lime'; ctx.fillRect(0, 0, 1, 1); \
+         ctx.fillStyle = 'rgb(10, 20, 30)'; ctx.fillRect(1, 0, 1, 1); \
+         ctx.fillStyle = '#0f08'; ctx.fillRect(2, 0, 1, 1)",
+    );
+    let (w, _h, buf) = rt.canvas_rgba_for_test(by_id(&rt, "c")).unwrap();
+    assert_eq!(px(&buf, w, 0, 0), [0, 255, 0, 255]);
+    assert_eq!(px(&buf, w, 1, 0), [10, 20, 30, 255]);
+    // #rgba expands nibbles: 0→0x00, f→0xff, 0→0x00, 8→0x88.
+    assert_eq!(px(&buf, w, 2, 0), [0, 255, 0, 0x88]);
+}
+
+#[test]
+fn raster_clear_rect_erases_and_negative_size_flips() {
+    let mut rt = fixture();
+    eval(
+        &mut rt,
+        "var c = document.getElementById('c'); c.width = 4; c.height = 2; \
+         var ctx = c.getContext('2d'); ctx.fillStyle = 'red'; \
+         ctx.fillRect(3, 0, -2, 1); ctx.clearRect(2, 0, 1, 1)",
+    );
+    let (w, _h, buf) = rt.canvas_rgba_for_test(by_id(&rt, "c")).unwrap();
+    // fillRect(3,0,-2,1) covers x in [1,3): pixels 1 and 2.
+    assert_eq!(px(&buf, w, 1, 0), [255, 0, 0, 255]);
+    // clearRect(2,0,1,1) erased pixel 2 back to transparent.
+    assert_eq!(px(&buf, w, 2, 0), [0, 0, 0, 0]);
+    assert_eq!(px(&buf, w, 0, 0), [0, 0, 0, 0]);
+    assert_eq!(px(&buf, w, 3, 0), [0, 0, 0, 0]);
+}
+
+#[test]
+fn raster_fractional_rect_uses_pixel_center_coverage() {
+    let mut rt = fixture();
+    eval(
+        &mut rt,
+        "var c = document.getElementById('c'); c.width = 3; c.height = 1; \
+         var ctx = c.getContext('2d'); ctx.fillStyle = 'blue'; \
+         ctx.fillRect(0.4, 0, 1.2, 1)",
+    );
+    let (w, _h, buf) = rt.canvas_rgba_for_test(by_id(&rt, "c")).unwrap();
+    // Rect spans x in [0.4, 1.6): pixel centers 0.5, 1.5 inside; 2.5 outside.
+    assert_eq!(px(&buf, w, 0, 0), [0, 0, 255, 255]);
+    assert_eq!(px(&buf, w, 1, 0), [0, 0, 255, 255]);
+    assert_eq!(px(&buf, w, 2, 0), [0, 0, 0, 0]);
+}
+
+#[test]
+fn raster_hsl_fill_style_paints_nothing_documented() {
+    let mut rt = fixture();
+    eval(
+        &mut rt,
+        "var c = document.getElementById('c'); c.width = 1; c.height = 1; \
+         var ctx = c.getContext('2d'); ctx.fillStyle = 'hsl(120, 100%, 50%)'; \
+         ctx.fillRect(0, 0, 1, 1)",
+    );
+    let (w, _h, buf) = rt.canvas_rgba_for_test(by_id(&rt, "c")).unwrap();
+    assert_eq!(px(&buf, w, 0, 0), [0, 0, 0, 0]);
+}
+
+#[test]
+fn raster_oversize_backing_store_is_refused() {
+    let mut rt = fixture();
+    eval(
+        &mut rt,
+        "var c = document.getElementById('c'); c.width = 32767; c.height = 32767; \
+         c.getContext('2d')",
+    );
+    assert!(rt.canvas_rgba_for_test(by_id(&rt, "c")).is_none());
 }
 
 #[test]

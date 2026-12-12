@@ -174,7 +174,9 @@ struct AbortControllerState {
 ///
 /// This is a **test seam**, not a spec type: the WHATWG Canvas 2D API has no
 /// "list of operations" object, and this crate records ops purely so hosts
-/// and tests can observe what script code issued. Nothing is rasterized.
+/// and tests can observe what script code issued. Recorded ops can be
+/// replayed into pixels by [`Runtime::canvas_rgba_for_test`]; the page
+/// render pipeline does not consume them yet (no canvas blit in layout).
 #[derive(Debug, Clone, PartialEq)]
 pub enum CanvasOp {
     /// `ctx.fillRect(x, y, w, h)` with the then-current `fillStyle`
@@ -207,8 +209,9 @@ pub enum CanvasOp {
 /// `fill_style` is stored already serialized (see
 /// [`parse_canvas_style`]); `stack` holds saved copies of it for
 /// `save()`/`restore()`; `ops` is the recording exposed to hosts via
-/// [`Runtime::canvas_ops_for_test`] (it grows unboundedly — there is no
-/// rasterizer to consume it, which is an honest non-goal of this slice).
+/// [`Runtime::canvas_ops_for_test`] and replayed to pixels by
+/// [`Runtime::canvas_rgba_for_test`]. The recording grows unboundedly for
+/// the host's lifetime (no consumer drains it — honest non-goal).
 struct CanvasContextState {
     fill_style: String,
     stack: Vec<String>,
@@ -657,8 +660,246 @@ fn validate_class_token(name: &str, method: &str) -> Result<(), JsError> {
 }
 
 // ---------------------------------------------------------------------------
-// Canvas 2d recording model (subset; nothing is rasterized)
+// Canvas 2d recording model + raster replay (subset)
 // ---------------------------------------------------------------------------
+
+/// CSS named colors as sRGB triples, for canvas rasterization. Mirrors the
+/// names accepted by [`is_color_value`]; `transparent` maps to alpha 0 and
+/// `currentcolor` is treated as opaque black (there is no `color` property
+/// resolution in this slice — documented divergence).
+fn named_color_rgba(name: &str) -> Option<[u8; 4]> {
+    let rgb = match name {
+        "black" => [0, 0, 0],
+        "silver" => [192, 192, 192],
+        "gray" | "grey" => [128, 128, 128],
+        "white" => [255, 255, 255],
+        "maroon" => [128, 0, 0],
+        "red" => [255, 0, 0],
+        "purple" => [128, 0, 128],
+        "fuchsia" => [255, 0, 255],
+        "green" => [0, 128, 0],
+        "lime" => [0, 255, 0],
+        "olive" => [128, 128, 0],
+        "yellow" => [255, 255, 0],
+        "navy" => [0, 0, 128],
+        "blue" => [0, 0, 255],
+        "teal" => [0, 128, 128],
+        "aqua" | "cyan" => [0, 255, 255],
+        "orange" => [255, 165, 0],
+        "pink" => [255, 192, 203],
+        "brown" => [165, 42, 42],
+        "magenta" => [255, 0, 255],
+        "gold" => [255, 215, 0],
+        "violet" => [238, 130, 238],
+        "indigo" => [75, 0, 130],
+        "coral" => [255, 127, 80],
+        "salmon" => [250, 128, 114],
+        "khaki" => [240, 230, 140],
+        "beige" => [245, 245, 220],
+        "ivory" => [255, 255, 240],
+        "turquoise" => [64, 224, 208],
+        "tan" => [210, 180, 140],
+        "skyblue" => [135, 206, 235],
+        "steelblue" => [70, 130, 180],
+        "darkblue" => [0, 0, 139],
+        "darkgreen" => [0, 100, 0],
+        "darkred" => [139, 0, 0],
+        "lightblue" => [173, 216, 230],
+        "lightgreen" => [144, 238, 144],
+        "transparent" => return Some([0, 0, 0, 0]),
+        "currentcolor" => [0, 0, 0],
+        _ => return None,
+    };
+    Some([rgb[0], rgb[1], rgb[2], 255])
+}
+
+/// Parses one serialized canvas `fillStyle` value into straight-alpha RGBA
+/// bytes for raster replay. Accepts the forms the setter stores: `#rgb`,
+/// `#rgba`, `#rrggbb`, `#rrggbbaa`, named colors, and `rgb()`/`rgba()`
+/// (comma syntax, integer or percentage components, alpha as number or
+/// percentage). `hsl()`/`hsla()` and `var()` are accepted by the setter
+/// (stored verbatim) but are **not** rasterized in this slice — they replay
+/// as fully transparent (documented divergence; paints nothing).
+fn parse_canvas_color_rgba(serialized: &str) -> Option<[u8; 4]> {
+    let s = serialized.trim();
+    if let Some(hex) = s.strip_prefix('#') {
+        let h = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).ok();
+        return match hex.len() {
+            3 | 4 if hex.chars().all(|c| c.is_ascii_hexdigit()) => {
+                let d = |c: char| c.to_digit(16).map(|v| (v * 17) as u8);
+                let cs: Vec<char> = hex.chars().collect();
+                let (r, g, b) = (d(cs[0])?, d(cs[1])?, d(cs[2])?);
+                let a = if hex.len() == 4 { d(cs[3])? } else { 255 };
+                Some([r, g, b, a])
+            }
+            6 => Some([h(0)?, h(2)?, h(4)?, 255]),
+            8 => Some([h(0)?, h(2)?, h(4)?, h(6)?]),
+            _ => None,
+        };
+    }
+    let lower = s.to_ascii_lowercase();
+    if let Some(rgb) = named_color_rgba(&lower) {
+        return Some(rgb);
+    }
+    // rgb() / rgba() functional forms (comma-separated legacy syntax).
+    let inner = lower
+        .strip_prefix("rgb(")
+        .or_else(|| lower.strip_prefix("rgba("))
+        .and_then(|rest| rest.strip_suffix(')'))?;
+    let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+    if parts.len() != 3 && parts.len() != 4 {
+        return None;
+    }
+    let channel = |p: &str| -> Option<u8> {
+        if let Some(pct) = p.strip_suffix('%') {
+            let v: f64 = pct.parse().ok()?;
+            Some((v.clamp(0.0, 100.0) * 255.0 / 100.0).round() as u8)
+        } else {
+            let v: f64 = p.parse().ok()?;
+            Some(v.round().clamp(0.0, 255.0) as u8)
+        }
+    };
+    let alpha = if parts.len() == 4 {
+        let p = parts[3];
+        if let Some(pct) = p.strip_suffix('%') {
+            let v: f64 = pct.parse().ok()?;
+            (v.clamp(0.0, 100.0) / 100.0 * 255.0).round() as u8
+        } else {
+            let v: f64 = p.parse().ok()?;
+            (v.clamp(0.0, 1.0) * 255.0).round() as u8
+        }
+    } else {
+        255
+    };
+    Some([
+        channel(parts[0])?,
+        channel(parts[1])?,
+        channel(parts[2])?,
+        alpha,
+    ])
+}
+
+/// Straight-alpha src-over compositing of `src` over `dst`, in place.
+fn canvas_src_over(dst: &mut [u8; 4], src: [u8; 4]) {
+    let sa = f32::from(src[3]) / 255.0;
+    if sa <= 0.0 {
+        return;
+    }
+    let da = f32::from(dst[3]) / 255.0;
+    let out_a = sa + da * (1.0 - sa);
+    if out_a <= 0.0 {
+        *dst = [0, 0, 0, 0];
+        return;
+    }
+    for i in 0..3 {
+        let sc = f32::from(src[i]) * sa;
+        let dc = f32::from(dst[i]) * da;
+        dst[i] = ((sc + dc * (1.0 - sa)) / out_a).round().clamp(0.0, 255.0) as u8;
+    }
+    dst[3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+}
+
+/// Maximum pixels [`rasterize_canvas_ops`] will allocate (64 MiB RGBA).
+/// Canvas dimensions themselves are capped at 2^15−1 per spec, whose square
+/// would be ~4 GiB — raster replay refuses absurd backing stores instead
+/// of allocating them.
+const MAX_CANVAS_PIXELS: u64 = 16_777_216;
+
+/// Coordinates of pixels covered by rect `(x, y, w, h)` under the
+/// pixel-center rule, clamped to the buffer. Negative widths/heights flip
+/// the rect (per spec, `fillRect` with negative dimensions paints the
+/// mirrored rectangle). Returns `(x0, y0, x1, y1)` exclusive-end bounds,
+/// or `None` when nothing is covered.
+fn canvas_rect_bounds(
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    buf_w: u32,
+    buf_h: u32,
+) -> Option<(u32, u32, u32, u32)> {
+    let (x0f, x1f) = if w >= 0.0 { (x, x + w) } else { (x + w, x) };
+    let (y0f, y1f) = if h >= 0.0 { (y, y + h) } else { (y + h, y) };
+    // Pixel px is covered iff px+0.5 in [x0,x1): px in [ceil(x0-0.5), ceil(x1-0.5))
+    let px0 = (x0f - 0.5).ceil();
+    let px1 = (x1f - 0.5).ceil();
+    let py0 = (y0f - 0.5).ceil();
+    let py1 = (y1f - 0.5).ceil();
+    let clamp = |v: f64, max: u32| -> u32 {
+        if v.is_nan() || v <= 0.0 {
+            0
+        } else if v >= f64::from(max) {
+            max
+        } else {
+            v as u32
+        }
+    };
+    let (ax, bx) = (clamp(px0, buf_w), clamp(px1, buf_w));
+    let (ay, by) = (clamp(py0, buf_h), clamp(py1, buf_h));
+    if bx <= ax || by <= ay {
+        None
+    } else {
+        Some((ax, ay, bx, by))
+    }
+}
+
+/// Replays recorded canvas ops onto a fresh transparent straight-RGBA
+/// buffer of `width`×`height` pixels. `Save`/`Restore` are no-ops here
+/// (the recording captured the effective `fillStyle` at each fill).
+/// Returns `None` when the requested backing store exceeds
+/// [`MAX_CANVAS_PIXELS`].
+fn rasterize_canvas_ops(ops: &[CanvasOp], width: u32, height: u32) -> Option<Vec<u8>> {
+    if u64::from(width) * u64::from(height) > MAX_CANVAS_PIXELS {
+        return None;
+    }
+    let mut buf = vec![0u8; (width as usize) * (height as usize) * 4];
+    let stride = width as usize;
+    for op in ops {
+        match op {
+            CanvasOp::FillRect {
+                x,
+                y,
+                width: w,
+                height: h,
+                fill_style,
+            } => {
+                let Some(src) = parse_canvas_color_rgba(fill_style) else {
+                    continue;
+                };
+                if src[3] == 0 {
+                    continue;
+                }
+                if let Some((x0, y0, x1, y1)) = canvas_rect_bounds(*x, *y, *w, *h, width, height) {
+                    for py in y0..y1 {
+                        for px in x0..x1 {
+                            let i = (py as usize * stride + px as usize) * 4;
+                            let mut dst = [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]];
+                            canvas_src_over(&mut dst, src);
+                            buf[i..i + 4].copy_from_slice(&dst);
+                        }
+                    }
+                }
+            }
+            CanvasOp::ClearRect {
+                x,
+                y,
+                width: w,
+                height: h,
+            } => {
+                if let Some((x0, y0, x1, y1)) = canvas_rect_bounds(*x, *y, *w, *h, width, height) {
+                    for py in y0..y1 {
+                        for px in x0..x1 {
+                            let i = (py as usize * stride + px as usize) * 4;
+                            buf[i..i + 4].fill(0);
+                        }
+                    }
+                }
+            }
+            CanvasOp::Save | CanvasOp::Restore => {}
+        }
+    }
+    Some(buf)
+}
 
 /// Serialize a `fillStyle` assignment per the HTML spec's "serializing a
 /// CSS color" rules for the supported subset: a `#rgb`/`#rrggbb` hex color
@@ -670,16 +911,17 @@ fn validate_class_token(name: &str, method: &str) -> Result<(), JsError> {
 /// not colors and are likewise ignored. The initial value is `#000000`.
 ///
 /// Documented divergences: functional colors are not re-serialized to a
-/// canonical form, `CanvasGradient`/`CanvasPattern` objects are not
-/// supported (assigning one is a silent no-op), and 4-/8-digit hex (with
-/// alpha) is accepted but kept in its shorter serialized form rather than
-/// expanded to `#rrggbbaa`.
+/// canonical form, and `CanvasGradient`/`CanvasPattern` objects are not
+/// supported (assigning one is a silent no-op). Hex with alpha (`#rgba`,
+/// `#rrggbbaa`) does expand/serialize canonically.
 fn parse_canvas_style(value: &str) -> Option<String> {
     let trimmed = value.trim();
     if let Some(hex) = trimmed.strip_prefix('#') {
-        if hex.len() == 3 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        if matches!(hex.len(), 3 | 4) && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            // `#rgb` expands to `#rrggbb`; `#rgba` to `#rrggbbaa` (the
+            // spec's serialization of an sRGB color with alpha).
             let lower = hex.to_ascii_lowercase();
-            let mut out = String::with_capacity(7);
+            let mut out = String::with_capacity(9);
             out.push('#');
             for ch in lower.chars() {
                 out.push(ch);
@@ -4023,6 +4265,41 @@ impl Runtime {
     /// and grows unboundedly for the lifetime of the host.
     pub fn canvas_ops_for_test(&self, id: NodeId) -> Vec<CanvasOp> {
         self.host.canvas_ops_for_node(id)
+    }
+
+    /// Rasterizes the recorded 2d operations for one canvas node into a
+    /// straight-alpha RGBA8 buffer sized by the element's current
+    /// `width`/`height` (spec defaults 300×150).
+    ///
+    /// **Test/host seam, not a spec API.** Returns `None` when the node is
+    /// not a canvas element, when no 2d context was ever created for it, or
+    /// when the backing store would exceed the rasterizer's documented
+    /// pixel cap. Painting follows the recorded ops in order: `fillRect`
+    /// composites src-over with the fill style captured at call time,
+    /// `clearRect` erases to transparent (destination-out within the rect),
+    /// coverage uses the pixel-center rule, and negative dimensions flip
+    /// the rectangle as the spec requires. `hsl()`/`hsla()`/`var()` fill
+    /// styles paint nothing in this slice (documented divergence).
+    pub fn canvas_rgba_for_test(&self, id: NodeId) -> Option<(u32, u32, Vec<u8>)> {
+        let (ops, width, height) = {
+            let doc = self.host.doc.borrow();
+            if !doc
+                .tag_name(id)
+                .is_some_and(|t| t.eq_ignore_ascii_case("canvas"))
+            {
+                return None;
+            }
+            let width = canvas_dimension(&doc, id, "width", 300);
+            let height = canvas_dimension(&doc, id, "height", 150);
+            let ops = self.host.canvas_ops_for_node(id);
+            (ops, width, height)
+        };
+        // A canvas whose context was never created has no recording at all;
+        // distinguish that from a context with zero ops (all-transparent).
+        self.host.canvas_context_tokens.borrow().get(&id)?;
+        let (w, h) = (width as u32, height as u32);
+        let pixels = rasterize_canvas_ops(&ops, w, h)?;
+        Some((w, h, pixels))
     }
 }
 
