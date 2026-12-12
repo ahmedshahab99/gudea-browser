@@ -37,8 +37,9 @@ jobs:
           sudo apt-get install -y libx11-dev libwayland-dev libxkbcommon-dev libvulkan-dev
 
       - name: Build workspace
-        # tee the build log and surface the first errors in the job summary
-        # (summaries are visible without downloading full logs)
+        # tee the build log; on failure surface the first errors BOTH in the
+        # job summary and as ::error:: annotations (annotations are readable
+        # via the Checks API without downloading full logs)
         run: |
           set +e
           cargo build --workspace --message-format short 2>&1 | tee build.log
@@ -50,6 +51,9 @@ jobs:
               grep -m 25 -E '^error' build.log || tail -40 build.log
               echo '```'
             } >> "$GITHUB_STEP_SUMMARY"
+            grep -m 15 -E '^error' build.log | while IFS= read -r line; do
+              printf '::error::%s\n' "$line"
+            done
           fi
           exit "$code"
 
