@@ -93,7 +93,7 @@ pub fn download_target_filename(url: &str) -> String {
         },
         None => without_query,
     };
-    let segment = path.rsplit(|c| c == '/' || c == '\\').next().unwrap_or("");
+    let segment = path.rsplit(['/', '\\']).next().unwrap_or("");
 
     let decoded_bytes = percent_decode(segment.as_bytes());
     let decoded = String::from_utf8_lossy(&decoded_bytes);

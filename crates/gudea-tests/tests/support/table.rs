@@ -167,11 +167,11 @@ pub enum ScenarioKind {
     GpuQuad,
     /// c107: MessagePort scheduling (not implemented in gudea-webapi).
     MessagePort,
-    /// c108: fragmentation / pagination geometry (not in gudea-layout).
+    /// c108: fragmentation / pagination geometry (`gudea-layout::paginate`).
     PaginationGeometry,
-    /// c109: SVG/MathML foreign-content tree shape (not in gudea-html).
+    /// c109: SVG/MathML foreign-content tree shape (`gudea-html` + `gudea-dom`).
     ForeignTree,
-    /// c110: accessibility roles derived from the DOM (no a11y API yet).
+    /// c110: accessibility roles derived from the DOM (`gudea-a11y::build_tree`).
     A11yRole,
 }
 
@@ -482,12 +482,12 @@ pub fn extract_table_file(text: &str, rel: &str, kind: ScenarioKind) -> Vec<Tabl
             fence = Some((block.to_string(), Vec::new()));
             continue;
         }
-        if t.starts_with("### ") {
+        if let Some(rest) = t.strip_prefix("### ") {
             if let Some(b) = cur.take() {
                 finish(b, kind, rel, &mut out);
             }
             cur = Some(Builder {
-                name: t[4..].trim().trim_end_matches('#').trim().to_string(),
+                name: rest.trim().trim_end_matches('#').trim().to_string(),
                 ..Builder::default()
             });
             last_label.clear();
@@ -777,6 +777,7 @@ fn verify_scenario(s: &TableScenario) -> ScenarioOutcome {
                 Ok(got) => assert_row(row, &mut out, got),
                 Err(e) => row_fail(row, &mut out, e),
             },
+            "timer-microtask" => check_timer_microtask(row, &mut out),
             "h2-frame" => check_h2_frame(row, &mut out),
             "h2-settings" => check_h2_settings(row, &mut out),
             "h2-fetch" => check_h2_fetch(row, &mut out),
@@ -786,6 +787,7 @@ fn verify_scenario(s: &TableScenario) -> ScenarioOutcome {
             "message-port" => check_message_port(row, &mut out),
             "pagination-geometry" => check_pagination_geometry(row, &mut out),
             "foreign-tree" => check_foreign_tree(row, &mut out),
+            "a11y-role" => check_a11y_role(row, &mut out),
             other => {
                 out.checks += 1;
                 out.failures.push(format!(
@@ -1076,17 +1078,11 @@ fn check_geometry(row: &Row, out: &mut ScenarioOutcome) {
         })
         .collect();
     let mut styles = StyleMap::new();
-    let mut root_style = ComputedStyle::default();
-    root_style.display = DisplayMode::Block;
+    let root_style = ComputedStyle {
+        display: DisplayMode::Block,
+        ..Default::default()
+    };
     styles.insert(r, root_style);
-    let mut flex_style = ComputedStyle::default();
-    flex_style.display = DisplayMode::Flex;
-    flex_style.width = container.0;
-    flex_style.height = container.1;
-    flex_style.flex_direction = opts.dir;
-    flex_style.justify_content = opts.justify;
-    flex_style.flex_wrap = opts.wrap;
-    flex_style.align_items = opts.align;
     // The DSL's `gap=<main>,<cross>` is translated into CSS longhands:
     // in a row, column-gap is the main gap; in a column, row-gap is.
     let horizontal = matches!(opts.dir, FlexDirection::Row | FlexDirection::RowReverse);
@@ -1095,14 +1091,26 @@ fn check_geometry(row: &Row, out: &mut ScenarioOutcome) {
     } else {
         (opts.gap_cross, opts.gap_main)
     };
-    flex_style.column_gap = SizeValue::Px(column_gap);
-    flex_style.row_gap = SizeValue::Px(row_gap);
+    let flex_style = ComputedStyle {
+        display: DisplayMode::Flex,
+        width: container.0,
+        height: container.1,
+        flex_direction: opts.dir,
+        justify_content: opts.justify,
+        flex_wrap: opts.wrap,
+        align_items: opts.align,
+        column_gap: SizeValue::Px(column_gap),
+        row_gap: SizeValue::Px(row_gap),
+        ..Default::default()
+    };
     styles.insert(f, flex_style);
     for (&id, &(w, h)) in kids.iter().zip(items.iter()) {
-        let mut s = ComputedStyle::default();
-        s.display = DisplayMode::Block;
-        s.width = w;
-        s.height = h;
+        let s = ComputedStyle {
+            display: DisplayMode::Block,
+            width: w,
+            height: h,
+            ..Default::default()
+        };
         styles.insert(id, s);
     }
     let result = match layout_document(&doc, f, &styles, &FixedWidthMeasurer::new(), 200.0, 1000.0)
@@ -1234,27 +1242,33 @@ fn check_float_geometry(row: &Row, out: &mut ScenarioOutcome) {
         .collect();
 
     let mut styles = StyleMap::new();
-    let mut root_style = ComputedStyle::default();
-    root_style.display = DisplayMode::Block;
+    let root_style = ComputedStyle {
+        display: DisplayMode::Block,
+        ..Default::default()
+    };
     styles.insert(root_box, root_style);
-    let mut parent = ComputedStyle::default();
-    parent.display = DisplayMode::Block;
-    parent.width = container.0;
-    parent.height = container.1;
+    let parent = ComputedStyle {
+        display: DisplayMode::Block,
+        width: container.0,
+        height: container.1,
+        ..Default::default()
+    };
     styles.insert(container_box, parent);
     for (index, (&id, &(width, height))) in kids.iter().zip(items.iter()).enumerate() {
-        let mut style = ComputedStyle::default();
         // Non-floated siblings are inline-blocks: CSS floats shorten line
         // boxes, so block-level siblings are not expected to wrap beside a
         // float in this engine's documented subset.
-        style.display = if floats[index] == Float::None {
-            DisplayMode::InlineBlock
-        } else {
-            DisplayMode::Block
+        let style = ComputedStyle {
+            display: if floats[index] == Float::None {
+                DisplayMode::InlineBlock
+            } else {
+                DisplayMode::Block
+            },
+            width,
+            height,
+            float: floats[index],
+            ..Default::default()
         };
-        style.width = width;
-        style.height = height;
-        style.float = floats[index];
         styles.insert(id, style);
     }
     let result = match layout_document(
@@ -2537,25 +2551,35 @@ fn check_table_geometry(row: &Row, out: &mut ScenarioOutcome) {
         .collect();
 
     let mut styles = StyleMap::new();
-    let mut root_style = ComputedStyle::default();
-    root_style.display = DisplayMode::Block;
+    let root_style = ComputedStyle {
+        display: DisplayMode::Block,
+        ..Default::default()
+    };
     styles.insert(root, root_style);
-    let mut table_style = ComputedStyle::default();
-    table_style.display = DisplayMode::Table;
-    table_style.width = container.0;
-    table_style.height = container.1;
+    let table_style = ComputedStyle {
+        display: DisplayMode::Table,
+        width: container.0,
+        height: container.1,
+        ..Default::default()
+    };
     styles.insert(table, table_style);
-    let mut group_style = ComputedStyle::default();
-    group_style.display = DisplayMode::TableRowGroup;
+    let group_style = ComputedStyle {
+        display: DisplayMode::TableRowGroup,
+        ..Default::default()
+    };
     styles.insert(tbody, group_style);
-    let mut row_style = ComputedStyle::default();
-    row_style.display = DisplayMode::TableRow;
+    let row_style = ComputedStyle {
+        display: DisplayMode::TableRow,
+        ..Default::default()
+    };
     styles.insert(tr, row_style);
     for (&id, &w) in cells.iter().zip(widths.iter()) {
-        let mut s = ComputedStyle::default();
-        s.display = DisplayMode::TableCell;
-        s.width = w;
-        s.height = SizeValue::Px(20.0);
+        let s = ComputedStyle {
+            display: DisplayMode::TableCell,
+            width: w,
+            height: SizeValue::Px(20.0),
+            ..Default::default()
+        };
         styles.insert(id, s);
     }
     let result = match layout_document(
@@ -2659,6 +2683,10 @@ pub fn module_link_digest(input: &str) -> Result<String, String> {
     ];
     match graph.evaluate() {
         Ok(ns) => {
+            // Dynamic `import()` promises settle through the host-pumped
+            // microtask queue; drain once so `.then` reactions queued during
+            // evaluation are observable through the export readers.
+            let _ = drain_microtasks();
             out.push("eval=ok".to_string());
             out.push(format!("ns={}", ns.names().join(",")));
             for name in parts[2].split(',').map(str::trim).filter(|s| !s.is_empty()) {
@@ -3031,10 +3059,14 @@ pub fn driver_digest(input: &str) -> Result<String, String> {
     if start.is_empty() {
         return Err("driver needs at least one sample time".to_string());
     }
-    let mut from = ComputedStyle::default();
-    from.width = SizeValue::Px(from_px);
-    let mut to = ComputedStyle::default();
-    to.width = SizeValue::Px(to_px);
+    let from = ComputedStyle {
+        width: SizeValue::Px(from_px),
+        ..Default::default()
+    };
+    let mut to = ComputedStyle {
+        width: SizeValue::Px(to_px),
+        ..Default::default()
+    };
     let layer = TransitionSpec::with_property(
         CssName::from_str("width").expect("static ident"),
         1.0,
@@ -4034,7 +4066,7 @@ pub fn dom_event_digest(input: &str) -> Result<String, String> {
 /// serialization oracle.
 pub fn dom_tree_digest(html: &str) -> String {
     fn walk(doc: &Document, id: gudea_dom::NodeId, depth: usize, out: &mut Vec<String>) {
-        if doc.data(id).map_or(false, NodeData::is_element) {
+        if doc.data(id).is_some_and(NodeData::is_element) {
             out.push(format!("{}:{}", depth, doc.tag_name(id).unwrap_or("?")));
         }
         for &child in doc.children(id) {
@@ -4239,6 +4271,66 @@ fn check_microtask_queue(row: &Row, out: &mut ScenarioOutcome) {
     }
 }
 
+/// c103: `script|ops` → host-pumped interaction between the timer task
+/// source and promise jobs. `ops` is a comma list of `d` (one
+/// `drain_microtasks()` checkpoint) or `t<ms>` (`Runtime::pump_timers(<ms>)`).
+/// The script runs against a real `WebRuntime`; neither pump is implied by
+/// the other — only the host ops in the input make progress observable. The
+/// digest records, per op, the console state after it (`opN=<console>`) plus
+/// the value each op returned (`drained=` job count / `fired=` callback
+/// count), and a final `pending=` field combining pending timers and pending
+/// microtasks.
+pub fn timer_microtask_digest(input: &str) -> Result<String, String> {
+    let spec: Vec<&str> = input.split('|').map(str::trim).collect();
+    if spec.len() != 2 {
+        return Err("timer-microtask input needs script|ops".to_string());
+    }
+    clear_microtasks();
+    let mut runtime = WebRuntime::new();
+    runtime.eval(spec[0]).map_err(|e| format!("eval: {e:?}"))?;
+    let mut fields = Vec::new();
+    for (index, raw) in spec[1]
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .enumerate()
+    {
+        if raw == "d" {
+            fields.push(format!(
+                "drained{}={}",
+                index + 1,
+                drain_microtasks().map_err(|e| format!("drain: {e:?}"))?
+            ));
+        } else if let Some(ms) = raw.strip_prefix('t') {
+            let time: f64 = ms
+                .trim()
+                .parse()
+                .map_err(|e| format!("bad timer pump {raw:?}: {e}"))?;
+            fields.push(format!("fired{}={}", index + 1, runtime.pump_timers(time)));
+        } else {
+            return Err(format!("unknown timer-microtask op {raw:?}"));
+        }
+        fields.push(format!(
+            "op{}={}",
+            index + 1,
+            console_digest(&runtime.console())
+        ));
+    }
+    fields.push(format!(
+        "pending={}/{}",
+        runtime.pending_timers(),
+        pending_microtask_count()
+    ));
+    Ok(fields.join(";"))
+}
+
+fn check_timer_microtask(row: &Row, out: &mut ScenarioOutcome) {
+    match timer_microtask_digest(row.input.trim()) {
+        Ok(got) => assert_row(row, out, got),
+        Err(e) => row_fail(row, out, e),
+    }
+}
+
 /// A deterministic in-memory `Read + Write` byte pipe for the h2 connection
 /// state machine. Input is preloaded before construction, so the external
 /// crate needs no `pub(crate)` stream accessor.
@@ -4275,7 +4367,7 @@ impl Write for H2TestStream {
 
 fn parse_h2_hex(s: &str) -> Result<Vec<u8>, String> {
     let t = s.trim();
-    if t.len() % 2 != 0 {
+    if !t.len().is_multiple_of(2) {
         return Err("hex input has odd length".to_string());
     }
     (0..t.len())
@@ -4838,6 +4930,8 @@ fn parse_break_token(token: &str) -> Result<(BreakValue, BreakValue, BreakValue)
             Some('b') => before = value,
             Some('a') => after = value,
             Some('i') => inside = value,
+            // `n` (no break) leaves every slot at its Auto default.
+            Some('n') => {}
             _ => return Err(format!("unknown break token {part:?}")),
         }
     }
@@ -4895,23 +4989,29 @@ pub fn pagination_digest(input: &str) -> Result<String, String> {
         .collect();
 
     let mut styles = StyleMap::new();
-    let mut root_style = ComputedStyle::default();
-    root_style.display = DisplayMode::Block;
-    root_style.width = SizeValue::Px(page_w);
+    let root_style = ComputedStyle {
+        display: DisplayMode::Block,
+        width: SizeValue::Px(page_w),
+        ..Default::default()
+    };
     styles.insert(root, root_style);
-    let mut container_style = ComputedStyle::default();
-    container_style.display = DisplayMode::Block;
-    container_style.width = SizeValue::Px(page_w);
+    let container_style = ComputedStyle {
+        display: DisplayMode::Block,
+        width: SizeValue::Px(page_w),
+        ..Default::default()
+    };
     styles.insert(container, container_style);
     for (index, (&id, &height)) in kids.iter().zip(heights.iter()).enumerate() {
         let (before, after, inside) = parse_break_token(breaks[index])?;
-        let mut style = ComputedStyle::default();
-        style.display = DisplayMode::Block;
-        style.width = SizeValue::Px(page_w);
-        style.height = SizeValue::Px(height);
-        style.break_before = before;
-        style.break_after = after;
-        style.break_inside = inside;
+        let style = ComputedStyle {
+            display: DisplayMode::Block,
+            width: SizeValue::Px(page_w),
+            height: SizeValue::Px(height),
+            break_before: before,
+            break_after: after,
+            break_inside: inside,
+            ..Default::default()
+        };
         styles.insert(id, style);
     }
     let layout = match layout_document(
@@ -4989,4 +5089,59 @@ pub fn foreign_tree_digest(html: &str) -> String {
 
 fn check_foreign_tree(row: &Row, out: &mut ScenarioOutcome) {
     assert_row(row, out, foreign_tree_digest(row.input.trim()));
+}
+
+/// c110: `html` → the accessibility tree from a real `gudea_a11y::build_tree`
+/// (DOM-only, layout `None`): one `role/name/description/state-flags` entry
+/// per AX node in `tree.nodes()` preorder, joined by `;`. Roles use the
+/// `Debug` spelling (`Heading(2)`, `Button`, …); state flags are the set
+/// letters `f` focusable, `c` checked, `d` disabled, `e` expanded, `h`
+/// hidden, `r` required, `p` pressed (empty when none).
+pub fn a11y_role_digest(html: &str) -> String {
+    use gudea_a11y::{build_tree, AxRole};
+    let doc = parse_html(html).document;
+    let tree = build_tree(&doc, None);
+    let rendered: Vec<String> = tree
+        .nodes()
+        .iter()
+        .map(|node| {
+            let state = &node.state;
+            let mut flags = String::new();
+            if state.focusable {
+                flags.push('f');
+            }
+            if state.checked {
+                flags.push('c');
+            }
+            if state.disabled {
+                flags.push('d');
+            }
+            if state.expanded {
+                flags.push('e');
+            }
+            if state.hidden {
+                flags.push('h');
+            }
+            if state.required {
+                flags.push('r');
+            }
+            if state.pressed {
+                flags.push('p');
+            }
+            let role = match node.role {
+                AxRole::Heading(level) => format!("Heading({level})"),
+                other => format!("{other:?}"),
+            };
+            format!("{}/{}/{}/{}", role, node.name, node.description, flags,)
+        })
+        .collect();
+    if rendered.is_empty() {
+        "-".to_string()
+    } else {
+        rendered.join(";")
+    }
+}
+
+fn check_a11y_role(row: &Row, out: &mut ScenarioOutcome) {
+    assert_row(row, out, a11y_role_digest(row.input.trim()));
 }

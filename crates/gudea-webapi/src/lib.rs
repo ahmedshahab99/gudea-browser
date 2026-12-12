@@ -17,7 +17,8 @@
 //!   [`gudea_css::parse_selectors`] + [`gudea_engine::matching`]), `document.body`,
 //!   `document.title` (get/set).
 //! - Element objects: `textContent` (get/set), `getAttribute`, `setAttribute`,
-//!   `id`, `className`, `tagName`, `innerHTML` (get/set),
+//!   `id`, `className`, `tagName`, `innerHTML` (get/set), `style`
+//!   (CSSStyleDeclaration subset reflecting the inline `style` attribute),
 //!   `appendChild`/`removeChild`/`insertBefore`, `classList`
 //!   (`add`/`remove`/`toggle`/`contains`), `addEventListener` and
 //!   `removeEventListener`.
@@ -35,6 +36,29 @@
 //!   are re-armed at `due + period` with a fresh sequence number, so they are
 //!   ordered against timeouts by (due time, insertion order); `clearInterval`
 //!   from a callback cancels the already-re-armed next firing by id.
+//! - Deterministic `performance.now()` / `performance.timeOrigin` and
+//!   `requestAnimationFrame` / `cancelAnimationFrame`, plus
+//!   `AbortController` / `AbortSignal`, all driven by the same injected
+//!   host clock as the timers (never a wall clock). `performance.now()` is
+//!   the injected now relative to the injected origin recorded at host
+//!   creation; `timeOrigin` reports that origin value (0.0 in the pump-time
+//!   domain — the injected clock has no epoch, so it is not a
+//!   milliseconds-since-epoch reading). Animation callbacks fire only from a
+//!   host pump: [`Runtime::pump_timers`] fires due timers first and then one
+//!   animation batch, [`Runtime::pump_animation_frame`] fires only the
+//!   animation batch. Each callback receives the injected pump time as its
+//!   timestamp, callbacks registered during a callback wait for the next
+//!   pump, cancel-before/in-batch suppresses, and callback errors are
+//!   swallowed (as for timers).
+//! - `AbortController` signals: `signal.aborted`, `signal.reason` (reading
+//!   it before abort throws a `TypeError`, as this crate has no
+//!   `DOMException`; the no-argument default reason is an `AbortError`-named
+//!   plain error object), `signal.throwIfAborted()` (throws the stored
+//!   reason), and `addEventListener('abort', cb)` / `removeEventListener` /
+//!   `onabort`. `abort(reason?)` dispatches **synchronously** (this runtime
+//!   has no microtask pump of its own), once only, with listener exceptions
+//!   swallowed as the DOM reports them; duplicate registration of the same
+//!   callback is de-duplicated and only the `abort` type is retained.
 //! - `window` exposing the installed host globals; `dispatchEvent` bridging
 //!   to [`gudea_dom::EventRegistry`] (capture/bubble ordering, `once`).
 //! - `Event` / `CustomEvent` global constructors. `CustomEvent.detail` holds
@@ -93,8 +117,10 @@
 //!   context-aware `<table>`/`<tr>` foster parenting, no `<template>` content
 //!   handling and no inert-document script flag. Content containing an
 //!   unescaped `</div>` closes the wrapper early.
-//! - No full DOM binding coverage: no `style`, `createTextNode`, `attributes`,
-//!   `children` as a live collection, or mutation observers. The query
+//! - No full DOM binding coverage: `style` is the documented
+//!   CSSStyleDeclaration subset above, and there is still no
+//!   `createTextNode`, `attributes`, `children` as a live collection, or
+//!   mutation observers. The query
 //!   results are NodeList-*like* snapshots, not live `HTMLCollection`s;
 //!   `Array.isArray` is false and there is no `Symbol.iterator`, although
 //!   `for (var i = 0; i < list.length; i++)` and `list.forEach` work.
@@ -142,6 +168,18 @@
 //!   engine has no Promise or task engine. `structuredClone` copies engine
 //!   value data (objects/arrays/primitives) and throws on functions,
 //!   accessors, RegExp and host wrapper objects.
+//! - **Animation / abort:** there is no vsync, compositor or frame clock —
+//!   `requestAnimationFrame` callbacks run only when the embedder pumps, in
+//!   registration order, with the injected pump time as the timestamp.
+//!   There is no `performance` timeline (entries, marks, measures, observers),
+//!   no monotonic clamp (pumping backwards moves `performance.now()`
+//!   backwards, exactly like timer due-time comparisons), and no
+//!   `AbortSignal.timeout()` (it would need a wall clock). Listener
+//!   `capture`/`once` options on signals are ignored, `AbortSignal` cannot
+//!   be constructed directly, and `new AbortController()` is recognised by
+//!   the prototype of the fresh `this` a `new` call creates (the native
+//!   signature receives no `new.target`); subclassing `AbortController` is
+//!   therefore not recognised.
 
 #![forbid(unsafe_code)]
 

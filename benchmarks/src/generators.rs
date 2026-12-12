@@ -53,7 +53,7 @@ pub fn gen_html_doc(target_bytes: usize) -> String {
                     for c in 0..4 {
                         s.push_str("<td>r");
                         push_num(&mut s, r);
-                        s.push_str("c");
+                        s.push('c');
                         push_num(&mut s, c);
                         s.push_str(" cell ");
                         push_num(&mut s, i);

@@ -1,10 +1,10 @@
 //! Integration tests for HTML fragment parsing (`gudea_html::parse_fragment`).
 //!
-//! `gudea-dom` has no DocumentFragment type, so the fragment container is the
-//! returned document's document node: its children must be exactly the
-//! fragment's top-level nodes, with no implied `html`/`head`/`body` wrappers
-//! and no context element. These tests assert that representation through the
-//! public DOM API (`children`, `tag_name`, `text_content`, `serialize`).
+//! The fragment container is the returned document's document node: its
+//! children must be exactly the fragment's top-level nodes, with no implied
+//! `html`/`head`/`body` wrappers and no context element. These tests assert
+//! that representation through the public DOM API (`children`, `tag_name`,
+//! `text_content`, `serialize`).
 
 use gudea_dom::{Document, NodeData, NodeId};
 use gudea_html::{parse_fragment, FragmentContext};
@@ -18,7 +18,7 @@ fn element_children(doc: &Document, parent: NodeId) -> Vec<NodeId> {
     doc.children(parent)
         .iter()
         .copied()
-        .filter(|&id| doc.data(id).map_or(false, NodeData::is_element))
+        .filter(|&id| doc.data(id).is_some_and(NodeData::is_element))
         .collect()
 }
 
@@ -413,20 +413,20 @@ fn context_names_map_to_supported_contexts() {
 
 #[test]
 fn unsupported_contexts_fall_back_to_generic() {
-    // Template is explicitly out of scope, so it (like any unsupported or
-    // unknown name) resolves to the generic in-body context and its content
-    // is parsed as ordinary flow content.
-    for name in ["template", "html", "head", "frameset", "unknowntag", ""] {
+    // Template has its own context (see the template tests), so only names
+    // with no modelled context fall back to generic.
+    for name in ["html", "head", "frameset", "unknowntag", ""] {
         assert_eq!(
             FragmentContext::from_tag_name(name),
             FragmentContext::Generic,
             "{name:?}"
         );
     }
-    let via_fallback =
-        serialize_fragment("<p>x<b>y</b>", FragmentContext::from_tag_name("template"));
-    let via_generic = serialize_fragment("<p>x<b>y</b>", FragmentContext::Generic);
-    assert_eq!(via_fallback, via_generic);
+    assert_eq!(
+        FragmentContext::from_tag_name("template"),
+        FragmentContext::Template
+    );
+    let via_fallback = serialize_fragment("<p>x<b>y</b>", FragmentContext::Generic);
     assert_eq!(via_fallback, "<p>x<b>y</b></p>");
 }
 

@@ -501,6 +501,7 @@ fn node_label(view: &DomNodeView) -> String {
         NodeTypeView::Comment => {
             format!("<!-- {} -->", view.text_preview.as_deref().unwrap_or(""))
         }
+        NodeTypeView::Fragment => "#fragment".to_string(),
     }
 }
 

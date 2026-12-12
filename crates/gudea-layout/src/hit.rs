@@ -73,12 +73,7 @@ fn self_hit(b: &LayoutBox, x: f32, y: f32) -> bool {
     rect_contains(&b.border_box, x, y)
 }
 
-fn visit<'a>(
-    b: &'a LayoutBox,
-    x: f32,
-    y: f32,
-    inherited_clip: Option<Rect>,
-) -> Option<Vec<&'a LayoutBox>> {
+fn visit(b: &LayoutBox, x: f32, y: f32, inherited_clip: Option<Rect>) -> Option<Vec<&LayoutBox>> {
     let clip = intersect(inherited_clip, b.clip_rect);
     if let Some(c) = clip {
         if !rect_contains(&c, x, y) {

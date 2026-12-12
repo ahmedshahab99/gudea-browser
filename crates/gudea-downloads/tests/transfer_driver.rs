@@ -74,7 +74,7 @@ fn sink_error_fails_without_complete() {
     struct FailingSink;
     impl gudea_downloads::DownloadSink for FailingSink {
         fn write(&mut self, _: &[u8]) -> io::Result<()> {
-            Err(io::Error::new(io::ErrorKind::Other, "disk full"))
+            Err(io::Error::other("disk full"))
         }
         fn commit(&mut self) -> io::Result<()> {
             Ok(())

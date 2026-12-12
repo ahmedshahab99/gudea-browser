@@ -874,64 +874,6 @@ fn parse_js_decimal(clean: &str) -> f64 {
     clean.parse::<f64>().unwrap_or(f64::NAN)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn one(src: &str, goal: LexGoal) -> TokenKind<'_> {
-        Tokenizer::new(src).unwrap().next_token(goal).unwrap().kind
-    }
-
-    #[test]
-    fn punctuators_munch_longest() {
-        assert_eq!(
-            one(">>>=", LexGoal::Div),
-            TokenKind::Punctuator(Punct::UshrEq)
-        );
-        assert_eq!(
-            one("...", LexGoal::Div),
-            TokenKind::Punctuator(Punct::Ellipsis)
-        );
-        assert_eq!(
-            one("??=", LexGoal::Div),
-            TokenKind::Punctuator(Punct::QuestionQuestionEq)
-        );
-    }
-
-    #[test]
-    fn keyword_resolution() {
-        assert_eq!(
-            one("return", LexGoal::RegExp),
-            TokenKind::Keyword(Keyword::Return)
-        );
-        assert!(matches!(
-            one("of", LexGoal::RegExp),
-            TokenKind::Identifier(_)
-        ));
-    }
-
-    #[test]
-    fn legacy_octal_value() {
-        match one("0755", LexGoal::RegExp) {
-            TokenKind::Numeric {
-                value: NumericValue::Float(v),
-                ..
-            } => assert_eq!(v, 493.0),
-            other => panic!("{}", other),
-        }
-    }
-
-    #[test]
-    fn state_roundtrip_rewinds() {
-        let mut tz = Tokenizer::new("a + b").unwrap();
-        let st = tz.state();
-        let _ = tz.next_token(LexGoal::RegExp).unwrap();
-        let _ = tz.next_token(LexGoal::Div).unwrap();
-        tz.restore(st);
-        assert!(tz.next_token(LexGoal::RegExp).unwrap().is_ident_named("a"));
-    }
-}
-
 impl<'a> Tokenizer<'a> {
     // ---- template literals ------------------------------------------
 
@@ -1309,5 +1251,63 @@ impl<'a> Tokenizer<'a> {
         self.pending_newline = false;
         self.line_start = false;
         Ok(Token { kind, span, flags })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn one(src: &str, goal: LexGoal) -> TokenKind<'_> {
+        Tokenizer::new(src).unwrap().next_token(goal).unwrap().kind
+    }
+
+    #[test]
+    fn punctuators_munch_longest() {
+        assert_eq!(
+            one(">>>=", LexGoal::Div),
+            TokenKind::Punctuator(Punct::UshrEq)
+        );
+        assert_eq!(
+            one("...", LexGoal::Div),
+            TokenKind::Punctuator(Punct::Ellipsis)
+        );
+        assert_eq!(
+            one("??=", LexGoal::Div),
+            TokenKind::Punctuator(Punct::QuestionQuestionEq)
+        );
+    }
+
+    #[test]
+    fn keyword_resolution() {
+        assert_eq!(
+            one("return", LexGoal::RegExp),
+            TokenKind::Keyword(Keyword::Return)
+        );
+        assert!(matches!(
+            one("of", LexGoal::RegExp),
+            TokenKind::Identifier(_)
+        ));
+    }
+
+    #[test]
+    fn legacy_octal_value() {
+        match one("0755", LexGoal::RegExp) {
+            TokenKind::Numeric {
+                value: NumericValue::Float(v),
+                ..
+            } => assert_eq!(v, 493.0),
+            other => panic!("{}", other),
+        }
+    }
+
+    #[test]
+    fn state_roundtrip_rewinds() {
+        let mut tz = Tokenizer::new("a + b").unwrap();
+        let st = tz.state();
+        let _ = tz.next_token(LexGoal::RegExp).unwrap();
+        let _ = tz.next_token(LexGoal::Div).unwrap();
+        tz.restore(st);
+        assert!(tz.next_token(LexGoal::RegExp).unwrap().is_ident_named("a"));
     }
 }

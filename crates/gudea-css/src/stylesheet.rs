@@ -81,8 +81,9 @@ pub struct Stylesheet {
 pub enum Rule {
     /// A qualified rule: selector prelude + declaration block.
     Qualified(QualifiedRule),
-    /// An at-rule.
-    At(AtRule),
+    /// An at-rule. Boxed: `AtRule` is far larger than `QualifiedRule`, and
+    /// boxing keeps `Rule` small without changing serialization.
+    At(Box<AtRule>),
 }
 
 /// A qualified rule (`selector { declarations and nested rules }`).
@@ -103,8 +104,9 @@ pub struct QualifiedRule {
 pub enum NestedRule {
     /// A nested style rule (e.g. `&:hover { … }` or `.child { … }`).
     Style(QualifiedRule),
-    /// A nested at-rule (e.g. `@media … { … }`, `@layer …;`).
-    At(AtRule),
+    /// A nested at-rule (e.g. `@media … { … }`, `@layer …;`). Boxed for the
+    /// same reason as [`Rule::At`].
+    At(Box<AtRule>),
 }
 
 /// An at-rule (`@name prelude;` or `@name prelude { block }`).

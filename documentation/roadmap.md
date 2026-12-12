@@ -20,10 +20,10 @@ Related documents: [architecture.md](architecture.md),
 | Phase | Name | Status today |
 | --- | --- | --- |
 | 1 | Foundation | **Implemented and tested** |
-| 2 | HTML/DOM | **Partially implemented** (198 HTML tests; 110 files / 414 scenarios / 403 verified / 1 allowlisted / 0 failing / 10 pending) |
+| 2 | HTML/DOM | **Partially implemented** (244 HTML tests; 111 files / 416 scenarios / 415 verified / 1 allowlisted / 0 failing / 0 pending) |
 | 3 | CSS/layout | **Partially implemented** (CSS parse + cascade + media/vars + layers/nesting/containers, block/inline + flexbox + float + grid + table subsets; pagination subset shipped, advanced grid Planned) |
 | 4 | Rendering | **Partially implemented** (software reference back end, opt-in wGPU back end, font stack and image decoding shipped; frame scheduling Planned) |
-| 5 | JavaScript | **Partially implemented** (parser + interpreter + builtins + GC + modules + Promise/microtasks + async/await; JIT and top-level await Planned) |
+| 5 | JavaScript | **Partially implemented** (parser + interpreter + builtins + GC + modules + Promise/microtasks + async/await + top-level await + dynamic `import()`/`import.meta`; JIT Planned) |
 | 6 | Networking | **Partially implemented** (HTTP/1.1, cookies, cache, HTTPS-first, TLS via rustls, DNS facade, WebSocket, HTTP/2 subset; HTTP/3 Planned) |
 | 7 | Browser application | **Partially implemented** (CLI + native window, address bar/tabs, F3 reader, Ctrl+K palette, F12 DevTools, Ctrl+H/B/J panels; mouse targeting Planned) |
 | 8 | Security/privacy | **Partially implemented** (CSP/origin/capability data model and opt-in IPC demo, tracker/element rules enforced in fetch and rendering; OS sandboxing Planned) |
@@ -61,9 +61,9 @@ Deliverables:
   (`p`/`li`/`dt`/`dd`/`option`/`optgroup`/`tr`/`td`/`th`/`thead`/`tbody`/
   `tfoot`, …), comments, doctype, attribute fixups, end-tag recovery —
   **Partially implemented** (documented subset; milestone in progress).
-- Explicitly deferred: adoption agency algorithm, SVG/MathML foreign content,
-  foster parenting, `frameset`, `template`, fragment parsing, incremental
-  parsing — **Planned** (later iterations of this phase).
+- Explicitly deferred: `frameset`, incremental parsing — **Planned** (later
+  iterations of this phase). Adoption agency, SVG/MathML foreign content,
+  foster parenting, fragment parsing and template contents are implemented.
 - DOM growth (live collections, events, mutation observers) — **Planned**.
 
 ## Phase 3 — CSS/layout
@@ -99,8 +99,8 @@ Deliverables:
 
 ## Phase 5 — JavaScript
 **Status: Partially implemented** (parser, interpreter, builtins,
-host-driven GC, modules and `Promise`/microtasks shipped; JIT and top-level
-await remain Planned).
+host-driven GC, modules, `Promise`/microtasks, top-level await, dynamic
+`import()` and `import.meta` shipped; JIT remains Planned).
 
 Deliverables:
 - `gudea-javascript`: tokenizer, parser (ESTree-style AST), interpreter,

@@ -348,7 +348,11 @@ pub fn diff(old: &AxTree, new: &AxTree) -> Vec<AxChange> {
 }
 
 /// Builds one node for the unit tests below and in the action module.
+///
+/// The eight parameters bundle what a node literal needs; an options struct
+/// would obscure these fixed-shape test fixtures.
 #[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn test_node(
     id: u32,
     role: crate::model::AxRole,
@@ -575,8 +579,10 @@ mod tests {
     #[test]
     fn state_change_only_flags_state() {
         let old = positional_tree("Field");
-        let mut disabled = AxState::default();
-        disabled.disabled = true;
+        let disabled = AxState {
+            disabled: true,
+            ..AxState::default()
+        };
         let new = test_tree(
             ax(0),
             vec![

@@ -30,11 +30,12 @@
 //!   unmodeled: borders render as solid fills at the declared width
 //!   regardless of any declared style (**Documented**, never faked).
 //! - Flexbox properties (`display: flex`/`inline-flex`, `flex-direction`,
-//!   `flex-wrap` (`nowrap`/`wrap`), `justify-content`, `align-items`,
-//!   `align-self`, `flex-grow`/`flex-shrink`/`flex-basis`, `row-gap`/
+//!   `flex-wrap` (`nowrap`/`wrap`/`wrap-reverse`), `justify-content`
+//!   (including `space-evenly`), `align-items`,
+//!   `align-self`, `flex-grow`/`flex-shrink`/`flex-basis`, `order`, `row-gap`/
 //!   `column-gap` and the `gap` shorthand) — **Implemented and tested**.
-//!   `wrap-reverse`, `space-evenly` and `baseline` alignment are invalid
-//!   declarations (documented, never faked).
+//!   `baseline` alignment remains an invalid declaration (documented, never
+//!   faked).
 //! - Grid properties (`display: grid`/`inline-grid`, `grid-template-columns`/
 //!   `grid-template-rows`, `grid-column-gap`/`grid-row-gap` aliases, and
 //!   `grid-{column,row}-{start,end}`) — **Implemented and tested**. Values are
@@ -135,12 +136,13 @@ pub enum FlexDirection {
     ColumnReverse,
 }
 
-/// Computed `flex-wrap`. Only `nowrap` and `wrap` are supported; `wrap-reverse`
-/// is **Planned** and is an invalid declaration (never faked).
+/// Computed `flex-wrap`. Only `nowrap`, `wrap` and `wrap-reverse` are
+/// supported (Wave 19 — layout reverses the cross axis for `wrap-reverse`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FlexWrap {
     NoWrap,
     Wrap,
+    WrapReverse,
 }
 
 /// Computed `justify-content` (main-axis distribution).
@@ -151,6 +153,7 @@ pub enum JustifyContent {
     FlexEnd,
     SpaceBetween,
     SpaceAround,
+    SpaceEvenly,
 }
 
 /// Computed `align-items` (cross-axis alignment of flex items).
@@ -198,6 +201,31 @@ pub struct EdgeF32 {
     pub right: f32,
     pub bottom: f32,
     pub left: f32,
+}
+
+impl Default for EdgeSizes {
+    /// All-zero margins/insets (the [`ComputedStyle::default`] values).
+    fn default() -> Self {
+        EdgeSizes {
+            top: SizeValue::Px(0.0),
+            right: SizeValue::Px(0.0),
+            bottom: SizeValue::Px(0.0),
+            left: SizeValue::Px(0.0),
+        }
+    }
+}
+
+impl Default for EdgeF32 {
+    /// All-zero padding/border widths (the [`ComputedStyle::default`]
+    /// values).
+    fn default() -> Self {
+        EdgeF32 {
+            top: 0.0,
+            right: 0.0,
+            bottom: 0.0,
+            left: 0.0,
+        }
+    }
 }
 
 /// CSS `box-sizing`.
@@ -505,6 +533,9 @@ pub struct ComputedStyle {
     pub flex_shrink: f32,
     /// `flex-basis` (initial `auto`); percentages stay in [`SizeValue`].
     pub flex_basis: SizeValue,
+    /// `order` (initial `0`, non-inherited): flex items are laid out in
+    /// ascending order, stable for ties (document order wins).
+    pub order: i32,
     /// `row-gap`: resolved against the content-box height (0 when indefinite).
     pub row_gap: SizeValue,
     /// `column-gap`: resolved against the content-box width.
@@ -593,6 +624,7 @@ impl Default for ComputedStyle {
             flex_grow: 0.0,
             flex_shrink: 1.0,
             flex_basis: SizeValue::Auto,
+            order: 0,
             row_gap: SizeValue::Px(0.0),
             column_gap: SizeValue::Px(0.0),
             grid_template_columns: TrackList::empty(),

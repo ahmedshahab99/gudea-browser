@@ -261,16 +261,18 @@ mod tests {
         doc.append_child(div, text).unwrap();
 
         let mut styles = StyleMap::new();
-        let mut div_style = ComputedStyle::default();
-        div_style.display = DisplayMode::Block;
-        div_style.width = SizeValue::Px(200.0);
-        div_style.background_color = Color {
-            r: 255,
-            g: 0,
-            b: 0,
-            a: 255,
+        let div_style = ComputedStyle {
+            display: DisplayMode::Block,
+            width: SizeValue::Px(200.0),
+            background_color: Color {
+                r: 255,
+                g: 0,
+                b: 0,
+                a: 255,
+            },
+            overflow_x: OverflowMode::Hidden,
+            ..ComputedStyle::default()
         };
-        div_style.overflow_x = OverflowMode::Hidden;
         styles.insert(div, div_style);
 
         let layout = layout_document(
@@ -360,8 +362,10 @@ mod tests {
     #[test]
     fn depth_limit_cuts_descendants() {
         let (_doc, layout, _, _) = sample_layout();
-        let mut opts = LayoutInspectOptions::default();
-        opts.max_depth = 0;
+        let opts = LayoutInspectOptions {
+            max_depth: 0,
+            ..LayoutInspectOptions::default()
+        };
         let view = inspect_layout(&layout, &opts);
         assert_eq!(view.root.kind, "Block");
         assert!(view.root.children.is_empty());
@@ -373,8 +377,10 @@ mod tests {
     #[test]
     fn node_budget_bounds_visited_boxes() {
         let (_doc, layout, _, _) = sample_layout();
-        let mut opts = LayoutInspectOptions::default();
-        opts.max_nodes = 2;
+        let opts = LayoutInspectOptions {
+            max_nodes: 2,
+            ..LayoutInspectOptions::default()
+        };
         let view = inspect_layout(&layout, &opts);
         assert_eq!(view.visited_boxes, 2);
         assert!(view.truncated);
@@ -383,8 +389,10 @@ mod tests {
     #[test]
     fn child_limit_marks_truncation() {
         let (_doc, layout, _, _) = sample_layout();
-        let mut opts = LayoutInspectOptions::default();
-        opts.max_children = 0;
+        let opts = LayoutInspectOptions {
+            max_children: 0,
+            ..LayoutInspectOptions::default()
+        };
         let view = inspect_layout(&layout, &opts);
         assert!(view.root.children_truncated);
         assert!(view.root.children.is_empty());

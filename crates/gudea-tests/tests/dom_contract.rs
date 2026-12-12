@@ -13,7 +13,7 @@ fn element_children(doc: &Document, parent: NodeId) -> Vec<NodeId> {
     doc.children(parent)
         .iter()
         .copied()
-        .filter(|&id| doc.data(id).map_or(false, NodeData::is_element))
+        .filter(|&id| doc.data(id).is_some_and(NodeData::is_element))
         .collect()
 }
 
@@ -157,6 +157,7 @@ fn walk_of_parsed_tree_is_preorder_and_starts_at_root() {
             Some(NodeData::Document) => "#document".to_string(),
             Some(NodeData::Comment(c)) => format!("comment({c})"),
             Some(NodeData::Doctype { name, .. }) => format!("doctype({name})"),
+            Some(NodeData::DocumentFragment) => "#fragment".to_string(),
             None => panic!("walk yielded an unknown node"),
         })
         .collect();

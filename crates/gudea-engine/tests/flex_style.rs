@@ -86,17 +86,18 @@ fn flex_direction_values() {
 }
 
 #[test]
-fn flex_wrap_values_and_unsupported_wrap_reverse() {
+fn flex_wrap_values() {
     assert_eq!(compute("#x { flex-wrap: wrap }").flex_wrap, FlexWrap::Wrap);
     assert_eq!(
         compute("#x { flex-wrap: nowrap }").flex_wrap,
         FlexWrap::NoWrap
     );
     assert_eq!(compute("#x { color: red }").flex_wrap, FlexWrap::NoWrap);
-    // Explicitly unsupported (documented, never faked).
+    // `wrap-reverse` is modeled end-to-end (layout mirrors the cross axis);
+    // see the geometry tests in `gudea-layout`.
     assert_eq!(
         compute("#x { flex-wrap: wrap-reverse }").flex_wrap,
-        FlexWrap::NoWrap
+        FlexWrap::WrapReverse
     );
 }
 
@@ -128,8 +129,7 @@ fn justify_content_values() {
     );
     assert_eq!(
         compute("#x { justify-content: space-evenly }").justify_content,
-        JustifyContent::FlexStart,
-        "space-evenly is not modeled"
+        JustifyContent::SpaceEvenly
     );
 }
 

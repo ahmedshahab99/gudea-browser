@@ -601,7 +601,6 @@ fn validation_violations_have_deterministic_order() {
         min: Some("10".to_string()),
         max: Some("20".to_string()),
         maxlength: Some(1),
-        ..Default::default()
     };
     assert_eq!(
         constraints.validate(""),

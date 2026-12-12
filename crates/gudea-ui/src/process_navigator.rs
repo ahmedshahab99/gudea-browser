@@ -911,7 +911,7 @@ mod tests {
         let other = site("https://example.org");
         nav.register_attestation(
             ProcessCapabilityAttestation::new(other.process_key().clone())
-                .grant(&other.origin_tuple().unwrap(), &[RENDER_OPERATION]),
+                .grant(other.origin_tuple().unwrap(), &[RENDER_OPERATION]),
         );
         let result = nav.navigate("https://example.com", HTML);
         assert!(matches!(

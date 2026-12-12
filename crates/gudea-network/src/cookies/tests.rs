@@ -55,9 +55,21 @@ fn attribute_error_handling_per_rfc_6265() {
     assert_eq!(parse_set_cookie("a=b; Domain=").unwrap().domain, None);
     // Path not rooted at '/' is ignored
     assert_eq!(parse_set_cookie("a=b; Path=sub").unwrap().path, None);
-    // unknown attributes and unknown SameSite values are ignored
+    // unknown attributes are ignored; an unknown SameSite value is treated
+    // as Lax (documented), which enforces identically to an absent one
     let sc = parse_set_cookie("a=b; Foo=bar; SameSite=weird").unwrap();
-    assert_eq!(sc.same_site, None);
+    assert_eq!(sc.same_site, Some(SameSite::Lax));
+    assert_eq!(sc.effective_same_site(), SameSite::Lax);
+    assert_eq!(
+        parse_set_cookie("a=b").unwrap().same_site,
+        None,
+        "absent SameSite is stored as None"
+    );
+    assert_eq!(
+        parse_set_cookie("a=b").unwrap().effective_same_site(),
+        SameSite::Lax,
+        "absent SameSite enforces as Lax"
+    );
     assert_eq!(
         parse_set_cookie("a=b; SameSite=Strict").unwrap().same_site,
         Some(SameSite::Strict)
@@ -432,4 +444,236 @@ fn replacement_updates_value_and_replaces_in_place() {
     );
     assert_eq!(jar.len(), 1);
     assert_eq!(jar.iter().next().unwrap().value, "two");
+}
+
+// ---------------------------------------------------------------------------
+// SameSite parsing and enforcement (RFC 6265bis subset)
+// ---------------------------------------------------------------------------
+
+fn ctx(cross_site: bool, top_level: bool, method_is_get: bool) -> SameSiteContext {
+    SameSiteContext {
+        cross_site,
+        top_level,
+        method_is_get,
+    }
+}
+
+/// A jar holding one cookie of each SameSite flavour on `example.com`.
+/// Insertion order is strict, lax, none, plain (absent), weird (invalid).
+fn same_site_jar() -> CookieJar {
+    let mut jar = CookieJar::new();
+    let now = t(1_000);
+    for set_cookie in [
+        "strict=1; Path=/; SameSite=Strict",
+        "lax=2; Path=/; SameSite=Lax",
+        "none=3; Path=/; Secure; SameSite=None",
+        "plain=4; Path=/",
+        "weird=5; Path=/; SameSite=weird",
+    ] {
+        jar.store_set_cookie("example.com", "/", true, set_cookie, now)
+            .unwrap();
+    }
+    jar
+}
+
+/// Names sent to `example.com/` (over HTTPS, so the `Secure` `none`
+/// cookie is sendable) under `context`, as a set.
+fn sent_names(jar: &CookieJar, context: SameSiteContext) -> Vec<&'static str> {
+    jar.cookie_header_in_context(true, "example.com", "/", t(1_000), context)
+        .unwrap_or_default()
+        .split(';')
+        .filter_map(|pair| match pair.trim().split_once('=') {
+            Some(("strict", _)) => Some("strict"),
+            Some(("lax", _)) => Some("lax"),
+            Some(("none", _)) => Some("none"),
+            Some(("plain", _)) => Some("plain"),
+            Some(("weird", _)) => Some("weird"),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn same_site_attribute_parses_case_insensitively() {
+    for (raw, expected) in [
+        ("Strict", SameSite::Strict),
+        ("strict", SameSite::Strict),
+        ("STRICT", SameSite::Strict),
+        ("Lax", SameSite::Lax),
+        ("lax", SameSite::Lax),
+        ("LAX", SameSite::Lax),
+        ("None", SameSite::None),
+        ("none", SameSite::None),
+        ("NONE", SameSite::None),
+    ] {
+        let sc = parse_set_cookie(&format!("a=b; SameSite={raw}")).unwrap();
+        assert_eq!(sc.same_site, Some(expected), "SameSite={raw}");
+        assert_eq!(sc.effective_same_site(), expected, "SameSite={raw}");
+    }
+    // Invalid values (including empty and bare) are treated as Lax.
+    for raw in ["weird", "", "Strictly", "0", "no"] {
+        let sc = parse_set_cookie(&format!("a=b; SameSite={raw}")).unwrap();
+        assert_eq!(sc.same_site, Some(SameSite::Lax), "SameSite={raw:?}");
+    }
+    assert_eq!(
+        parse_set_cookie("a=b; SameSite").unwrap().same_site,
+        Some(SameSite::Lax)
+    );
+    // Stored cookies report the same effective value.
+    let jar = same_site_jar();
+    let effective = |name: &str| {
+        jar.iter()
+            .find(|c| c.name == name)
+            .unwrap()
+            .effective_same_site()
+    };
+    assert_eq!(effective("strict"), SameSite::Strict);
+    assert_eq!(effective("lax"), SameSite::Lax);
+    assert_eq!(effective("none"), SameSite::None);
+    assert_eq!(effective("plain"), SameSite::Lax);
+    assert_eq!(effective("weird"), SameSite::Lax);
+}
+
+#[test]
+fn same_site_none_without_secure_is_rejected() {
+    let mut jar = CookieJar::new();
+    let now = t(1_000);
+    // Without Secure, over a secure context and over http alike.
+    for secure_context in [true, false] {
+        assert_eq!(
+            jar.store_set_cookie(
+                "example.com",
+                "/",
+                secure_context,
+                "a=1; SameSite=None",
+                now
+            )
+            .unwrap_err(),
+            CookieError::SameSiteNoneWithoutSecure
+        );
+        assert_eq!(
+            jar.store_set_cookie(
+                "example.com",
+                "/",
+                secure_context,
+                "a=1; samesite=none",
+                now
+            )
+            .unwrap_err(),
+            CookieError::SameSiteNoneWithoutSecure
+        );
+    }
+    assert!(jar.is_empty());
+    // With Secure it is stored (and only sent over secure requests).
+    assert_eq!(
+        jar.store_set_cookie("example.com", "/", true, "a=1; Secure; SameSite=None", now)
+            .unwrap(),
+        StoreOutcome::Stored
+    );
+    // A rejected replacement leaves the existing cookie untouched.
+    assert_eq!(
+        jar.store_set_cookie("example.com", "/", true, "a=2; SameSite=None", now)
+            .unwrap_err(),
+        CookieError::SameSiteNoneWithoutSecure
+    );
+    assert_eq!(jar.len(), 1);
+    assert_eq!(jar.iter().next().unwrap().value, "1");
+}
+
+#[test]
+fn same_site_context_allows_same_site_requests_for_every_flavour() {
+    let jar = same_site_jar();
+    // Same-site requests always send, even subresource POSTs.
+    for context in [
+        ctx(false, true, true),
+        ctx(false, true, false),
+        ctx(false, false, true),
+        ctx(false, false, false),
+        SameSiteContext::same_site(),
+        SameSiteContext::default(),
+    ] {
+        assert_eq!(
+            sent_names(&jar, context),
+            vec!["strict", "lax", "none", "plain", "weird"],
+            "context {context:?}"
+        );
+    }
+}
+
+#[test]
+fn same_site_strict_is_never_sent_cross_site() {
+    let jar = same_site_jar();
+    for context in [
+        ctx(true, true, true),
+        ctx(true, true, false),
+        ctx(true, false, true),
+        ctx(true, false, false),
+    ] {
+        assert!(
+            !sent_names(&jar, context).contains(&"strict"),
+            "context {context:?}"
+        );
+    }
+}
+
+#[test]
+fn same_site_lax_and_default_are_sent_only_for_cross_site_top_level_get() {
+    let jar = same_site_jar();
+    // Cross-site top-level GET navigation: Lax, absent (default Lax) and
+    // invalid (treated as Lax) all send; Strict does not.
+    assert_eq!(
+        sent_names(&jar, ctx(true, true, true)),
+        vec!["lax", "none", "plain", "weird"]
+    );
+    // Cross-site top-level POST: Lax flavours do not send.
+    assert_eq!(sent_names(&jar, ctx(true, true, false)), vec!["none"]);
+    // Cross-site subresource GET / POST: Lax flavours do not send.
+    assert_eq!(sent_names(&jar, ctx(true, false, true)), vec!["none"]);
+    assert_eq!(sent_names(&jar, ctx(true, false, false)), vec!["none"]);
+}
+
+#[test]
+fn same_site_none_is_sent_in_every_context_subject_to_secure() {
+    let jar = same_site_jar();
+    for context in [
+        ctx(true, true, true),
+        ctx(true, true, false),
+        ctx(true, false, true),
+        ctx(true, false, false),
+        ctx(false, false, false),
+    ] {
+        assert!(
+            sent_names(&jar, context).contains(&"none"),
+            "context {context:?}"
+        );
+    }
+    // The Secure rule still applies to SameSite=None over http.
+    let over_http = jar
+        .cookie_header_in_context(false, "example.com", "/", t(1_000), ctx(true, true, true))
+        .unwrap_or_default();
+    assert!(!over_http.contains("none=3"));
+    assert!(over_http.contains("lax=2"));
+}
+
+#[test]
+fn legacy_cookie_header_delegates_with_a_same_site_context() {
+    let jar = same_site_jar();
+    // No initiator context: everything that matches domain/path/Secure/
+    // expiry is sent, exactly as before SameSite enforcement.
+    assert_eq!(
+        jar.cookie_header(true, "example.com", "/", t(1_000))
+            .unwrap(),
+        "strict=1; lax=2; none=3; plain=4; weird=5"
+    );
+    assert_eq!(
+        jar.cookies_for_request(true, "example.com", "/", t(1_000))
+            .len(),
+        5
+    );
+    // ... and over http the only exclusion is the Secure cookie.
+    assert_eq!(
+        jar.cookie_header(false, "example.com", "/", t(1_000))
+            .unwrap(),
+        "strict=1; lax=2; plain=4; weird=5"
+    );
 }

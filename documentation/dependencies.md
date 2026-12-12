@@ -102,8 +102,10 @@ supplies only root-CA data to rustls, not code.
 
 TLS is **never hand-rolled**. The connection layer still uses `std::net`
 plus rustls' `ClientConnection` over `TcpStream`; certificate validation is
-delegated to rustls/webpki. No claim is made about HSTS, revocation,
-certificate pinning, or proxy support — all remain Planned.
+delegated to rustls/webpki. HSTS is implemented and tested as a subset
+(`gudea-network/src/hsts.rs`, `FetchSession`-wired; no preload/PSL/
+persistence); no claim is made about revocation, certificate pinning, or
+proxy support — those remain Planned.
 
 Audit result for this milestone: `cargo audit` — 0 vulnerabilities, 3
 allowed *unmaintained* warnings; `cargo deny check` — **advisories ok, bans

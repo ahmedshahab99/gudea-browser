@@ -31,7 +31,7 @@ fn element_children(doc: &Document, parent: NodeId) -> Vec<NodeId> {
     doc.children(parent)
         .iter()
         .copied()
-        .filter(|&id| doc.data(id).map_or(false, NodeData::is_element))
+        .filter(|&id| doc.data(id).is_some_and(NodeData::is_element))
         .collect()
 }
 
@@ -55,7 +55,8 @@ fn digest(doc: &Document) -> String {
             Some(NodeData::Text(text)) => out.push_str(&format!("T({text})")),
             Some(NodeData::Comment(data)) => out.push_str(&format!("C({data})")),
             Some(NodeData::Doctype { name, .. }) => out.push_str(&format!("D({name})")),
-            Some(NodeData::Document) => out.push_str("R"),
+            Some(NodeData::Document) => out.push('R'),
+            Some(NodeData::DocumentFragment) => out.push('F'),
             None => out.push('?'),
         }
     }

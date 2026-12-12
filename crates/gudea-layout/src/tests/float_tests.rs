@@ -471,10 +471,12 @@ fn inline_block_wraps_beside_float() {
     st.insert(r, block_style());
     st.insert(p, para());
     st.insert(f, float_block(Float::Left, 40.0, 50.0));
-    let mut ibs = ComputedStyle::default();
-    ibs.display = DisplayMode::InlineBlock;
-    ibs.width = SizeValue::Px(30.0);
-    ibs.height = SizeValue::Px(20.0);
+    let ibs = ComputedStyle {
+        display: DisplayMode::InlineBlock,
+        width: SizeValue::Px(30.0),
+        height: SizeValue::Px(20.0),
+        ..ComputedStyle::default()
+    };
     st.insert(ib, ibs);
 
     let res = run(&doc, r, &st, 100.0);

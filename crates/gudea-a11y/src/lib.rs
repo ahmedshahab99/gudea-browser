@@ -46,12 +46,17 @@
 mod action;
 mod build;
 mod diff;
+mod dispatch;
 mod model;
 mod query;
 
 pub use action::{apply, apply_action, AxAction, AxActionError, AxActionOutcome};
 pub use build::build_tree;
 pub use diff::{diff, AxChange, AxKey, AxUpdateFlags};
+pub use dispatch::{
+    control_value, dispatch, dispatch_simple, AxDispatch, AxDispatchError, AxDispatchOutcome,
+    AxFocusState,
+};
 pub use gudea_dom::NodeId;
 pub use gudea_layout::Rect;
 pub use model::{AxNode, AxNodeId, AxRole, AxState, AxTree};

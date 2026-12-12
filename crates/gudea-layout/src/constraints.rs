@@ -15,14 +15,17 @@
 //! the documented percentage-height rule elsewhere in this crate.
 //!
 //! Grid track lists follow the same pattern for `minmax()`: the engine's
-//! `TrackBreadth` (owned by `gudea-css`, re-exported by `gudea-engine`) has
-//! no `MinMax` variant yet and its parser rejects `minmax()`, so layout
-//! models the extended track model here ([`LayoutTrackBreadth`]) and a grid
-//! container's [`LayoutExtras::grid_template_columns`] /
-//! [`LayoutExtras::grid_template_rows`] override, when `Some`, replaces the
-//! computed-style list during grid sizing. When the engine gains a `MinMax`
-//! variant, the `From<TrackBreadth>` conversion below is the single point to
-//! extend, after which callers can stop supplying the override.
+//! `TrackBreadth` (owned by `gudea-css`, re-exported by `gudea-engine`) now
+//! carries a `MinMax { min: TrackBound, max: TrackBound }` variant parsed
+//! from authored CSS, and layout mirrors it here
+//! ([`LayoutTrackBreadth`]) via the `From<TrackBreadth>` conversion below
+//! (each `TrackBound` maps to the matching plain `TrackBreadth`, which is
+//! layout's bound representation). Authored `minmax()` therefore reaches
+//! sizing through the computed style; a grid container's
+//! [`LayoutExtras::grid_template_columns`] /
+//! [`LayoutExtras::grid_template_rows`] override, when `Some`, still
+//! replaces the computed-style list during grid sizing for programmatically
+//! built lists.
 //!
 //! # `box-sizing` interaction
 //!
@@ -77,8 +80,9 @@ impl LayoutConstraints {
 /// `justify-content`) and no `baseline`. `Stretch` is the CSS initial value;
 /// [`LayoutExtras::default`] deliberately selects `FlexStart` instead so that
 /// callers that never supplied `align-content` keep their legacy packing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AlignContent {
+    #[default]
     Stretch,
     FlexStart,
     Center,
@@ -87,31 +91,20 @@ pub enum AlignContent {
     SpaceAround,
 }
 
-impl Default for AlignContent {
-    fn default() -> Self {
-        AlignContent::Stretch
-    }
-}
-
 /// Main-axis distribution including the layout-only `SpaceEvenly` value.
 ///
 /// The engine's frozen [`gudea_engine::style::JustifyContent`] enum deliberately
 /// omits `space-evenly`; this type extends it purely inside layout. Every
 /// engine variant converts losslessly via [`From`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LayoutJustifyContent {
+    #[default]
     FlexStart,
     Center,
     FlexEnd,
     SpaceBetween,
     SpaceAround,
     SpaceEvenly,
-}
-
-impl Default for LayoutJustifyContent {
-    fn default() -> Self {
-        LayoutJustifyContent::FlexStart
-    }
 }
 
 impl From<gudea_engine::style::JustifyContent> for LayoutJustifyContent {
@@ -123,6 +116,7 @@ impl From<gudea_engine::style::JustifyContent> for LayoutJustifyContent {
             J::FlexEnd => LayoutJustifyContent::FlexEnd,
             J::SpaceBetween => LayoutJustifyContent::SpaceBetween,
             J::SpaceAround => LayoutJustifyContent::SpaceAround,
+            J::SpaceEvenly => LayoutJustifyContent::SpaceEvenly,
         }
     }
 }
@@ -136,10 +130,10 @@ pub const MAX_LAYOUT_TRACKS: usize = 16;
 
 /// One grid track breadth in the layout-owned track model.
 ///
-/// This mirrors the engine's [`TrackBreadth`] and adds the `MinMax` variant
-/// the engine model cannot yet express. `minmax()` *sizing* semantics (fixed
-/// max, flexible max, bound resolution and documented simplifications) live
-/// in the `grid` module's sizing passes; this type is only the model.
+/// This mirrors the engine's [`TrackBreadth`], including its `MinMax`
+/// variant. `minmax()` *sizing* semantics (fixed max, flexible max, bound
+/// resolution and documented simplifications) live in the `grid` module's
+/// sizing passes; this type is only the model.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum LayoutTrackBreadth {
     /// An absolute `px` length (non-negative when produced by a parser).
@@ -152,8 +146,12 @@ pub enum LayoutTrackBreadth {
     /// Content-sized track (implicit tracks synthesized by layout).
     Auto,
     /// `minmax(min, max)`. Both bounds use the existing engine
-    /// representation, so a bound is `Px`/`Percent`/`Fr`/`Auto` and nested
-    /// `minmax()` is not representable.
+    /// representation (`TrackBreadth`), so a bound produced by conversion
+    /// from authored CSS is `Px`/`Percent`/`Fr`/`Auto` (the engine's
+    /// `TrackBound` maps to the matching plain variant). Nested `minmax()`
+    /// is not produced by the parser or the conversion, though the type
+    /// allows a caller to construct it by hand; the sizing passes tolerate
+    /// such a bound as a non-fixed/content bound.
     MinMax {
         /// The minimum breadth constraint.
         min: TrackBreadth,
@@ -176,6 +174,12 @@ impl From<TrackBreadth> for LayoutTrackBreadth {
             TrackBreadth::Percent(v) => LayoutTrackBreadth::Percent(v),
             TrackBreadth::Fr(v) => LayoutTrackBreadth::Fr(v),
             TrackBreadth::Auto => LayoutTrackBreadth::Auto,
+            // Each engine `TrackBound` maps to its matching plain breadth,
+            // which is layout's bound representation for `MinMax`.
+            TrackBreadth::MinMax { min, max } => LayoutTrackBreadth::MinMax {
+                min: TrackBreadth::from(min),
+                max: TrackBreadth::from(max),
+            },
         }
     }
 }
@@ -242,8 +246,9 @@ impl Default for LayoutTrackList {
 
 impl From<TrackList> for LayoutTrackList {
     /// Converts a computed-style track list. Always succeeds: the engine list
-    /// is itself capped at the same capacity. This is the conversion point
-    /// to extend if the engine's `TrackBreadth` gains a `MinMax` variant.
+    /// is itself capped at the same capacity. Engine `MinMax` breadths
+    /// convert through `LayoutTrackBreadth::from` (bounds via
+    /// `TrackBreadth::from(TrackBound)`).
     fn from(list: TrackList) -> Self {
         let mut out = Self::empty();
         for &b in list.as_slice() {
@@ -270,11 +275,12 @@ pub struct LayoutExtras {
     /// When set, overrides the container's `justify-content`, allowing the
     /// layout-only `space-evenly` value. `None` falls back to the engine enum.
     pub justify_content: Option<LayoutJustifyContent>,
-    /// Layout-owned `grid-template-columns` override (the only current way
-    /// to supply `minmax()` tracks, which the engine model cannot express).
-    /// When `Some`, it replaces the computed-style column list during grid
-    /// sizing; an empty list behaves like CSS `none` (no declared tracks).
-    /// `None` falls back to the computed style. Only read on grid containers.
+    /// Layout-owned `grid-template-columns` override for programmatically
+    /// built track lists (authored `minmax()` normally arrives via the
+    /// computed style). When `Some`, it replaces the computed-style column
+    /// list during grid sizing; an empty list behaves like CSS `none` (no
+    /// declared tracks). `None` falls back to the computed style. Only read
+    /// on grid containers.
     pub grid_template_columns: Option<LayoutTrackList>,
     /// Row-axis counterpart of [`LayoutExtras::grid_template_columns`].
     pub grid_template_rows: Option<LayoutTrackList>,
@@ -312,10 +318,10 @@ fn resolve_bound(
     let raw = match v {
         SizeValue::Auto => return None,
         SizeValue::Px(px) => px,
-        SizeValue::Percent(p) => match basis {
-            Some(b) => p * b / 100.0,
-            None => return None,
-        },
+        SizeValue::Percent(p) => {
+            let b = basis?;
+            p * b / 100.0
+        }
     };
     Some(match sizing {
         BoxSizing::ContentBox => raw.max(0.0),
@@ -506,6 +512,38 @@ mod tests {
             LayoutTrackBreadth::MinMax {
                 min: TrackBreadth::Px(10.0),
                 max: TrackBreadth::Fr(1.0),
+            }
+        );
+        // An engine `MinMax` (as parsed from authored CSS) converts with its
+        // `TrackBound`s mapped to the matching plain layout bounds.
+        use gudea_engine::TrackBound;
+        let engine_mm = TrackList::from_slice(&[
+            TrackBreadth::MinMax {
+                min: TrackBound::Px(100.0),
+                max: TrackBound::Fr(1.0),
+            },
+            TrackBreadth::Px(200.0),
+        ])
+        .expect("engine minmax list within capacity");
+        let layout_mm = LayoutTrackList::from(engine_mm);
+        assert_eq!(
+            layout_mm.as_slice(),
+            &[
+                LayoutTrackBreadth::MinMax {
+                    min: TrackBreadth::Px(100.0),
+                    max: TrackBreadth::Fr(1.0),
+                },
+                LayoutTrackBreadth::Px(200.0),
+            ]
+        );
+        assert_eq!(
+            LayoutTrackBreadth::from(TrackBreadth::MinMax {
+                min: TrackBound::Percent(10.0),
+                max: TrackBound::Auto,
+            }),
+            LayoutTrackBreadth::MinMax {
+                min: TrackBreadth::Percent(10.0),
+                max: TrackBreadth::Auto,
             }
         );
         assert_eq!(LayoutTrackList::default(), LayoutTrackList::empty());

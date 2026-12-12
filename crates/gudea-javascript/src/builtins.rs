@@ -183,8 +183,8 @@ fn own_keys(v: &Value) -> Vec<String> {
     match v {
         Value::Object(o) => {
             let b = o.borrow();
-            for i in 0..b.elements.len() {
-                if b.elements[i].is_some() {
+            for (i, element) in b.elements.iter().enumerate() {
+                if element.is_some() {
                     out.push(i.to_string());
                 }
             }
@@ -227,10 +227,10 @@ pub(crate) fn lookup_array_method(key: &str, source: &str) -> Option<Value> {
         "filter" => native("filter", move |this, args| array_filter(this, args, &src)),
         "reduce" => native("reduce", move |this, args| array_reduce(this, args, &src)),
         "forEach" => native("forEach", move |this, args| array_foreach(this, args, &src)),
-        "push" => native("push", move |this, args| array_push(this, args)),
+        "push" => native("push", array_push),
         "pop" => native("pop", move |this, _args| array_pop(this)),
-        "join" => native("join", move |this, args| array_join(this, args)),
-        "slice" => native("slice", move |this, args| array_slice(this, args)),
+        "join" => native("join", array_join),
+        "slice" => native("slice", array_slice),
         "indexOf" => native("indexOf", move |this, args| {
             array_index_of(this, args, false)
         }),
@@ -463,13 +463,13 @@ fn array_index_of(this: Option<Value>, args: &[Value], is_includes: bool) -> Nat
 /// Look up a string instance method by name, returning a fresh native callable.
 pub(crate) fn lookup_string_method(key: &str, _source: &str) -> Option<Value> {
     let f = match key {
-        "charAt" => native("charAt", move |this, args| string_char_at(this, args)),
-        "indexOf" => native("indexOf", move |this, args| string_index_of(this, args)),
+        "charAt" => native("charAt", string_char_at),
+        "indexOf" => native("indexOf", string_index_of),
         "slice" => native("slice", move |this, args| string_slice(this, args, false)),
         "substring" => native("substring", move |this, args| {
             string_slice(this, args, true)
         }),
-        "split" => native("split", move |this, args| string_split(this, args)),
+        "split" => native("split", string_split),
         "toUpperCase" => native("toUpperCase", move |this, _| {
             Ok(Value::str(this_string(this, "toUpperCase")?.to_uppercase()))
         }),
@@ -479,10 +479,10 @@ pub(crate) fn lookup_string_method(key: &str, _source: &str) -> Option<Value> {
         "trim" => native("trim", move |this, _| {
             Ok(Value::str(this_string(this, "trim")?.trim().to_string()))
         }),
-        "repeat" => native("repeat", move |this, args| string_repeat(this, args)),
-        "match" => native("match", move |this, args| string_match(this, args)),
-        "search" => native("search", move |this, args| string_search(this, args)),
-        "replace" => native("replace", move |this, args| string_replace(this, args)),
+        "repeat" => native("repeat", string_repeat),
+        "match" => native("match", string_match),
+        "search" => native("search", string_search),
+        "replace" => native("replace", string_replace),
         _ => return None,
     };
     Some(f)
@@ -746,11 +746,7 @@ fn string_replace(this: Option<Value>, args: &[Value]) -> NativeResult {
     let chars: Vec<char> = s.chars().collect();
     let mut out = String::new();
     let mut last_end = 0usize;
-    loop {
-        let m = match re.exec(&s) {
-            Some(m) => m,
-            None => break,
-        };
+    while let Some(m) = re.exec(&s) {
         if m.start < last_end {
             break;
         }
@@ -1384,7 +1380,7 @@ pub(crate) fn install(global: &EnvRef, source: &str) {
     // ---- Array constructor + isArray ------------------------------------
     let array_fn = native("Array", |_this, args| {
         Ok(make_array(
-            args.get(0).map_or(&[][..], |s| std::slice::from_ref(s)),
+            args.first().map_or(&[][..], |s| std::slice::from_ref(s)),
         ))
     });
     set_prop(

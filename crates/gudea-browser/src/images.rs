@@ -109,7 +109,7 @@ fn emit_quantum(q: &[u8], out: &mut Vec<u8>) -> Result<(), Base64Error> {
     }
     let a = val(q[0])?;
     match data_len {
-        1 => out.push((a << 2) | (0 >> 4)),
+        1 => out.push(a << 2),
         2 => {
             let b = val(q[1])?;
             out.push((a << 2) | (b >> 4));

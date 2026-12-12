@@ -2,3 +2,8 @@
 **/*.rs.bk
 *.pdb
 Cargo.lock.orig
+
+# Scratch / test output — keep the workspace root clean; route logs and
+# summaries under target/ (see .cargo/config.toml and .vscode/tasks.json).
+*.log
+*-summary.txt

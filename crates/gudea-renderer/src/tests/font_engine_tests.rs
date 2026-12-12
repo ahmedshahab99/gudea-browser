@@ -117,7 +117,9 @@ fn system_font_text_has_grayscale_coverage_and_respects_clip() {
     let canvas = r.into_canvas();
     let alphas: Vec<u8> = canvas
         .pixels()
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|p| p[3])
         .filter(|&a| a > 0)
         .collect();

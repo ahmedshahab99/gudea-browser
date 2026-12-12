@@ -463,7 +463,7 @@ fn gpu_translate_glyph_atlas_is_bounded() {
     for id in 0..200u32 {
         atlas.insert((1, 1024, id), &big);
     }
-    assert!(atlas.len() > 0);
+    assert!(!atlas.is_empty());
     assert!(atlas.overflow() > 0, "bounded atlas must report overflow");
     assert!(atlas.len() <= (GLYPH_ATLAS_WIDTH / 61 * GLYPH_ATLAS_HEIGHT / 61) as usize);
 }
@@ -1096,8 +1096,19 @@ fn gpu_render_group_composite_keeps_clip_at_pop() {
         DisplayCommand::PopClip,
     ]);
     let px = surface.render(&list, 8, 8);
-    assert_eq!(px[(0 * 8 + 0) * 4 + 3], 0, "left half was clipped at pop");
-    assert_eq!(px[(0 * 8 + 6) * 4], 255, "right half shows group content");
+    // Pixel (x, y) in an 8-wide RGBA buffer: index `(y * 8 + x) * 4 + ch`.
+    let (top, left) = (0usize, 0usize);
+    let right = 6usize;
+    assert_eq!(
+        px[(top * 8 + left) * 4 + 3],
+        0,
+        "left half was clipped at pop"
+    );
+    assert_eq!(
+        px[(top * 8 + right) * 4],
+        255,
+        "right half shows group content"
+    );
 }
 
 #[test]
@@ -1130,7 +1141,7 @@ fn gpu_render_image_is_textured_quad() {
         filter: ImageFilter::Nearest,
     }]);
     let px = surface.render(&list, 4, 4);
-    for chunk in px.chunks_exact(4) {
+    for chunk in px.as_chunks::<4>().0 {
         assert_eq!(chunk, &[10, 20, 30, 255]);
     }
 }
@@ -1316,11 +1327,11 @@ fn gpu_render_text_uses_glyph_atlas_texture() {
     }]);
     let px = surface.render(&list, 200, 80);
     assert!(
-        px.chunks_exact(4).any(|p| p[3] > 0),
+        px.as_chunks::<4>().0.iter().any(|p| p[3] > 0),
         "CPU coverage masks uploaded to the atlas must draw text pixels"
     );
     assert!(
-        px.chunks_exact(4).any(|p| p[3] > 0 && p[3] < 255),
+        px.as_chunks::<4>().0.iter().any(|p| p[3] > 0 && p[3] < 255),
         "coverage masks must produce grayscale antialiasing"
     );
 }

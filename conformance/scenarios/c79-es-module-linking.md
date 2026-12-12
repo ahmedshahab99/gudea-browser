@@ -71,9 +71,15 @@ Oracle: a re-exported `let` is read through a live binding, so a write performed
 by another module's body during evaluation is observed by the namespace reader.
 Status: Design complete — machine verified against gudea-javascript
 
-### dynamic-import-non-goal
-Verification: pending dynamic import, top-level await and `import.meta` evaluation are documented non-goals of the current module runtime, so there is no real API to call.
-Oracle: an end-to-end dynamic `import()` / `import.meta` evaluation decision table
-will be added when the module runtime implements those features. No expectation
-is recorded here and this section is never counted as verified.
-Status: Pending — engine API not landed
+### dynamic-import-and-import-meta
+Expected result table:
+```text
+# name :: mode :: input :: expected
+dynamic-import :: module-link :: main|main=let ready = 0; import('./lazy.js').then(function(m) { ready = m.x; }); export function read() { return ready; }~./lazy.js=export const x = 42;|read :: count=2|order=main,./lazy.js|cycles=none|eval=ok|ns=read|read=[Function: read]
+import-meta-url :: module-link :: main|main=import { u } from './dep.js'; export const mine = import.meta.url; export const dep = u;~./dep.js=export const u = import.meta.url;|mine,dep :: count=2|order=./dep.js,main|cycles=none|eval=ok|ns=dep,mine|mine="main"|dep="./dep.js"
+```
+Oracle: dynamic `import()` loads through the same registry static imports use
+and settles its promise on the host-pumped microtask queue; `import.meta` is a
+per-module object whose `url` is the module's specifier verbatim (V1 has no
+URL resolution layer), bound to the *defining* module via its environment.
+Status: Design complete — machine verified against gudea-javascript

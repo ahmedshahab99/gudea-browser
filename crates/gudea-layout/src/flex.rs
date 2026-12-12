@@ -1,6 +1,6 @@
 //! CSS Flexbox layout for the documented subset.
 //!
-//! Supported: `flex-direction` (four values), `flex-wrap: nowrap|wrap`,
+//! Supported: `flex-direction` (four values), `flex-wrap: nowrap|wrap|wrap-reverse`,
 //! `justify-content` (`flex-start`, `center`, `flex-end`, `space-between`,
 //! `space-around`, `space-evenly`), `align-items`/`align-self` (`stretch`,
 //! `center`, `flex-start`, `flex-end`), `flex-grow`/`flex-shrink`/`flex-basis`,
@@ -15,9 +15,13 @@
 //!    `box-sizing`); otherwise the used size from this pass is the basis.
 //!    This is also where nested flex containers are measured (they are laid
 //!    out by the same recursive routine).
-//! 2. **Line breaking.** With `nowrap` all items share one line. With `wrap`,
-//!    items are accumulated until the main size (or gaps) would be exceeded;
-//!    each line is then flexed independently.
+//! 2. **Line breaking.** With `nowrap` all items share one line. With `wrap`
+//!    (and `wrap-reverse`), items are accumulated until the main size (or
+//!    gaps) would be exceeded; each line is then flexed independently.
+//!    `wrap-reverse` swaps the cross axis: lines stack from the cross-end
+//!    and `flex-start`/`flex-end` alignment, `align-content` packing and
+//!    `stretch` are mirrored accordingly (exact mirror of the `wrap`
+//!    geometry, so inline extents are preserved).
 //! 3. **Flexing.** Positive free space is distributed by `flex-grow`
 //!    (proportional to the factor). Negative free space is distributed by
 //!    `flex-shrink`, scaled by `flex-shrink × flex-basis` per CSS, and
@@ -32,8 +36,8 @@
 //!
 //! # Documented limitations
 //!
-//! * No `place-*` shorthands, `baseline` alignment or `wrap-reverse` (not
-//!   modeled by the frozen enums). `align-content` supports the six values
+//! * No `place-*` shorthands or `baseline` alignment (not modeled).
+//!   `align-content` supports the six values
 //!   documented in [`crate::constraints::AlignContent`]; `space-evenly` is
 //!   available only for main-axis `justify-content`.
 //! * Intrinsic sizing uses the existing approximate text measurer and
@@ -118,6 +122,7 @@ pub(crate) fn layout_flex_children(
         style.flex_direction,
         FlexDirection::RowReverse | FlexDirection::ColumnReverse
     );
+    let wrap_reverse = matches!(style.flex_wrap, FlexWrap::WrapReverse);
     let cb_height = content_h_spec.unwrap_or(0.0);
     let main_size = if horizontal { content_width } else { cb_height };
     let main_definite = horizontal || content_h_spec.is_some();
@@ -226,10 +231,10 @@ pub(crate) fn layout_flex_children(
     let mut lines: Vec<Vec<usize>> = Vec::new();
     let mut current: Vec<usize> = Vec::new();
     let mut used = 0.0f32;
-    for i in 0..items.len() {
-        let outer = items[i].main;
+    for (i, item) in items.iter().enumerate() {
+        let outer = item.main;
         let gap = if current.is_empty() { 0.0 } else { main_gap };
-        if style.flex_wrap == FlexWrap::Wrap
+        if matches!(style.flex_wrap, FlexWrap::Wrap | FlexWrap::WrapReverse)
             && main_definite
             && !current.is_empty()
             && used + gap + outer > main_size + 1e-3
@@ -250,7 +255,9 @@ pub(crate) fn layout_flex_children(
     // Cross size of each line, then `align-content` distributes the
     // container's free cross space between/around the wrapped lines. With an
     // indefinite cross size there is no free space, so `stretch` is a no-op
-    // and lines stack exactly as before.
+    // and lines stack exactly as before. `wrap-reverse` mirrors the result
+    // afterwards: `lead_line` is measured from the *end* side and the
+    // per-line deltas flip sign in the placement loop below.
     let line_crosses: Vec<f32> = lines
         .iter()
         .map(|line| line.iter().map(|&i| items[i].cross).fold(0.0f32, f32::max))
@@ -307,7 +314,19 @@ pub(crate) fn layout_flex_children(
     } else {
         b.content_box.x
     };
-    let mut cross_pos = cross_start + lead_line;
+    let mut cross_pos = if wrap_reverse && lines_count > 0 {
+        // Start from the cross-end side; each line then steps backwards.
+        // The first line sits at the end of the `align-content` block:
+        // block_end - its own cross size.
+        let total = line_crosses.iter().sum::<f32>()
+            + cross_gap * (lines_count - 1) as f32
+            + extra_line_gap * (lines_count - 1) as f32
+            + stretch_each * lines_count as f32;
+        let base = cross_size.unwrap_or(total + lead_line);
+        cross_start + base - lead_line - line_crosses[0] - stretch_each
+    } else {
+        cross_start + lead_line
+    };
     let mut max_line_extent = 0.0f32;
     for (line_idx, line) in lines.iter().enumerate() {
         let n = line.len();
@@ -432,6 +451,11 @@ pub(crate) fn layout_flex_children(
                 AlignItems::Center => (line_cross - used_cross) / 2.0,
                 AlignItems::FlexEnd => line_cross - used_cross,
             };
+            let cross_offset = if wrap_reverse {
+                line_cross - used_cross - cross_offset
+            } else {
+                cross_offset
+            };
 
             let main_border = if reverse { pos - final_main[k] } else { pos };
             let margin_main_start = if reverse {
@@ -502,7 +526,11 @@ pub(crate) fn layout_flex_children(
             };
         }
         max_line_extent = max_line_extent.max(final_sum + gaps_total);
-        cross_pos += line_cross + cross_gap + extra_line_gap;
+        cross_pos += if wrap_reverse {
+            -(line_cross + cross_gap + extra_line_gap)
+        } else {
+            line_cross + cross_gap + extra_line_gap
+        };
     }
 
     // The returned value is a *vertical* content bottom. For a row flex
@@ -511,7 +539,20 @@ pub(crate) fn layout_flex_children(
     // columns, so their largest vertical extent wins. With a definite cross
     // size this return is overridden by the container's specified height.
     if horizontal {
-        cross_pos - cross_gap - extra_line_gap
+        if wrap_reverse {
+            // `cross_pos` has stepped back below the first line; the bottom
+            // edge of the wrapped block is its start plus the total extent.
+            cross_start
+                + line_crosses.iter().sum::<f32>()
+                + if lines_count > 0 {
+                    cross_gap * (lines_count - 1) as f32 + extra_line_gap * (lines_count - 1) as f32
+                } else {
+                    0.0
+                }
+                + stretch_each * lines_count as f32
+        } else {
+            cross_pos - cross_gap - extra_line_gap
+        }
     } else {
         content_top + max_line_extent
     }

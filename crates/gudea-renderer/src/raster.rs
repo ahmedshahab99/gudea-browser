@@ -271,20 +271,51 @@ pub struct ShadowMask {
     pub image: Arc<RgbaImage>,
 }
 
+/// The active transform + clip a draw is performed under: the forward CTM,
+/// its inverse (for inverse-mapping device pixels back to local space), and
+/// the device-space clip rect (`None` = unclipped). The three always travel
+/// together, so they are bundled rather than passed as separate arguments.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TransformContext {
+    /// Forward current transform (local → device).
+    pub ctm: Transform,
+    /// Inverse of `ctm` (device → local); must satisfy `ctm.concat(inv)` ≈ I.
+    pub inv: Transform,
+    /// Device-space clip rect, or `None` for no clipping.
+    pub clip: Option<Rect>,
+}
+
+/// Box-shadow geometry shared by [`Canvas::draw_shadow`] and [`shadow_mask`]:
+/// the source rect, its offset/spread, and the blur radius (CSS px, before
+/// the internal halving).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShadowSpec {
+    /// The box the shadow is cast from (local coordinates).
+    pub rect: Rect,
+    /// Shadow offset (`offset-x`, `offset-y`).
+    pub offset: (f32, f32),
+    /// Blur radius; `0` or negative means a hard-edged shadow.
+    pub blur: f32,
+    /// Spread radius expanding the shadow rect on every side.
+    pub spread: f32,
+}
+
 /// Shared mask + box-blur step for [`Canvas::draw_shadow`] and [`shadow_mask`].
 /// Returns the blurred full-surface canvas plus the pixel bounds that can be
 /// covered by the blur (already intersected with `clip`).
 fn shadow_blur_canvas(
-    rect: Rect,
-    offset: (f32, f32),
-    blur: f32,
-    spread: f32,
-    ctm: Transform,
-    inv: Transform,
-    clip: Option<Rect>,
+    spec: ShadowSpec,
+    ctx: TransformContext,
     width: usize,
     height: usize,
 ) -> Option<(Canvas, (usize, usize, usize, usize))> {
+    let ShadowSpec {
+        rect,
+        offset,
+        blur,
+        spread,
+    } = spec;
+    let TransformContext { ctm, inv, clip } = ctx;
     let shadow_rect = Rect::new(
         rect.x - spread + offset.0,
         rect.y - spread + offset.1,
@@ -347,18 +378,12 @@ fn shadow_blur_canvas(
 /// same mask the software rasterizer composites, exposed so the GPU back end
 /// can upload it as a texture (documented: blur remains CPU-side).
 pub fn shadow_mask(
-    rect: Rect,
-    offset: (f32, f32),
-    blur: f32,
-    spread: f32,
-    ctm: Transform,
-    inv: Transform,
-    clip: Option<Rect>,
+    spec: ShadowSpec,
+    ctx: TransformContext,
     width: usize,
     height: usize,
 ) -> Option<ShadowMask> {
-    let (blurred, (xa, ya, xb, yb)) =
-        shadow_blur_canvas(rect, offset, blur, spread, ctm, inv, clip, width, height)?;
+    let (blurred, (xa, ya, xb, yb)) = shadow_blur_canvas(spec, ctx, width, height)?;
     if xa >= xb || ya >= yb {
         return None;
     }
@@ -446,7 +471,7 @@ impl Canvas {
 
     /// Clears the whole canvas to `color` (no clipping).
     pub fn clear(&mut self, color: Color) {
-        for px in self.pixels.chunks_exact_mut(4) {
+        for px in self.pixels.as_chunks_mut::<4>().0 {
             px[0] = color.r;
             px[1] = color.g;
             px[2] = color.b;
@@ -694,31 +719,13 @@ impl Canvas {
     ///
     /// The mask/blur step is shared with [`shadow_mask`], which the GPU back
     /// end uses to upload the same CPU result as an alpha-mask texture.
-    pub fn draw_shadow(
-        &mut self,
-        rect: Rect,
-        offset: (f32, f32),
-        blur: f32,
-        spread: f32,
-        color: Color,
-        ctm: Transform,
-        inv: Transform,
-        clip: Option<Rect>,
-    ) {
+    pub fn draw_shadow(&mut self, spec: ShadowSpec, color: Color, ctx: TransformContext) {
         if color.a == 0 {
             return;
         }
-        let Some((blurred, (xa, ya, xb, yb))) = shadow_blur_canvas(
-            rect,
-            offset,
-            blur,
-            spread,
-            ctm,
-            inv,
-            clip,
-            self.width,
-            self.height,
-        ) else {
+        let Some((blurred, (xa, ya, xb, yb))) =
+            shadow_blur_canvas(spec, ctx, self.width, self.height)
+        else {
             return;
         };
         for y in ya..yb {
@@ -751,10 +758,9 @@ impl Canvas {
         image: &RgbaImage,
         opacity: f64,
         filter: ImageFilter,
-        ctm: Transform,
-        inv: Transform,
-        clip: Option<Rect>,
+        ctx: TransformContext,
     ) {
+        let TransformContext { ctm, inv, clip } = ctx;
         let (iw, ih) = image.dimensions();
         if iw == 0 || ih == 0 || rect.width <= 0.0 || rect.height <= 0.0 || opacity <= 0.0 {
             return;
@@ -1067,8 +1073,13 @@ impl Rasterizer {
                     if ctm.is_identity() {
                         self.canvas.draw_image(*rect, image, opacity, *filter, clip);
                     } else if let Some(inv) = ctm.inverse() {
-                        self.canvas
-                            .draw_image_transformed(*rect, image, opacity, *filter, ctm, inv, clip);
+                        self.canvas.draw_image_transformed(
+                            *rect,
+                            image,
+                            opacity,
+                            *filter,
+                            TransformContext { ctm, inv, clip },
+                        );
                     }
                 }
                 crate::display_list::DisplayCommand::FillGradient {
@@ -1099,8 +1110,16 @@ impl Rasterizer {
                     let clip = self.current_clip();
                     let ctm = self.current_transform();
                     if let Some(inv) = ctm.inverse() {
-                        self.canvas
-                            .draw_shadow(*rect, *offset, *blur, *spread, *color, ctm, inv, clip);
+                        self.canvas.draw_shadow(
+                            ShadowSpec {
+                                rect: *rect,
+                                offset: *offset,
+                                blur: *blur,
+                                spread: *spread,
+                            },
+                            *color,
+                            TransformContext { ctm, inv, clip },
+                        );
                     }
                 }
                 crate::display_list::DisplayCommand::PushTransform { transform } => {

@@ -531,7 +531,7 @@ fn parse_json(input: &str) -> Result<JsonValue, IpcError> {
     Ok(value)
 }
 
-fn as_object<'a>(value: &'a JsonValue) -> Result<&'a BTreeMap<String, JsonValue>, IpcError> {
+fn as_object(value: &JsonValue) -> Result<&BTreeMap<String, JsonValue>, IpcError> {
     match value {
         JsonValue::Object(map) => Ok(map),
         _ => Err(IpcError::UnexpectedType("object")),
@@ -1140,8 +1140,8 @@ mod tests {
 
     #[test]
     fn json_parser_rejects_bad_strings_and_unescaped_controls() {
-        let corner: String = format!("\"bad\u{01}value\"");
-        let nul: String = format!("\"bad\0value\"");
+        let corner: String = "\"bad\u{01}value\"".to_string();
+        let nul: String = "\"bad\0value\"".to_string();
         for text in [
             r#""unterminated"#,
             r#""bad\qescape""#,

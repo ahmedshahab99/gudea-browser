@@ -5,7 +5,7 @@ use gudea_dom::{Document, NodeId};
 use gudea_engine::style::{
     AlignItems, AlignSelf, BoxSizing, ComputedStyle, DisplayMode, EdgeF32, SizeValue,
 };
-use gudea_engine::{GridLine, TrackBreadth, TrackList};
+use gudea_engine::{GridLine, TrackBound, TrackBreadth, TrackList};
 
 use super::{approx, block_style, find, run};
 use crate::constraints::{LayoutExtras, LayoutTrackBreadth, LayoutTrackList};
@@ -810,4 +810,143 @@ fn minmax_rows_definite_and_indefinite() {
     approx(find(&res, kids[0]).border_box.y, 0.0);
     approx(find(&res, kids[1]).border_box.y, 60.0);
     approx(find(&res, g).border_box.height, 105.0);
+}
+
+// ---- minmax() tracks from authored CSS (ComputedStyle path) ----
+//
+// The tests above drive `minmax()` through the layout-owned
+// `LayoutExtras` override. These instead place the engine's
+// `TrackBreadth::MinMax` values — the exact shape `gudea-css`'s parser
+// produces and `gudea-engine`'s `resolve_tracks` carries into
+// `ComputedStyle::grid_template_columns` — directly on the computed
+// style, with NO override, proving the authored-CSS representation
+// sizes correctly end-to-end through layout. (Parsing CSS text itself
+// is covered by `gudea-css`'s own grid tests; `gudea-layout` has no
+// direct `gudea-css` dependency and may not add one, and the engine
+// does not re-export `parse_stylesheet`, so the text->computed-style
+// hop cannot be exercised from this crate.)
+
+/// Builds one grid with `n` stretching items whose container style
+/// carries `cols` as its computed `grid-template-columns` (no
+/// `LayoutExtras` override), lays it out at `viewport`, and returns
+/// the result, container id, item ids, and the computed style.
+fn computed_minmax_run(
+    n: usize,
+    cols: &[TrackBreadth],
+    viewport: f32,
+) -> (LayoutResult, NodeId, Vec<NodeId>, ComputedStyle) {
+    let (doc, r, g, kids, mut styles) = fixture(n);
+    styles.insert(r, block_style());
+    for &k in &kids {
+        styles.insert(k, stretch_item());
+    }
+    let mut computed = grid_style();
+    computed.grid_template_columns = tracks(cols);
+    styles.insert(g, computed);
+    let res = run(&doc, g, &styles, viewport);
+    (res, g, kids, computed)
+}
+
+#[test]
+fn authored_minmax_fixed_max_sizes_at_max() {
+    // minmax(50px, 120px) in a roomy container sizes at its fixed max
+    // (120px), exactly as the override-path test does — but here the
+    // track arrives through the computed style, not an override.
+    let (res, _, kids, computed) = computed_minmax_run(
+        2,
+        &[
+            TrackBreadth::MinMax {
+                min: TrackBound::Px(50.0),
+                max: TrackBound::Px(120.0),
+            },
+            TrackBreadth::Px(80.0),
+        ],
+        500.0,
+    );
+    assert_eq!(
+        computed.grid_template_columns.as_slice(),
+        &[
+            TrackBreadth::MinMax {
+                min: TrackBound::Px(50.0),
+                max: TrackBound::Px(120.0),
+            },
+            TrackBreadth::Px(80.0),
+        ]
+    );
+    approx(find(&res, kids[0]).border_box.width, 120.0);
+    approx(find(&res, kids[1]).border_box.x, 120.0);
+    approx(find(&res, kids[1]).border_box.width, 80.0);
+}
+
+#[test]
+fn authored_minmax_flexible_max_freezes_at_min() {
+    // minmax(200px, 1fr) + minmax(0, 1fr) in 300px: equal fr shares would
+    // be 150/150, so the first track freezes at its 200px floor and the
+    // second absorbs the remaining 100px.
+    let (res, _, kids, computed) = computed_minmax_run(
+        2,
+        &[
+            TrackBreadth::MinMax {
+                min: TrackBound::Px(200.0),
+                max: TrackBound::Fr(1.0),
+            },
+            TrackBreadth::MinMax {
+                min: TrackBound::Px(0.0),
+                max: TrackBound::Fr(1.0),
+            },
+        ],
+        300.0,
+    );
+    assert_eq!(
+        computed.grid_template_columns.as_slice(),
+        &[
+            TrackBreadth::MinMax {
+                min: TrackBound::Px(200.0),
+                max: TrackBound::Fr(1.0),
+            },
+            TrackBreadth::MinMax {
+                min: TrackBound::Px(0.0),
+                max: TrackBound::Fr(1.0),
+            },
+        ]
+    );
+    approx(find(&res, kids[0]).border_box.width, 200.0);
+    approx(find(&res, kids[1]).border_box.x, 200.0);
+    approx(find(&res, kids[1]).border_box.width, 100.0);
+}
+
+#[test]
+fn authored_minmax_fr_max_shares_above_min() {
+    // Both floors are below their equal shares (150px), so the flexible
+    // tracks simply split the container evenly.
+    let (res, _, kids, computed) = computed_minmax_run(
+        2,
+        &[
+            TrackBreadth::MinMax {
+                min: TrackBound::Px(100.0),
+                max: TrackBound::Fr(1.0),
+            },
+            TrackBreadth::MinMax {
+                min: TrackBound::Px(0.0),
+                max: TrackBound::Fr(1.0),
+            },
+        ],
+        300.0,
+    );
+    assert_eq!(
+        computed.grid_template_columns.as_slice(),
+        &[
+            TrackBreadth::MinMax {
+                min: TrackBound::Px(100.0),
+                max: TrackBound::Fr(1.0),
+            },
+            TrackBreadth::MinMax {
+                min: TrackBound::Px(0.0),
+                max: TrackBound::Fr(1.0),
+            },
+        ]
+    );
+    approx(find(&res, kids[0]).border_box.width, 150.0);
+    approx(find(&res, kids[1]).border_box.x, 150.0);
+    approx(find(&res, kids[1]).border_box.width, 150.0);
 }

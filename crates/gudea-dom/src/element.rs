@@ -92,7 +92,7 @@ impl<'a> Element<'a> {
             if self
                 .doc
                 .tag_name(id)
-                .map_or(false, |t| t.eq_ignore_ascii_case(tag_name))
+                .is_some_and(|t| t.eq_ignore_ascii_case(tag_name))
             {
                 return Some(id);
             }

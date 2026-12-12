@@ -47,9 +47,10 @@ pub struct Attribute {
 /// three namespaces the parser can actually produce are represented. There is
 /// no attribute-namespace model; adjusted foreign attribute names (such as
 /// `xlink:href`) are stored verbatim in the element's attribute list.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Namespace {
     /// The HTML namespace (`http://www.w3.org/1999/xhtml`).
+    #[default]
     Html,
     /// The SVG namespace (`http://www.w3.org/2000/svg`).
     Svg,
@@ -70,12 +71,6 @@ impl Namespace {
     /// Whether this is one of the two foreign namespaces.
     pub fn is_foreign(self) -> bool {
         !matches!(self, Namespace::Html)
-    }
-}
-
-impl Default for Namespace {
-    fn default() -> Self {
-        Namespace::Html
     }
 }
 
@@ -103,6 +98,12 @@ pub enum NodeData {
     Text(String),
     /// A comment node.
     Comment(String),
+    /// A detached document-fragment container. Used as the owner of a
+    /// `<template>` element's contents: the template's children live under
+    /// this node instead of under the template element itself, exactly like
+    /// the `HTMLTemplateElement.content` document fragment. It is never
+    /// inserted into the main tree.
+    DocumentFragment,
 }
 
 impl NodeData {
@@ -119,6 +120,12 @@ impl NodeData {
     /// Returns `true` for comment nodes.
     pub fn is_comment(&self) -> bool {
         matches!(self, NodeData::Comment(_))
+    }
+
+    /// Returns `true` for document-fragment container nodes (the owner of a
+    /// `<template>` element's contents).
+    pub fn is_document_fragment(&self) -> bool {
+        matches!(self, NodeData::DocumentFragment)
     }
 
     /// Returns the namespace of an element node, or `None` for other nodes.
@@ -139,4 +146,10 @@ pub struct Node {
     pub data: NodeData,
     pub parent: Option<NodeId>,
     pub children: Vec<NodeId>,
+    /// The template contents of a `<template>` element (its
+    /// `HTMLTemplateElement.content` document fragment), if it has one. The
+    /// fragment is deliberately *not* linked into the tree: it has no parent
+    /// and the template element has no children, exactly like the DOM where
+    /// `template.content` is a separate node.
+    pub template_contents: Option<NodeId>,
 }

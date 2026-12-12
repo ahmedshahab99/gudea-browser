@@ -153,7 +153,7 @@ impl<'a> Parser<'a> {
                 }
                 Some(Token::AtKeyword(_)) => {
                     if let Some(at) = self.parse_at_rule() {
-                        rules.push(Rule::At(at));
+                        rules.push(Rule::At(Box::new(at)));
                     }
                 }
                 _ => {
@@ -396,7 +396,7 @@ impl<'a> Parser<'a> {
                 }
                 Some(Token::AtKeyword(_)) => {
                     if let Some(at) = sub.parse_at_rule() {
-                        nested.push(NestedRule::At(at));
+                        nested.push(NestedRule::At(Box::new(at)));
                     }
                 }
                 _ => {

@@ -49,15 +49,15 @@ Summary for this milestone:
 
 | Component | Crate | Status |
 | --- | --- | --- |
-| DOM (arena tree, mutation, serialization) | `gudea-dom` | **Implemented and tested** (129 tests) |
-| HTML tokenizer + tree-building parser | `gudea-html` | **Implemented and tested** (documented subset; 198 tests) |
-| CSS tokenizer/parser/selectors | `gudea-css` | **Implemented and tested** (215 tests) |
-| Style engine / layout / renderer | `gudea-engine`, `gudea-layout`, `gudea-renderer` | **Implemented and tested** (256 / 257 / 180 tests) |
-| JavaScript engine / Web APIs | `gudea-javascript`, `gudea-webapi` | **Partially implemented** (460 / 349 tests) |
-| Networking / privacy / storage | `gudea-network`, `gudea-privacy`, `gudea-storage` | **Partially implemented / implemented and tested** (499 / 161 / 131 tests) |
-| CLI front end | `gudea-browser` | **Implemented and tested** (132 tests) |
-| Cross-crate tests + conformance | `gudea-tests` | **Implemented and tested** (302 tests; 110 files / 414 scenarios / 403 verified / 1 allowlisted / 0 failing / 10 pending) |
-| Everything else | all crates exist | OS sandbox, HTTP/3, JIT, Canvas and CORS remain **Planned** or unverified — see `status.md` |
+| DOM (arena tree, mutation, serialization) | `gudea-dom` | **Implemented and tested** (140 tests) |
+| HTML tokenizer + tree-building parser | `gudea-html` | **Implemented and tested** (documented subset; 235 tests) |
+| CSS tokenizer/parser/selectors | `gudea-css` | **Implemented and tested** (231 tests) |
+| Style engine / layout / renderer | `gudea-engine`, `gudea-layout`, `gudea-renderer` | **Implemented and tested** (291 / 293 / 180 tests) |
+| JavaScript engine / Web APIs | `gudea-javascript`, `gudea-webapi` | **Partially implemented** (511 / 439 tests) |
+| Networking / privacy / storage | `gudea-network`, `gudea-privacy`, `gudea-storage` | **Partially implemented / implemented and tested** (582 / 161 / 131 tests) |
+| CLI front end | `gudea-browser` | **Implemented and tested** (138 tests) |
+| Cross-crate tests + conformance | `gudea-tests` | **Implemented and tested** (302 tests; 111 files / 416 scenarios / 415 verified / 1 allowlisted / 0 failing / 0 pending) |
+| Everything else | all crates exist | OS sandbox enforcement, QUIC transport, JIT, Canvas and CORS remain **Planned** or unverified — see `status.md`. **Workspace total (Wave 19): 4,732 tests passed, 0 failed; clippy `-D warnings` clean** |
 
 Status labels used throughout the documentation: *Implemented and tested*,
 *Implemented but not fully tested*, *Partially implemented*, *Planned*,

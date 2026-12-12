@@ -86,7 +86,10 @@ impl Permission {
     }
 
     /// Looks up a known permission by its exact manifest spelling.
-    pub fn from_str(value: &str) -> Option<Self> {
+    ///
+    /// Equivalent to `value.parse::<Permission>()`; see the [`FromStr`]
+    /// implementation for the possible error.
+    pub fn from_name(value: &str) -> Option<Self> {
         ALL_PERMISSIONS
             .iter()
             .copied()
@@ -123,6 +126,26 @@ impl Permission {
 impl fmt::Display for Permission {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
+    }
+}
+
+/// Error returned when a string names no known [`Permission`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnknownPermission(pub String);
+
+impl fmt::Display for UnknownPermission {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "unknown permission {:?}", self.0)
+    }
+}
+
+impl std::error::Error for UnknownPermission {}
+
+impl std::str::FromStr for Permission {
+    type Err = UnknownPermission;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::from_name(value).ok_or_else(|| UnknownPermission(value.to_string()))
     }
 }
 
@@ -363,7 +386,7 @@ fn url_path(url: &str) -> &str {
         None => return "/",
     };
     let tail = &after_scheme[start..];
-    let end = tail.find(|c| c == '?' || c == '#').unwrap_or(tail.len());
+    let end = tail.find(['?', '#']).unwrap_or(tail.len());
     &tail[..end]
 }
 
@@ -645,7 +668,7 @@ impl Manifest {
                         ))
                     }
                 };
-                let permission = Permission::from_str(text).ok_or_else(|| {
+                let permission = Permission::from_name(text).ok_or_else(|| {
                     error(
                         item_path.clone(),
                         ManifestErrorKind::UnknownPermission(text.clone()),
@@ -1211,10 +1234,19 @@ mod tests {
         assert_eq!(Permission::Scripting.operations(), &[Operation::WriteDom]);
         assert!(Permission::Geolocation.operations().is_empty());
         assert_eq!(
-            Permission::from_str("clipboardRead"),
+            Permission::from_name("clipboardRead"),
             Some(Permission::ClipboardRead)
         );
-        assert_eq!(Permission::from_str("ClipboardRead"), None);
+        assert_eq!(Permission::from_name("ClipboardRead"), None);
+        // The `FromStr` trait implementation agrees with `from_name`.
+        assert_eq!(
+            "clipboardRead".parse::<Permission>(),
+            Ok(Permission::ClipboardRead)
+        );
+        assert_eq!(
+            "ClipboardRead".parse::<Permission>(),
+            Err(UnknownPermission("ClipboardRead".to_string()))
+        );
     }
 
     #[test]
@@ -1226,12 +1258,12 @@ mod tests {
             &[Operation::StorageRead]
         );
         assert_eq!(
-            Permission::from_str("sync"),
+            Permission::from_name("sync"),
             Some(Permission::SyncCapability)
         );
         assert!(ALL_PERMISSIONS.contains(&Permission::SyncCapability));
         // Misspelled variants are not recognized.
-        assert_eq!(Permission::from_str("syncCapability"), None);
+        assert_eq!(Permission::from_name("syncCapability"), None);
         assert!(parse(",\"permissions\":[\"syncCapability\"]").is_err());
     }
 

@@ -284,10 +284,10 @@ pub(crate) fn collect<'a>(
     for (i, mut list) in entries.into_iter().enumerate() {
         // Stable sort keeps later declarations first among equal keys
         // (they have strictly larger order, so this is deterministic).
-        list.sort_by(|a, b| b.0.cmp(&a.0));
+        list.sort_by_key(|a| std::cmp::Reverse(a.0));
         out.lists[i] = list.into_iter().map(|(_, raw)| raw).collect();
     }
-    custom.sort_by(|a, b| b.key.cmp(&a.key));
+    custom.sort_by_key(|a| std::cmp::Reverse(a.key));
     Collected {
         candidates: out,
         custom,
@@ -409,7 +409,6 @@ fn walk_at<'a>(
             return;
         }
         walk_rules(inner, ctx, parent, out);
-        return;
     }
     // All other at-rules are skipped (documented non-goal).
 }

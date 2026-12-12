@@ -135,8 +135,9 @@
 //! - **Module evaluation/resolution/loading** — **Implemented and tested**
 //!   ([`module`]): host-driven linking/evaluation with live bindings,
 //!   re-export forwarding, deterministic cycle detection, module scope
-//!   isolation and side-effect imports. Non-goals: dynamic `import()`,
-//!   top-level `await`, `import.meta` evaluation, real URL/path resolution
+//!   isolation and side-effect imports, and registry-based dynamic
+//!   `import()` (see [`module`] for its V1 limits). Non-goals:
+//!   `import.meta` evaluation, real URL/path resolution
 //!   and import attributes (`with { type: "json" }`) — all **Planned**.
 //! - **Builtins** ([`builtins`]): a deterministic subset is **Implemented and
 //!   tested** — `Array.prototype` (`map`/`filter`/`reduce`/`forEach`/`push`/

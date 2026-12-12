@@ -507,7 +507,7 @@ pub(crate) fn select_index(
         let italic_penalty = if face.italic == italic { 0 } else { 500 };
         let weight_dist = (face.weight as i32 - weight as i32).abs().min(1000);
         let candidate = (score, -italic_penalty, -weight_dist, usize::MAX - i);
-        if best.map_or(true, |b| candidate > b) {
+        if best.is_none_or(|b| candidate > b) {
             best = Some(candidate);
         }
     }

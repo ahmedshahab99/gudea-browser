@@ -978,6 +978,275 @@ fn free_function_wrapper_uses_a_fresh_session() {
     assert_eq!(requests(&seen).len(), 1);
 }
 
+// ---------------------------------------------------------------------------
+// SameSite enforcement (session wiring)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn strict_cookie_is_blocked_cross_site_and_allowed_same_site() {
+    let (transport, seen) = scripted(vec![
+        resp(
+            200,
+            &[
+                ("Cache-Control", "no-store"),
+                ("Set-Cookie", "strict=1; Path=/; SameSite=Strict"),
+            ],
+            b"set",
+        ),
+        resp(200, &[("Cache-Control", "no-store")], b"cross"),
+        resp(200, &[("Cache-Control", "no-store")], b"same"),
+    ]);
+    let mut session = session(HttpsFirstMode::Disabled, at(1_000)).with_transport(transport);
+    // The page is on news.test; cdn.test is cross-site for it (registrable
+    // domains differ).
+    session.set_page_host("news.test");
+
+    session.fetch("https://cdn.test/a").unwrap();
+    // Cross-site top-level GET navigation: Strict never sends cross-site.
+    session.fetch("https://cdn.test/b").unwrap();
+    // Same-site (www.cdn.test vs cdn.test) subresource GET: always allowed.
+    session.set_page_host("www.cdn.test");
+    session
+        .fetch_with_type("https://cdn.test/c", ResourceType::Image)
+        .unwrap();
+
+    let requests = requests(&seen);
+    assert_eq!(requests[1].header("cookie"), None);
+    assert_eq!(requests[2].header("cookie"), Some("strict=1"));
+}
+
+#[test]
+fn lax_default_and_none_cookies_follow_context_in_a_session() {
+    let (transport, seen) = scripted(vec![
+        resp_multi(
+            200,
+            &[
+                ("Cache-Control", "no-store"),
+                ("Set-Cookie", "lax=2; Path=/; SameSite=Lax"),
+                ("Set-Cookie", "plain=4; Path=/"),
+                ("Set-Cookie", "weird=5; Path=/; SameSite=bogus"),
+                ("Set-Cookie", "none=3; Path=/; Secure; SameSite=None"),
+            ],
+            b"set",
+        ),
+        resp(200, &[("Cache-Control", "no-store")], b"doc"),
+        resp(200, &[("Cache-Control", "no-store")], b"img"),
+        resp(200, &[("Cache-Control", "no-store")], b"same-img"),
+    ]);
+    let mut session = session(HttpsFirstMode::Disabled, at(1_000)).with_transport(transport);
+    session.set_page_host("news.test");
+    session.fetch("https://cdn.test/a").unwrap();
+    assert_eq!(session.cookie_jar().len(), 4);
+
+    // Cross-site top-level GET document: Lax, absent (default Lax) and
+    // invalid (treated as Lax) send, and None sends too.
+    session.fetch("https://cdn.test/b").unwrap();
+    // Cross-site subresource (non-top-level) GET: only None sends.
+    session
+        .fetch_with_type("https://cdn.test/c", ResourceType::Image)
+        .unwrap();
+    // Same-site subresource: everything sends.
+    session.set_page_host("www.cdn.test");
+    session
+        .fetch_with_type("https://cdn.test/d", ResourceType::Image)
+        .unwrap();
+
+    let requests = requests(&seen);
+    let cross_doc = requests[1].header("cookie").expect("cross-site doc cookie");
+    for expected in ["lax=2", "plain=4", "weird=5", "none=3"] {
+        assert!(
+            cross_doc.contains(expected),
+            "missing {expected} in {cross_doc:?}"
+        );
+    }
+    assert_eq!(requests[2].header("cookie"), Some("none=3"));
+    let same_img = requests[3].header("cookie").expect("same-site cookie");
+    for expected in ["lax=2", "plain=4", "weird=5", "none=3"] {
+        assert!(
+            same_img.contains(expected),
+            "missing {expected} in {same_img:?}"
+        );
+    }
+}
+
+#[test]
+fn same_site_none_without_secure_is_rejected_in_a_session() {
+    let (transport, seen) = scripted(vec![
+        resp(
+            200,
+            &[
+                ("Cache-Control", "no-store"),
+                ("Set-Cookie", "a=1; Path=/; SameSite=None"),
+            ],
+            b"set",
+        ),
+        resp(200, &[("Cache-Control", "no-store")], b"next"),
+    ]);
+    let mut session = session(HttpsFirstMode::Disabled, at(1_000)).with_transport(transport);
+
+    session.fetch("https://example.test/a").unwrap();
+    session.fetch("https://example.test/b").unwrap();
+
+    assert!(session.cookie_jar().is_empty());
+    assert_eq!(requests(&seen)[1].header("cookie"), None);
+}
+
+// ---------------------------------------------------------------------------
+// HSTS (store wiring and upgrade precedence)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn https_sts_is_stored_and_later_http_fetches_upgrade_even_when_disabled() {
+    let (transport, seen) = scripted(vec![
+        resp(
+            200,
+            &[
+                ("Cache-Control", "no-store"),
+                (
+                    "Strict-Transport-Security",
+                    "max-age=31536000; includeSubDomains",
+                ),
+            ],
+            b"secure",
+        ),
+        resp(200, &[("Cache-Control", "no-store")], b"upgraded"),
+        resp(200, &[("Cache-Control", "no-store")], b"sub-upgraded"),
+    ]);
+    // HTTPS-first Disabled: only HSTS may upgrade http URLs.
+    let mut session = session(HttpsFirstMode::Disabled, at(1_000)).with_transport(transport);
+
+    let first = session.fetch("https://example.test/a").unwrap();
+    assert_eq!(first.final_url, "https://example.test/a");
+    assert_eq!(session.hsts_store().len(), 1);
+    assert!(session
+        .hsts_store()
+        .should_upgrade("example.test", at(1_000)));
+
+    let second = session.fetch("http://example.test/b?x=1").unwrap();
+    assert_eq!(second.final_url, "https://example.test/b?x=1");
+    assert_eq!(second.body, b"upgraded");
+
+    // includeSubDomains covers subdomains of the observed host too.
+    let third = session.fetch("http://sub.example.test/c").unwrap();
+    assert_eq!(third.final_url, "https://sub.example.test/c");
+
+    let requests = requests(&seen);
+    assert_eq!(requests[1].scheme, "https");
+    assert_eq!(requests[1].target, "/b?x=1");
+    assert_eq!(requests[2].scheme, "https");
+}
+
+#[test]
+fn sts_sent_over_http_is_ignored_by_the_session() {
+    let (transport, seen) = scripted(vec![
+        resp(
+            200,
+            &[
+                ("Cache-Control", "no-store"),
+                ("Strict-Transport-Security", "max-age=31536000"),
+            ],
+            b"plain",
+        ),
+        resp(200, &[("Cache-Control", "no-store")], b"still-plain"),
+    ]);
+    let mut session = session(HttpsFirstMode::Disabled, at(1_000)).with_transport(transport);
+
+    session.fetch("http://example.test/a").unwrap();
+    assert!(session.hsts_store().is_empty());
+    assert!(!session
+        .hsts_store()
+        .should_upgrade("example.test", at(1_000)));
+
+    let second = session.fetch("http://example.test/b").unwrap();
+    assert_eq!(second.final_url, "http://example.test/b");
+    assert_eq!(requests(&seen)[1].scheme, "http");
+}
+
+#[test]
+fn hsts_from_a_redirect_response_upgrades_the_redirect_hop() {
+    let (transport, seen) = scripted(vec![
+        resp(
+            302,
+            &[
+                ("Cache-Control", "no-store"),
+                ("Strict-Transport-Security", "max-age=31536000"),
+                ("Location", "http://example.test/next"),
+            ],
+            b"",
+        ),
+        resp(200, &[("Cache-Control", "no-store")], b"done"),
+    ]);
+    let mut session = session(HttpsFirstMode::Disabled, at(1_000)).with_transport(transport);
+
+    let result = session.fetch("https://example.test/start").unwrap();
+    assert_eq!(result.final_url, "https://example.test/next");
+    assert_eq!(result.body, b"done");
+    let requests = requests(&seen);
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].scheme, "https");
+    assert_eq!(
+        requests[1].scheme, "https",
+        "redirect hop must be HSTS-upgraded"
+    );
+}
+
+#[test]
+fn expired_hsts_policy_no_longer_upgrades_in_a_session() {
+    let (transport, seen) = scripted(vec![
+        resp(
+            200,
+            &[
+                ("Cache-Control", "no-store"),
+                ("Strict-Transport-Security", "max-age=10"),
+            ],
+            b"secure",
+        ),
+        resp(200, &[("Cache-Control", "no-store")], b"plain-again"),
+    ]);
+    let mut session = session(HttpsFirstMode::Disabled, at(1_000)).with_transport(transport);
+
+    session.fetch("https://example.test/a").unwrap();
+    session.set_now(at(1_011)); // past the 10s policy observed at t=1000
+    let result = session.fetch("http://example.test/b").unwrap();
+
+    assert_eq!(result.final_url, "http://example.test/b");
+    assert_eq!(requests(&seen)[1].scheme, "http");
+    assert!(!session
+        .hsts_store()
+        .should_upgrade("example.test", at(1_011)));
+}
+
+#[test]
+fn hsts_upgrade_never_falls_back_to_http_in_optional_mode() {
+    let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let mut attempts = 0;
+    let transport = move |url: &ParsedUrl, request: &Request| {
+        record(url, request, &sink);
+        attempts += 1;
+        if attempts == 1 {
+            Ok(resp(
+                200,
+                &[("Strict-Transport-Security", "max-age=31536000")],
+                b"secure",
+            ))
+        } else {
+            Err(connect_error())
+        }
+    };
+    let mut session = session(HttpsFirstMode::Optional, at(1_000)).with_transport(transport);
+
+    session.fetch("https://example.test/a").unwrap();
+    // The http URL is HSTS-(and HTTPS-first-)upgraded; the connect failure
+    // must surface instead of retrying over http.
+    let error = session.fetch("http://example.test/b").unwrap_err();
+    assert!(matches!(error, FetchError::Io(_)));
+
+    let requests = requests(&seen);
+    assert_eq!(requests.len(), 2, "no http fallback attempt may be made");
+    assert_eq!(requests[1].scheme, "https");
+}
+
 #[test]
 fn session_clock_is_injectable_and_reports_its_time() {
     let mut session = FetchSession::with_now(at(42));
@@ -988,4 +1257,403 @@ fn session_clock_is_injectable_and_reports_its_time() {
         session.now().duration_since(UNIX_EPOCH).unwrap(),
         Duration::from_secs(99)
     );
+}
+
+#[test]
+fn hsts_max_age_zero_over_https_deletes_the_policy_in_a_session() {
+    let (transport, seen) = scripted(vec![
+        resp(
+            200,
+            &[
+                ("Cache-Control", "no-store"),
+                ("Strict-Transport-Security", "max-age=31536000"),
+            ],
+            b"secure",
+        ),
+        resp(
+            200,
+            &[
+                ("Cache-Control", "no-store"),
+                ("Strict-Transport-Security", "max-age=0"),
+            ],
+            b"delete",
+        ),
+        resp(200, &[("Cache-Control", "no-store")], b"plain-again"),
+    ]);
+    let mut session = session(HttpsFirstMode::Disabled, at(1_000)).with_transport(transport);
+
+    session.fetch("https://example.test/a").unwrap();
+    assert!(session
+        .hsts_store()
+        .should_upgrade("example.test", at(1_000)));
+    session.fetch("https://example.test/b").unwrap();
+    assert!(session.hsts_store().is_empty());
+    assert!(!session
+        .hsts_store()
+        .should_upgrade("example.test", at(1_000)));
+
+    let result = session.fetch("http://example.test/c").unwrap();
+    assert_eq!(result.final_url, "http://example.test/c");
+    assert_eq!(requests(&seen)[2].scheme, "http");
+}
+
+#[test]
+fn hsts_max_age_zero_over_http_cannot_delete_a_session_policy() {
+    let (transport, seen) = scripted(vec![
+        resp(
+            200,
+            &[
+                ("Cache-Control", "no-store"),
+                ("Strict-Transport-Security", "max-age=31536000"),
+            ],
+            b"secure",
+        ),
+        resp(
+            200,
+            &[
+                ("Cache-Control", "no-store"),
+                ("Strict-Transport-Security", "max-age=0"),
+            ],
+            b"plain-attempt",
+        ),
+        resp(200, &[("Cache-Control", "no-store")], b"still-upgraded"),
+    ]);
+    let mut session = session(HttpsFirstMode::Disabled, at(1_000)).with_transport(transport);
+
+    session.fetch("https://example.test/a").unwrap();
+    // Over plain HTTP the delete attempt is ignored entirely.
+    session.fetch("http://other.test/x").unwrap();
+    // Re-seed via the original secure host, then confirm the plain-HTTP
+    // max-age=0 sent on another host did not remove the example.test policy.
+    let upgraded = session.fetch("http://example.test/b").unwrap();
+    assert_eq!(upgraded.final_url, "https://example.test/b");
+    assert!(session
+        .hsts_store()
+        .should_upgrade("example.test", at(1_000)));
+    assert_eq!(requests(&seen)[2].scheme, "https");
+}
+
+#[test]
+fn hsts_subdomain_policy_does_not_upgrade_an_unrelated_host_in_a_session() {
+    let (transport, seen) = scripted(vec![
+        resp(
+            200,
+            &[
+                ("Cache-Control", "no-store"),
+                (
+                    "Strict-Transport-Security",
+                    "max-age=31536000; includeSubDomains",
+                ),
+            ],
+            b"secure",
+        ),
+        resp(200, &[("Cache-Control", "no-store")], b"unrelated"),
+        resp(200, &[("Cache-Control", "no-store")], b"sub"),
+    ]);
+    let mut session = session(HttpsFirstMode::Disabled, at(1_000)).with_transport(transport);
+
+    session.fetch("https://example.test/a").unwrap();
+    // badexample.test is not a subdomain of example.test (dot boundary).
+    let unrelated = session.fetch("http://badexample.test/b").unwrap();
+    assert_eq!(unrelated.final_url, "http://badexample.test/b");
+    assert_eq!(requests(&seen)[1].scheme, "http");
+    // A genuine subdomain is upgraded.
+    let sub = session.fetch("http://www.example.test/c").unwrap();
+    assert_eq!(sub.final_url, "https://www.example.test/c");
+    assert_eq!(requests(&seen)[2].scheme, "https");
+}
+
+#[test]
+fn hsts_does_not_upgrade_loopback_hosts_even_with_a_seeded_policy() {
+    let (transport, seen) = scripted(vec![
+        resp(200, &[("Cache-Control", "no-store")], b"local-plain"),
+        resp(200, &[("Cache-Control", "no-store")], b"ipv6-plain"),
+    ]);
+    let mut session = session(HttpsFirstMode::Disabled, at(1_000)).with_transport(transport);
+    // Seed policies directly: the store records them, but the session's
+    // loopback exemption (matching HTTPS-first) must win at fetch time.
+    session
+        .hsts_store_mut()
+        .observe("127.0.0.1", "max-age=31536000", true, at(1_000));
+    session
+        .hsts_store_mut()
+        .observe("::1", "max-age=31536000", true, at(1_000));
+    session
+        .hsts_store_mut()
+        .observe("localhost", "max-age=31536000", true, at(1_000));
+
+    let result = session.fetch("http://127.0.0.1:8080/a").unwrap();
+    assert_eq!(result.final_url, "http://127.0.0.1:8080/a");
+    assert_eq!(requests(&seen)[0].scheme, "http");
+
+    let v6 = session.fetch("http://[::1]:8080/b").unwrap();
+    assert_eq!(v6.final_url, "http://[::1]:8080/b");
+    assert_eq!(requests(&seen)[1].scheme, "http");
+
+    assert!(session.hsts_store().should_upgrade("127.0.0.1", at(1_000)));
+}
+
+#[test]
+fn hsts_redirect_to_a_loopback_target_stays_http() {
+    let (transport, seen) = scripted(vec![
+        resp(
+            302,
+            &[
+                ("Cache-Control", "no-store"),
+                ("Strict-Transport-Security", "max-age=31536000"),
+                ("Location", "http://127.0.0.1:8080/next"),
+            ],
+            b"",
+        ),
+        resp(200, &[("Cache-Control", "no-store")], b"local-done"),
+    ]);
+    let mut session = session(HttpsFirstMode::Disabled, at(1_000)).with_transport(transport);
+    session
+        .hsts_store_mut()
+        .observe("127.0.0.1", "max-age=31536000", true, at(1_000));
+
+    let result = session.fetch("https://example.test/start").unwrap();
+    assert_eq!(result.final_url, "http://127.0.0.1:8080/next");
+    assert_eq!(requests(&seen)[1].scheme, "http");
+}
+
+// ---------------------------------------------------------------------------
+// Vary selection (session level)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn vary_match_is_served_from_cache_case_and_trim_insensitive() {
+    let (transport, seen) = scripted(vec![resp(
+        200,
+        &[("Cache-Control", "max-age=100"), ("Vary", "X-Mode")],
+        b"mode-a",
+    )]);
+    let mut session = session(HttpsFirstMode::Disabled, at(1_000)).with_transport(transport);
+
+    let first = session
+        .fetch_with_headers(
+            "http://example.test/v",
+            ResourceType::Document,
+            &[("X-Mode".to_string(), "a".to_string())],
+        )
+        .unwrap();
+    assert_eq!(first.body, b"mode-a");
+    // Different field-name case and padded value must still match the
+    // stored variant (names case-insensitive, values trimmed).
+    let second = session
+        .fetch_with_headers(
+            "http://example.test/v",
+            ResourceType::Document,
+            &[("x-mode".to_string(), "  a  ".to_string())],
+        )
+        .unwrap();
+    assert_eq!(second.body, b"mode-a");
+    assert_eq!(requests(&seen).len(), 1, "matching Vary must hit the cache");
+}
+
+#[test]
+fn vary_mismatch_fetches_a_new_variant_missing_matches_missing() {
+    let (transport, seen) = scripted(vec![
+        resp(
+            200,
+            &[("Cache-Control", "max-age=100"), ("Vary", "X-Mode")],
+            b"mode-a",
+        ),
+        resp(
+            200,
+            &[("Cache-Control", "max-age=100"), ("Vary", "X-Mode")],
+            b"mode-b",
+        ),
+        resp(
+            200,
+            &[("Cache-Control", "max-age=100"), ("Vary", "X-Mode")],
+            b"mode-none",
+        ),
+    ]);
+    let mut session = session(HttpsFirstMode::Disabled, at(1_000)).with_transport(transport);
+
+    assert_eq!(
+        session
+            .fetch_with_headers(
+                "http://example.test/v",
+                ResourceType::Document,
+                &[("X-Mode".to_string(), "a".to_string())],
+            )
+            .unwrap()
+            .body,
+        b"mode-a"
+    );
+    // Mismatched value: a different variant is fetched and stored.
+    assert_eq!(
+        session
+            .fetch_with_headers(
+                "http://example.test/v",
+                ResourceType::Document,
+                &[("X-Mode".to_string(), "b".to_string())],
+            )
+            .unwrap()
+            .body,
+        b"mode-b"
+    );
+    // Missing field is its own variant (missing == missing).
+    assert_eq!(
+        session.fetch("http://example.test/v").unwrap().body,
+        b"mode-none"
+    );
+    assert_eq!(requests(&seen).len(), 3);
+    // Repeat of each selector is now a fresh hit: no more network calls,
+    // and scripted() would error on any unexpected fourth request.
+    assert_eq!(
+        session
+            .fetch_with_headers(
+                "http://example.test/v",
+                ResourceType::Document,
+                &[("X-Mode".to_string(), "a".to_string())],
+            )
+            .unwrap()
+            .body,
+        b"mode-a"
+    );
+    assert_eq!(
+        session.fetch("http://example.test/v").unwrap().body,
+        b"mode-none"
+    );
+    assert_eq!(requests(&seen).len(), 3);
+}
+
+#[test]
+fn vary_from_multiple_response_headers_combines_in_a_session() {
+    let mut first = Response::new(200, b"combined".to_vec());
+    first.headers.insert("Cache-Control", "max-age=100");
+    first.headers.append("Vary", "X-One");
+    first.headers.append("vary", "x-two");
+    let (transport, seen) = scripted(vec![first]);
+    let mut session = session(HttpsFirstMode::Disabled, at(1_000)).with_transport(transport);
+
+    let present = session
+        .fetch_with_headers(
+            "http://example.test/v",
+            ResourceType::Document,
+            &[
+                ("X-One".to_string(), "1".to_string()),
+                ("X-Two".to_string(), "2".to_string()),
+            ],
+        )
+        .unwrap();
+    assert_eq!(present.body, b"combined");
+    // Both fields present with the same values (any case/order): hit.
+    let again = session
+        .fetch_with_headers(
+            "http://example.test/v",
+            ResourceType::Document,
+            &[
+                ("x-two".to_string(), "2".to_string()),
+                ("X-ONE".to_string(), "1".to_string()),
+            ],
+        )
+        .unwrap();
+    assert_eq!(again.body, b"combined");
+    assert_eq!(requests(&seen).len(), 1);
+}
+
+#[test]
+fn vary_star_response_is_never_reused_in_a_session() {
+    let (transport, seen) = scripted(vec![
+        resp(
+            200,
+            &[("Cache-Control", "max-age=100"), ("Vary", "*")],
+            b"one",
+        ),
+        resp(
+            200,
+            &[("Cache-Control", "max-age=100"), ("Vary", "*")],
+            b"two",
+        ),
+    ]);
+    let mut session = session(HttpsFirstMode::Disabled, at(1_000)).with_transport(transport);
+
+    assert_eq!(
+        session.fetch("http://example.test/star").unwrap().body,
+        b"one"
+    );
+    assert_eq!(
+        session.fetch("http://example.test/star").unwrap().body,
+        b"two"
+    );
+    assert_eq!(requests(&seen).len(), 2, "Vary:* must never hit the cache");
+}
+
+#[test]
+fn vary_with_a_range_still_selects_the_matching_variant_for_synthesis() {
+    let (transport, seen) = scripted(vec![
+        resp(
+            200,
+            &[("Cache-Control", "max-age=100"), ("Vary", "X-Mode")],
+            b"fullbody",
+        ),
+        resp(
+            200,
+            &[("Cache-Control", "max-age=100"), ("Vary", "X-Mode")],
+            b"otherbody",
+        ),
+    ]);
+    let mut session = session(HttpsFirstMode::Disabled, at(1_000)).with_transport(transport);
+
+    assert_eq!(
+        session
+            .fetch_with_headers(
+                "http://example.test/blob",
+                ResourceType::Document,
+                &[("X-Mode".to_string(), "a".to_string())],
+            )
+            .unwrap()
+            .body,
+        b"fullbody"
+    );
+    // A ranged request whose Vary fields match may be synthesized by
+    // slicing the fresh stored 200 — with no network call.
+    let ranged = session
+        .fetch_with_headers(
+            "http://example.test/blob",
+            ResourceType::Document,
+            &[
+                ("X-Mode".to_string(), "a".to_string()),
+                ("Range".to_string(), "bytes=0-3".to_string()),
+            ],
+        )
+        .unwrap();
+    assert_eq!(ranged.status, 206);
+    assert_eq!(ranged.body, b"full");
+    assert_eq!(requests(&seen).len(), 1);
+    // A ranged request with a different Vary value misses the stored
+    // variant and goes to the network; the 200 it gets back is stored
+    // under its own variant, leaving the first variant intact.
+    let other = session
+        .fetch_with_headers(
+            "http://example.test/blob",
+            ResourceType::Document,
+            &[
+                ("X-Mode".to_string(), "b".to_string()),
+                ("Range".to_string(), "bytes=0-3".to_string()),
+            ],
+        )
+        .unwrap();
+    assert_eq!(other.body, b"otherbody");
+    assert_eq!(requests(&seen).len(), 2);
+    // The first variant is intact: a plain fetch (no X-Mode) misses both
+    // stored variants, so the scripted transport errors rather than serving
+    // a ranged body — reuse the matching selector instead to prove the
+    // original entry survived the ranged miss.
+    assert_eq!(
+        session
+            .fetch_with_headers(
+                "http://example.test/blob",
+                ResourceType::Document,
+                &[("X-Mode".to_string(), "a".to_string())],
+            )
+            .unwrap()
+            .body,
+        b"fullbody"
+    );
+    assert_eq!(requests(&seen).len(), 2);
 }

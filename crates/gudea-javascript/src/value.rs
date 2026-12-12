@@ -626,25 +626,21 @@ impl Value {
     pub fn abstract_equals(&self, other: &Value) -> Result<bool, JsError> {
         use Value::*;
         match (self, other) {
-            (Undefined, Null) | (Null, Undefined) => return Ok(true),
-            (Number(_), String(_)) => {
-                return self.abstract_equals(&Number(other.to_number()?));
-            }
-            (String(_), Number(_)) => {
-                return Number(self.to_number()?).abstract_equals(other);
-            }
-            (Bool(_), _) => return Number(self.to_number()?).abstract_equals(other),
-            (_, Bool(_)) => return self.abstract_equals(&Number(other.to_number()?)),
+            (Undefined, Null) | (Null, Undefined) => Ok(true),
+            (Number(_), String(_)) => self.abstract_equals(&Number(other.to_number()?)),
+            (String(_), Number(_)) => Number(self.to_number()?).abstract_equals(other),
+            (Bool(_), _) => Number(self.to_number()?).abstract_equals(other),
+            (_, Bool(_)) => self.abstract_equals(&Number(other.to_number()?)),
             (String(_) | Number(_), Object(_)) => {
-                return self.abstract_equals(&other.to_primitive(Hint::Number)?);
+                self.abstract_equals(&other.to_primitive(Hint::Number)?)
             }
             (Object(_), String(_) | Number(_)) => {
-                return self.to_primitive(Hint::Number)?.abstract_equals(other);
+                self.to_primitive(Hint::Number)?.abstract_equals(other)
             }
-            (Number(a), Number(b)) => return Ok(a == b),
-            (String(a), String(b)) => return Ok(a == b),
-            (Object(a), Object(b)) => return Ok(Rc::ptr_eq(a, b)),
-            (Undefined, Undefined) | (Null, Null) => return Ok(true),
+            (Number(a), Number(b)) => Ok(a == b),
+            (String(a), String(b)) => Ok(a == b),
+            (Object(a), Object(b)) => Ok(Rc::ptr_eq(a, b)),
+            (Undefined, Undefined) | (Null, Null) => Ok(true),
             _ => Ok(false),
         }
     }
@@ -731,10 +727,7 @@ pub fn find_property_raw(base: &Value, key: &str) -> Option<Property> {
             }
             obj.proto.clone()
         };
-        match proto {
-            Some(p) => cur = p,
-            None => return None,
-        }
+        cur = proto?;
     }
 }
 

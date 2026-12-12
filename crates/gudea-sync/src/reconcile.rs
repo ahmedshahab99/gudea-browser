@@ -83,6 +83,9 @@ impl MergeOutcome {
     }
 }
 
+/// Records grouped by slot: `(collection, key)` → (local, remote) records.
+type Slots<'a> = BTreeMap<(String, String), (Vec<&'a ChangeRecord>, Vec<&'a ChangeRecord>)>;
+
 /// Reconciles `local` and `remote` record sets under `policy`.
 ///
 /// Neither input is mutated. Duplicate ids within a single side are reduced
@@ -94,8 +97,7 @@ pub fn reconcile(
     remote: &[ChangeRecord],
     policy: ConflictPolicy,
 ) -> MergeOutcome {
-    let mut slots: BTreeMap<(String, String), (Vec<&ChangeRecord>, Vec<&ChangeRecord>)> =
-        BTreeMap::new();
+    let mut slots: Slots<'_> = BTreeMap::new();
     for record in local {
         slots
             .entry((record.collection.clone(), record.key.clone()))
@@ -120,7 +122,7 @@ pub fn reconcile(
             (Some(local), None) => outcome.applied.push(local.clone()),
             (None, Some(remote)) => outcome.applied.push(remote.clone()),
             (Some(local), Some(remote)) => {
-                if lww_precedes(&remote, &local) {
+                if lww_precedes(remote, local) {
                     if policy == ConflictPolicy::ExplicitConflict && local != remote {
                         outcome.conflicts.push(Conflict {
                             collection,
@@ -202,13 +204,13 @@ mod tests {
         let older = record(1, "theme", 1, 10, "dev-a");
         let newer = record(2, "theme", 2, 20, "dev-b");
         let forward = reconcile(
-            &[older.clone()],
-            &[newer.clone()],
+            std::slice::from_ref(&older),
+            std::slice::from_ref(&newer),
             ConflictPolicy::LastWriterWins,
         );
         let reverse = reconcile(
-            &[newer.clone()],
-            &[older.clone()],
+            std::slice::from_ref(&newer),
+            std::slice::from_ref(&older),
             ConflictPolicy::LastWriterWins,
         );
         assert_eq!(forward.applied, vec![newer.clone()]);
@@ -219,7 +221,11 @@ mod tests {
     fn lww_breaks_timestamp_tie_by_device_then_id() {
         let a = record(1, "k", 1, 50, "aaa");
         let b = record(2, "k", 2, 50, "bbb");
-        let outcome = reconcile(&[a], &[b.clone()], ConflictPolicy::LastWriterWins);
+        let outcome = reconcile(
+            &[a],
+            std::slice::from_ref(&b),
+            ConflictPolicy::LastWriterWins,
+        );
         assert_eq!(outcome.applied, vec![b]);
     }
 
@@ -235,7 +241,11 @@ mod tests {
     fn explicit_conflict_reports_divergent_slot() {
         let a = record(1, "k", 1, 10, "dev-a");
         let b = record(2, "k", 2, 20, "dev-b");
-        let outcome = reconcile(&[a.clone()], &[b.clone()], ConflictPolicy::ExplicitConflict);
+        let outcome = reconcile(
+            std::slice::from_ref(&a),
+            std::slice::from_ref(&b),
+            ConflictPolicy::ExplicitConflict,
+        );
         assert!(outcome.applied.is_empty());
         assert_eq!(outcome.conflicts.len(), 1);
         let conflict = &outcome.conflicts[0];
@@ -265,8 +275,8 @@ mod tests {
     fn byte_identical_records_are_not_conflicts() {
         let record = record(1, "k", 7, 10, "dev-a");
         let outcome = reconcile(
-            &[record.clone()],
-            &[record.clone()],
+            std::slice::from_ref(&record),
+            std::slice::from_ref(&record),
             ConflictPolicy::ExplicitConflict,
         );
         assert!(outcome.conflicts.is_empty());
@@ -341,7 +351,11 @@ mod tests {
     fn cross_collection_same_key_are_distinct_slots() {
         let a = ChangeRecord::new(1, "bookmarks", "k", vec![1], 1, "dev-a");
         let b = ChangeRecord::new(2, "history", "k", vec![2], 1, "dev-b");
-        let outcome = reconcile(&[a.clone()], &[b.clone()], ConflictPolicy::ExplicitConflict);
+        let outcome = reconcile(
+            std::slice::from_ref(&a),
+            std::slice::from_ref(&b),
+            ConflictPolicy::ExplicitConflict,
+        );
         assert_eq!(outcome.applied, vec![a, b]);
         assert!(outcome.conflicts.is_empty());
     }

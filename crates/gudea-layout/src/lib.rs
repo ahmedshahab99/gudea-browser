@@ -52,7 +52,7 @@
 //! * List markers are a fixed `"• "` string (counters/`marker-position`
 //!   **Planned**).
 //! * Absolutely positioned boxes are blockified. Flexbox supports the
-//!   documented subset in [`flex`] (no `baseline` or `wrap-reverse`). Grid
+//!   documented subset in [`flex`] (including `wrap-reverse`; no `baseline`). Grid
 //!   supports the documented subset in [`grid`] (no named lines/areas,
 //!   `auto-fit`/`auto-fill`, dense packing, subgrid, full alignment or
 //!   fragmentation). Min/max constraints are layout-owned inputs supplied via
@@ -156,7 +156,7 @@
 //! * Full CSS 2.1 table layout (see [`table`] for the supported subset and
 //!   non-goals: no row/col spans without span data, no table caption,
 //!   no border merging in `collapse` mode, no vertical border-spacing
-//!   collapsing, no table fragmentation). Baseline alignment, `wrap-reverse`,
+//!   collapsing, no table fragmentation). Baseline alignment,
 //!   intrinsic flex sizing and column fragmentation. Grid
 //!   non-goals (all unsupported,
 //!   never faked): implicit named lines/areas, `auto-fit`/`auto-fill`,

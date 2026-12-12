@@ -89,6 +89,13 @@ pub(crate) fn serialize_node(
                 serialize_node(doc, child, out, None, pretty, depth);
             }
         }
+        Some(NodeData::DocumentFragment) => {
+            // A detached fragment container serializes as its children (it
+            // has no markup of its own).
+            for &child in doc.children(id) {
+                serialize_node(doc, child, out, None, pretty, depth);
+            }
+        }
         Some(NodeData::Doctype {
             name,
             public_id,
@@ -147,7 +154,15 @@ pub(crate) fn serialize_node(
                 out.push_str(&escape_attribute(&attr.value));
                 out.push('"');
             }
-            let children = doc.children(id);
+            // HTML fragment serialization: for a template element the
+            // children to serialize are the children of its template
+            // contents (the content document fragment), not the element's
+            // own children (a template element has none).
+            let own_children = doc.children(id);
+            let children = match doc.template_contents_of(id) {
+                Some(contents) => doc.children(contents),
+                None => own_children,
+            };
             // HTML fragment serialization: a foreign (SVG/MathML) element
             // with no children is emitted with a self-closing solidus. Tag
             // and attribute names are written verbatim: the parser already
@@ -169,7 +184,7 @@ pub(crate) fn serialize_node(
                 && children
                     .first()
                     .and_then(|&child| doc.text_data(child))
-                    .map_or(false, |data| data.starts_with('\n'))
+                    .is_some_and(|data| data.starts_with('\n'))
             {
                 out.push('\n');
             }

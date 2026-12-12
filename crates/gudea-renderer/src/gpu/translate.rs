@@ -21,7 +21,7 @@ use crate::display_list::{
     Transform,
 };
 use crate::image::RgbaImage;
-use crate::raster::shadow_mask;
+use crate::raster::{shadow_mask, ShadowSpec, TransformContext};
 
 /// Opaque white: the multiply identity for textured/image/gradient quads.
 const WHITE: Color = Color {
@@ -703,13 +703,17 @@ impl<S: QuadSink + ?Sized> Translator<'_, '_, S> {
                     return;
                 };
                 let Some(mask) = shadow_mask(
-                    *rect,
-                    *offset,
-                    *blur,
-                    *spread,
-                    self.ctm,
-                    inv,
-                    None,
+                    ShadowSpec {
+                        rect: *rect,
+                        offset: *offset,
+                        blur: *blur,
+                        spread: *spread,
+                    },
+                    TransformContext {
+                        ctm: self.ctm,
+                        inv,
+                        clip: None,
+                    },
                     self.width as usize,
                     self.height as usize,
                 ) else {

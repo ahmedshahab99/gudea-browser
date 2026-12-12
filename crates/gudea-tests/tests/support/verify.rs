@@ -112,7 +112,7 @@ fn quoted_strings(text: &str) -> Vec<String> {
         }
         let mut raw = String::new();
         let mut escaped = false;
-        while let Some(n) = chars.next() {
+        for n in chars.by_ref() {
             if escaped {
                 raw.push('\\');
                 raw.push(n);
@@ -180,7 +180,7 @@ pub fn parse_attributes(rest: &str, bracketed: bool) -> (Vec<(String, String)>, 
                 chars.next();
                 let mut raw = String::new();
                 let mut escaped = false;
-                while let Some((_, c)) = chars.next() {
+                for (_, c) in chars.by_ref() {
                     if escaped {
                         raw.push('\\');
                         raw.push(c);
@@ -255,10 +255,10 @@ pub fn parse_expected_tokens(text: &str) -> Result<Vec<ExpectedToken>, String> {
         };
         let token = match kind {
             "Doctype" => {
-                if rest.starts_with('"') {
+                if let Some(after_quote) = rest.strip_prefix('"') {
                     // `"html" PUBLIC "pub" "sys"` — the keyword-and-quote
                     // notation used by c39.
-                    let end = rest[1..]
+                    let end = after_quote
                         .find('"')
                         .map(|i| i + 2) // +1 for the skipped opening quote, +1 for the closing one
                         .unwrap_or(rest.len());
@@ -414,7 +414,7 @@ fn tokens_match(expected: &ExpectedToken, actual: &ExpectedToken) -> bool {
         ) => {
             name == an
                 && (attrs.is_empty() || attrs == aa)
-                && self_closing.map_or(true, |sc| Some(sc) == *asc)
+                && self_closing.is_none_or(|sc| Some(sc) == *asc)
         }
         (e, a) => e == a,
     }
@@ -505,8 +505,8 @@ fn parse_doctype_outline(text: &str) -> OutlineKind {
             public: get("public"),
             system: get("system"),
         }
-    } else if inner.starts_with('"') {
-        let end = inner[1..].find('"').map(|i| i + 2).unwrap_or(inner.len());
+    } else if let Some(after_quote) = inner.strip_prefix('"') {
+        let end = after_quote.find('"').map(|i| i + 2).unwrap_or(inner.len());
         let quoted = quoted_strings(&inner[end..]);
         OutlineKind::Doctype {
             name: unquote(&inner[..end]).to_ascii_lowercase(),
@@ -616,6 +616,13 @@ pub fn actual_outline(doc: &Document) -> Vec<OutlineNode> {
             },
             Some(NodeData::Text(text)) => OutlineKind::Text(text.clone()),
             Some(NodeData::Comment(data)) => OutlineKind::Comment(data.clone()),
+            Some(NodeData::DocumentFragment) => {
+                // A fragment container is transparent: outline its children.
+                for &child in doc.children(id) {
+                    walk(doc, child, depth, out);
+                }
+                return;
+            }
             None => return,
         };
         out.push(OutlineNode { depth, kind });

@@ -724,8 +724,8 @@ mod tests {
     fn manual_transport_dedups_by_id_and_honors_fetch_since() {
         let mut transport = ManualTransport::new();
         let record = ChangeRecord::new(3, "c", "k", vec![1], 1, "dev-b");
-        transport.push(&[record.clone()]).unwrap();
-        transport.push(&[record.clone()]).unwrap();
+        transport.push(std::slice::from_ref(&record)).unwrap();
+        transport.push(std::slice::from_ref(&record)).unwrap();
         assert_eq!(transport.stored().len(), 1);
         assert_eq!(transport.fetch_since(3).unwrap().len(), 0);
         assert_eq!(transport.fetch_since(2).unwrap().len(), 1);

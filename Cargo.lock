@@ -992,6 +992,7 @@ dependencies = [
 name = "gudea-tests"
 version = "0.1.0"
 dependencies = [
+ "gudea-a11y",
  "gudea-css",
  "gudea-dom",
  "gudea-engine",

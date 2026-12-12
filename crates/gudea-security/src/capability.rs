@@ -134,7 +134,7 @@ impl OriginScope {
             OriginScope::Site {
                 scheme,
                 registrable_domain: domain,
-            } => &origin.scheme() == scheme && registrable_domain(origin.host()) == *domain,
+            } => origin.scheme() == scheme && registrable_domain(origin.host()) == *domain,
             OriginScope::Any => true,
         }
     }

@@ -15,21 +15,16 @@ use crate::platform::Platform;
 use crate::sandbox_plan::SandboxPlan;
 
 /// Environment policy for a (hypothetical) child process.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum EnvPolicy {
     /// Start with no environment variables at all.
+    #[default]
     Empty,
     /// Start empty, then allow only the listed variable names.
     AllowList(BTreeSet<String>),
     /// Inherit the whole environment. Explicit, discouraged opt-in; still
     /// only data — nothing is inherited by this crate.
     InheritAll,
-}
-
-impl Default for EnvPolicy {
-    fn default() -> Self {
-        Self::Empty
-    }
 }
 
 impl EnvPolicy {

@@ -75,9 +75,7 @@ impl Origin {
         if !valid_scheme(&scheme) {
             return Err(OriginError::InvalidScheme(scheme));
         }
-        let authority_end = rest
-            .find(|c| c == '/' || c == '?' || c == '#')
-            .unwrap_or(rest.len());
+        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
         let authority = &rest[..authority_end];
         // User info is not part of an origin; everything up to the last '@'
         // is discarded.

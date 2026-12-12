@@ -144,10 +144,10 @@ pub(crate) fn specified_content_height(
     let raw = match style.height {
         SizeValue::Auto => return None,
         SizeValue::Px(v) => v,
-        SizeValue::Percent(p) => match cb_height {
-            Some(h) => p * h / 100.0,
-            None => return None,
-        },
+        SizeValue::Percent(p) => {
+            let h = cb_height?;
+            p * h / 100.0
+        }
     };
     Some(match style.box_sizing {
         BoxSizing::ContentBox => raw.max(0.0),

@@ -10,17 +10,24 @@
 //!
 //! * `grid-template-columns` / `grid-template-rows` track breadths: non-negative
 //!   `<length>` in `px`, non-negative `<percentage>`, positive `<number>fr`,
-//!   and `repeat(<positive integer>, <one breadth>)`.
+//!   `minmax(<inflexible>, <breadth>)` (see below), and
+//!   `repeat(<positive integer>, <one breadth>)`.
 //! * `grid-column-start` / `grid-column-end` / `grid-row-start` /
 //!   `grid-row-end`: `auto`, a non-zero `<integer>` line number (negative
 //!   numbers count from the end of the *explicit* grid), or `span
 //!   <positive integer>`.
 //!
-//! `auto` as a track breadth is reserved for internally synthesized implicit
-//! rows (`TrackBreadth::Auto`); it is **not** accepted from authored CSS in
-//! this milestone. `minmax()`, `fit-content()`, `auto-fit`/`auto-fill`, named
-//! lines/areas, `[line-name]` brackets and `masonry` are invalid declarations
-//! here (`None`), never guessed.
+//! `auto` as a bare track breadth is reserved for internally synthesized
+//! implicit rows (`TrackBreadth::Auto`); it is **not** accepted from authored
+//! CSS as a top-level track. Inside `minmax()` bounds, however, `auto` is
+//! accepted on either side (`TrackBound::Auto`). Per the CSS Grid grammar the
+//! `minmax()` minimum must be inflexible, so a `<number>fr` minimum is an
+//! invalid declaration here (`None`); the maximum may be `px`, percentage,
+//! `fr`, unitless `0`, or `auto`. Bounds must be plain (non-math) values:
+//! `calc()`/`min()`/`max()`/`clamp()` inside `minmax()` and nested `minmax()`
+//! are rejected. `fit-content()`, `auto-fit`/`auto-fill`, named lines/areas,
+//! `[line-name]` brackets and `masonry` are invalid declarations here
+//! (`None`), never guessed.
 //!
 //! A track list is stored in a fixed-capacity, [`Copy`] array
 //! ([`MAX_TRACKS`]) so it can live in the frozen, `Copy`
@@ -31,6 +38,28 @@ use crate::{Token, Tokenizer};
 
 /// Maximum number of tracks per axis representable in a computed style.
 pub const MAX_TRACKS: usize = 16;
+
+/// One bound of a `minmax(min, max)` track breadth.
+///
+/// This is deliberately non-recursive (no `Box`, no nested `minmax()`): a
+/// bound is a plain breadth or `auto`. It mirrors [`TrackBreadth`]'s plain
+/// variants and converts to one via `From` (see the `impl From<TrackBound>
+/// for TrackBreadth` below), which is how layout — whose own bound
+/// representation is the engine `TrackBreadth` — consumes it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TrackBound {
+    /// An absolute `px` length (non-negative; unitless `0` parses as this).
+    Px(f32),
+    /// A percentage of the grid container's content-box size in that axis
+    /// (non-negative).
+    Percent(f32),
+    /// A flexible fraction of the leftover definite space (strictly positive).
+    /// Only valid as a `minmax()` **maximum**: a flexible minimum is invalid
+    /// (see the module docs), so the parser rejects `minmax(<fr>, …)`.
+    Fr(f32),
+    /// Content-sized bound (`auto` inside `minmax()`).
+    Auto,
+}
 
 /// One explicit track breadth of the supported subset.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -43,8 +72,30 @@ pub enum TrackBreadth {
     /// A flexible fraction of the leftover definite space (strictly positive).
     Fr(f32),
     /// Content-sized track. Used for internally synthesized implicit rows;
-    /// not accepted as an authored CSS value in this milestone.
+    /// not accepted as a bare authored CSS track value, but accepted as a
+    /// `minmax()` bound (via [`TrackBound::Auto`]).
     Auto,
+    /// `minmax(min, max)`. The minimum is inflexible (`Px`/`Percent`/`Auto`
+    /// when produced by the parser); the maximum may also be `Fr`.
+    MinMax {
+        /// The minimum breadth constraint.
+        min: TrackBound,
+        /// The maximum breadth constraint.
+        max: TrackBound,
+    },
+}
+
+impl From<TrackBound> for TrackBreadth {
+    /// Maps a plain `minmax()` bound to the matching plain breadth, so bound
+    /// consumers that use `TrackBreadth` (layout) can share one code path.
+    fn from(value: TrackBound) -> Self {
+        match value {
+            TrackBound::Px(v) => TrackBreadth::Px(v),
+            TrackBound::Percent(v) => TrackBreadth::Percent(v),
+            TrackBound::Fr(v) => TrackBreadth::Fr(v),
+            TrackBound::Auto => TrackBreadth::Auto,
+        }
+    }
 }
 
 /// A fixed-capacity, [`Copy`] list of track breadths.
@@ -106,21 +157,16 @@ impl Default for TrackList {
 }
 
 /// One `grid-*-start` / `grid-*-end` value of the supported subset.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum GridLine {
     /// `auto` (or an omitted/end-of-grid placement).
+    #[default]
     Auto,
     /// A non-zero line number. Negative values count from the end of the
     /// explicit grid (`-1` is the last line).
     Line(i16),
     /// `span N` with `N > 0`.
     Span(u16),
-}
-
-impl Default for GridLine {
-    fn default() -> Self {
-        GridLine::Auto
-    }
 }
 
 /// Tokenizes `input`, returning significant tokens or `None` on lexical error.
@@ -138,6 +184,27 @@ fn tokens(input: &str) -> Option<Vec<Token>> {
     )
 }
 
+/// Parses one plain `minmax()` bound from the front of `toks`.
+/// Returns the bound and how many tokens it consumed (always one today:
+/// bounds are single-dimension/percentage/number/`auto` tokens; math
+/// functions and nested `minmax()` are not bounds here).
+fn bound(toks: &[Token]) -> Option<(TrackBound, usize)> {
+    match toks.first()? {
+        Token::Dimension { value, unit, .. } => match unit.to_ascii_lowercase().as_str() {
+            "px" if *value >= 0.0 => Some((TrackBound::Px(*value as f32), 1)),
+            "fr" if *value > 0.0 => Some((TrackBound::Fr(*value as f32), 1)),
+            _ => None,
+        },
+        Token::Percentage { value, .. } if *value >= 0.0 => {
+            Some((TrackBound::Percent(*value as f32), 1))
+        }
+        // Unitless zero is a valid length per CSS, but `0fr` is explicitly not.
+        Token::Number { value, .. } if *value == 0.0 => Some((TrackBound::Px(0.0), 1)),
+        Token::Ident(name) if name.eq_ignore_ascii_case("auto") => Some((TrackBound::Auto, 1)),
+        _ => None,
+    }
+}
+
 /// Parses one track breadth from the front of `toks`.
 /// Returns the breadth and how many tokens it consumed.
 fn breadth(toks: &[Token]) -> Option<(TrackBreadth, usize)> {
@@ -152,6 +219,25 @@ fn breadth(toks: &[Token]) -> Option<(TrackBreadth, usize)> {
         }
         // Unitless zero is a valid length per CSS, but `0fr` is explicitly not.
         Token::Number { value, .. } if *value == 0.0 => Some((TrackBreadth::Px(0.0), 1)),
+        // minmax(<inflexible>, <breadth>): an `fr` minimum is invalid per the
+        // CSS Grid grammar (documented choice); layout still tolerates an
+        // `fr` minimum in programmatically built lists.
+        Token::Function(name) if name.eq_ignore_ascii_case("minmax") => {
+            let (min, min_used) = bound(toks.get(1..)?)?;
+            if matches!(min, TrackBound::Fr(_)) {
+                return None;
+            }
+            let comma_at = 1 + min_used;
+            if !matches!(toks.get(comma_at), Some(Token::Comma)) {
+                return None;
+            }
+            let (max, max_used) = bound(toks.get(comma_at + 1..)?)?;
+            let rparen_at = comma_at + 1 + max_used;
+            if !matches!(toks.get(rparen_at), Some(Token::RParen)) {
+                return None;
+            }
+            Some((TrackBreadth::MinMax { min, max }, rparen_at + 1))
+        }
         _ => None,
     }
 }
@@ -169,10 +255,13 @@ pub fn parse_track_list_tokens(toks: &[Token]) -> Option<TrackList> {
     let mut out: Vec<TrackBreadth> = Vec::new();
     let mut i = 0usize;
     while i < toks.len() {
-        if let Token::Function(name) = &toks[i] {
-            if !name.eq_ignore_ascii_case("repeat") {
-                return None;
-            }
+        // Only `repeat()` is expanded here; every other function (including
+        // `minmax()`) falls through to `breadth()`, which accepts `minmax()`
+        // and rejects the rest. `repeat()` containing `minmax()` works
+        // because it expands the single breadth `breadth()` parses.
+        let is_repeat =
+            matches!(&toks[i], Token::Function(name) if name.eq_ignore_ascii_case("repeat"));
+        if is_repeat {
             // repeat(<integer>, <breadth>)
             let count = match toks.get(i + 1) {
                 Some(Token::Number {
@@ -293,11 +382,90 @@ mod tests {
     }
 
     #[test]
+    fn track_list_parses_minmax() {
+        let list = parse_track_list("minmax(100px, 1fr) 200px").expect("valid minmax list");
+        assert_eq!(
+            list.as_slice(),
+            &[
+                TrackBreadth::MinMax {
+                    min: TrackBound::Px(100.0),
+                    max: TrackBound::Fr(1.0),
+                },
+                TrackBreadth::Px(200.0),
+            ]
+        );
+        // Case-insensitive name; unitless zero and `auto` bounds.
+        let bounds = parse_track_list("MINMAX(0, 2fr) minmax(10%, auto) minmax(auto, 50px)")
+            .expect("valid bound variants");
+        assert_eq!(
+            bounds.as_slice(),
+            &[
+                TrackBreadth::MinMax {
+                    min: TrackBound::Px(0.0),
+                    max: TrackBound::Fr(2.0),
+                },
+                TrackBreadth::MinMax {
+                    min: TrackBound::Percent(10.0),
+                    max: TrackBound::Auto,
+                },
+                TrackBreadth::MinMax {
+                    min: TrackBound::Auto,
+                    max: TrackBound::Px(50.0),
+                },
+            ]
+        );
+        // A bound converts to the matching plain breadth (layout's model).
+        assert_eq!(
+            TrackBreadth::from(TrackBound::Fr(3.0)),
+            TrackBreadth::Fr(3.0)
+        );
+        assert_eq!(TrackBreadth::from(TrackBound::Auto), TrackBreadth::Auto);
+    }
+
+    #[test]
+    fn track_list_expands_repeat_of_minmax() {
+        let list = parse_track_list("repeat(2, minmax(0, 1fr))").expect("valid repeat minmax");
+        assert_eq!(
+            list.as_slice(),
+            &[
+                TrackBreadth::MinMax {
+                    min: TrackBound::Px(0.0),
+                    max: TrackBound::Fr(1.0),
+                },
+                TrackBreadth::MinMax {
+                    min: TrackBound::Px(0.0),
+                    max: TrackBound::Fr(1.0),
+                },
+            ]
+        );
+        let mixed = parse_track_list("repeat(2, minmax(100px, 1fr)) 50px")
+            .expect("repeat minmax before a plain track");
+        assert_eq!(mixed.len(), 3);
+        assert_eq!(mixed.get(2), Some(TrackBreadth::Px(50.0)));
+    }
+
+    #[test]
+    fn track_list_rejects_malformed_minmax() {
+        // Documented validation choice: an `fr` minimum is invalid.
+        assert_eq!(parse_track_list("minmax(1fr, 2fr)"), None);
+        assert_eq!(parse_track_list("minmax(100px)"), None); // missing max
+        assert_eq!(parse_track_list("minmax(100px,)"), None); // missing max value
+        assert_eq!(parse_track_list("minmax(, 1fr)"), None); // missing min
+        assert_eq!(parse_track_list("minmax(100px 1fr)"), None); // missing comma
+        assert_eq!(parse_track_list("minmax(100px, 1fr, 2fr)"), None); // extra arg
+        assert_eq!(parse_track_list("minmax(100px, 1fr"), None); // unterminated
+        assert_eq!(parse_track_list("minmax(minmax(0, 1fr), 2fr)"), None); // nested
+        assert_eq!(parse_track_list("minmax(-10px, 1fr)"), None); // negative min
+        assert_eq!(parse_track_list("minmax(10em, 1fr)"), None); // unsupported unit
+        assert_eq!(parse_track_list("minmax(100px, 0fr)"), None); // zero flex max
+    }
+
+    #[test]
     fn track_list_rejects_values_outside_subset() {
         assert_eq!(parse_track_list("1fr 0fr"), None);
         assert_eq!(parse_track_list("repeat(0, 10px)"), None);
         assert_eq!(parse_track_list("repeat(2 10px)"), None); // missing comma
-        assert_eq!(parse_track_list("minmax(10px, 1fr)"), None);
+        assert_eq!(parse_track_list("auto"), None); // bare `auto` track stays reserved
         assert_eq!(parse_track_list("auto-fit"), None);
         assert_eq!(parse_track_list("-3px"), None);
         assert_eq!(parse_track_list("10em"), None);

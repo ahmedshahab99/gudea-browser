@@ -66,7 +66,7 @@ pub use animation::{
     TransitionList, TransitionSpec, MAX_ANIMATIONS, MAX_LAYERS, MAX_TRANSITIONS, NAME_LEN,
 };
 pub use container::{matches_container_condition, ContainerSize};
-pub use gudea_css::{GridLine, TrackBreadth, TrackList};
+pub use gudea_css::{GridLine, TrackBound, TrackBreadth, TrackList};
 pub use interpolation::{
     interpolate, interpolate_timed, is_animatable_property, lerp_color, lerp_size, AnimationClock,
     TransitionDriver,

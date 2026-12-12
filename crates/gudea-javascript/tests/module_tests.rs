@@ -4,7 +4,7 @@
 //! real source strings; results come only from actual `cargo test` runs.
 
 use gudea_javascript::interp::call_raw;
-use gudea_javascript::value::{JsObject, NativeFn, ObjectKind, Property};
+use gudea_javascript::value::{JsObject, NativeCallback, NativeFn, ObjectKind, Property};
 use gudea_javascript::{
     eval_module, eval_module_with_hosts, eval_modules, eval_program, JsErrorKind, ModuleGraph,
     ModuleNamespace, Value,
@@ -359,7 +359,7 @@ fn star_reexport_chain_converges() {
 
 fn host_logger(log: Rc<RefCell<Vec<String>>>) -> Value {
     let obj = JsObject::ordinary(None);
-    let callback: Rc<dyn Fn(Option<Value>, &[Value]) -> Result<Value, gudea_javascript::JsError>> = {
+    let callback: NativeCallback = {
         let log = log.clone();
         Rc::new(move |_this, args| {
             let message = args

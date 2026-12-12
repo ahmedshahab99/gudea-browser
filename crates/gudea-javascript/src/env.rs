@@ -81,14 +81,20 @@ pub enum BindingKind {
     Import,
 }
 
+/// Read-through closure for an [`Accessor`] slot: reads the current value
+/// from its source binding.
+pub type AccessorGetter = Rc<dyn Fn() -> Result<Value, JsError>>;
+/// Write-through closure for an [`Accessor`] slot.
+pub type AccessorSetter = Rc<dyn Fn(Value) -> Result<(), JsError>>;
+
 /// A live binding slot: reads (and optional writes) go through closures
 /// instead of a stored value. Used by the ES module runtime for imports.
 #[derive(Clone)]
 pub struct Accessor {
     /// Read the current value from the source binding.
-    pub get: Rc<dyn Fn() -> Result<Value, JsError>>,
+    pub get: AccessorGetter,
     /// Write-through, when the binding is writable. `None` = read-only.
-    pub set: Option<Rc<dyn Fn(Value) -> Result<(), JsError>>>,
+    pub set: Option<AccessorSetter>,
 }
 
 impl fmt::Debug for Accessor {

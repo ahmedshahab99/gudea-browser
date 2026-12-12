@@ -326,7 +326,7 @@ fn choose_container(
                 *count += 1;
                 let score = scores.get(&id).copied().unwrap_or(0);
                 let slot = if is_div { &mut *div } else { &mut *strong };
-                if slot.map_or(true, |(best, _)| score > best) {
+                if slot.is_none_or(|(best, _)| score > best) {
                     *slot = Some((score, id));
                 }
             }

@@ -285,7 +285,9 @@ fn inject_form_overlay_tolerates_empty_and_malformed_documents() {
 fn count_color(page: &gudea_browser::RenderedPage, rgb: (u8, u8, u8)) -> usize {
     page.canvas
         .pixels()
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .filter(|px| px[0] == rgb.0 && px[1] == rgb.1 && px[2] == rgb.2)
         .count()
 }
@@ -321,7 +323,9 @@ fn rendered_form_has_more_non_white_pixels_than_plain_page() {
     let non_white = |page: &gudea_browser::RenderedPage| {
         page.canvas
             .pixels()
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .filter(|px| px[0] != 255 || px[1] != 255 || px[2] != 255)
             .count()
     };

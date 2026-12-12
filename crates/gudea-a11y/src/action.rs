@@ -27,6 +27,11 @@
 //!   both build to `expanded == false`), so `Expand` on a collapsed
 //!   button/link is an intentional over-approximation; a host that knows
 //!   better can simply not offer the action.
+//! * [`SetValue`](AxAction::SetValue) — set the value of a
+//!   [`TextBox`](crate::AxRole::TextBox) node. The pure core only validates
+//!   (the [`AxActionOutcome`] carries no payload); the actual value is
+//!   applied by [`dispatch`](crate::dispatch), which pairs this validation
+//!   with a real DOM mutation.
 //!
 //! ## Validation order
 //!
@@ -34,13 +39,13 @@
 //!
 //! 1. [`NotFound`](AxActionError::NotFound) — the key resolves to no node.
 //! 2. [`Hidden`](AxActionError::Hidden) — the node, or any ancestor, has
-//!     `hidden` set. (Trees from [`build_tree`](crate::build_tree) omit
-//!     hidden subtrees entirely, so this applies to hand-built or
-//!     incrementally updated trees.)
+//!    `hidden` set. (Trees from [`build_tree`](crate::build_tree) omit
+//!    hidden subtrees entirely, so this applies to hand-built or
+//!    incrementally updated trees.)
 //! 3. [`Disabled`](AxActionError::Disabled) — the node itself has
-//!     `disabled` set.
+//!    `disabled` set.
 //! 4. [`UnsupportedAction`](AxActionError::UnsupportedAction) — the action
-//!     is not supported by the node's role/state (see above).
+//!    is not supported by the node's role/state (see above).
 
 use std::fmt;
 
@@ -58,6 +63,9 @@ pub enum AxAction {
     Expand,
     /// Collapse an expanded disclosure node.
     Collapse,
+    /// Set the value of a text-entry node (validation only in this core;
+    /// [`crate::dispatch`] applies the value to the DOM).
+    SetValue,
 }
 
 impl fmt::Display for AxAction {
@@ -67,6 +75,7 @@ impl fmt::Display for AxAction {
             AxAction::Activate => "activate",
             AxAction::Expand => "expand",
             AxAction::Collapse => "collapse",
+            AxAction::SetValue => "set-value",
         };
         f.write_str(name)
     }
@@ -159,6 +168,7 @@ fn is_supported(action: AxAction, role: AxRole, state: crate::model::AxState) ->
         // state allows. See the module documentation for the caveat.
         AxAction::Expand => !state.expanded && matches!(role, AxRole::Button | AxRole::Link),
         AxAction::Collapse => state.expanded && matches!(role, AxRole::Button | AxRole::Link),
+        AxAction::SetValue => matches!(role, AxRole::TextBox),
     }
 }
 
@@ -366,6 +376,55 @@ mod tests {
                 role: AxRole::Button,
             })
         );
+    }
+
+    #[test]
+    fn set_value_succeeds_only_on_textbox() {
+        let tree = test_tree(
+            ax(0),
+            vec![
+                test_node(
+                    0,
+                    AxRole::Document,
+                    "",
+                    "",
+                    AxState::default(),
+                    None,
+                    None,
+                    vec![ax(1)],
+                ),
+                test_node(
+                    1,
+                    AxRole::TextBox,
+                    "Name",
+                    "",
+                    state(true, false, false, false),
+                    None,
+                    Some(ax(0)),
+                    vec![],
+                ),
+            ],
+            &[],
+        );
+        assert_eq!(
+            apply(&tree, &button_key(), AxAction::SetValue),
+            Ok(AxActionOutcome {
+                key: button_key(),
+                action: AxAction::SetValue,
+                role: AxRole::TextBox,
+            })
+        );
+        // A button cannot take a value.
+        let tree = button_tree(state(true, false, false, false), &[]);
+        assert_eq!(
+            apply(&tree, &button_key(), AxAction::SetValue),
+            Err(AxActionError::UnsupportedAction {
+                key: button_key(),
+                action: AxAction::SetValue,
+                role: AxRole::Button,
+            })
+        );
+        assert_eq!(AxAction::SetValue.to_string(), "set-value");
     }
 
     #[test]

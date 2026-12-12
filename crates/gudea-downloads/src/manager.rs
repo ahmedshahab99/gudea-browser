@@ -54,7 +54,7 @@ impl ByteRange {
 
     /// `true` when the range is empty (nothing left to fetch).
     pub fn is_empty(&self) -> bool {
-        self.end.map_or(false, |e| e < self.start)
+        self.end.is_some_and(|e| e < self.start)
     }
 
     /// A textual HTTP `Range` header value, e.g. `"bytes=500-999"`.

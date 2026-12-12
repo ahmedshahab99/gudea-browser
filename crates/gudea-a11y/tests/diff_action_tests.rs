@@ -25,9 +25,10 @@ fn updated(key: AxKey, changed: AxUpdateFlags) -> AxChange {
 }
 
 fn block_style() -> ComputedStyle {
-    let mut style = ComputedStyle::default();
-    style.display = DisplayMode::Block;
-    style
+    ComputedStyle {
+        display: DisplayMode::Block,
+        ..ComputedStyle::default()
+    }
 }
 
 fn layout_of(doc: &Document, styles: &StyleMap) -> LayoutResult {

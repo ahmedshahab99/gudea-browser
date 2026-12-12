@@ -352,9 +352,11 @@ mod tests {
 
     #[test]
     fn display_and_position_come_from_the_computed_style() {
-        let mut style = ComputedStyle::default();
-        style.display = DisplayMode::Flex;
-        style.position = PositionMode::Absolute;
+        let style = ComputedStyle {
+            display: DisplayMode::Flex,
+            position: PositionMode::Absolute,
+            ..ComputedStyle::default()
+        };
         let rows = inspect_style(&style);
         assert_eq!(find_row(&rows, "display").unwrap().value, "Flex");
         assert_eq!(find_row(&rows, "position").unwrap().value, "Absolute");
@@ -362,19 +364,21 @@ mod tests {
 
     #[test]
     fn box_model_rows_show_resolved_sizes() {
-        let mut style = ComputedStyle::default();
-        style.width = SizeValue::Percent(50.0);
-        style.margin = EdgeSizes {
-            top: SizeValue::Px(1.0),
-            right: SizeValue::Px(2.0),
-            bottom: SizeValue::Px(3.0),
-            left: SizeValue::Px(4.0),
-        };
-        style.padding = EdgeF32 {
-            top: 5.0,
-            right: 6.0,
-            bottom: 7.0,
-            left: 8.0,
+        let style = ComputedStyle {
+            width: SizeValue::Percent(50.0),
+            margin: EdgeSizes {
+                top: SizeValue::Px(1.0),
+                right: SizeValue::Px(2.0),
+                bottom: SizeValue::Px(3.0),
+                left: SizeValue::Px(4.0),
+            },
+            padding: EdgeF32 {
+                top: 5.0,
+                right: 6.0,
+                bottom: 7.0,
+                left: 8.0,
+            },
+            ..ComputedStyle::default()
         };
         let rows = inspect_style(&style);
         assert_eq!(find_row(&rows, "width").unwrap().value, "50%");
@@ -416,9 +420,11 @@ mod tests {
 
     #[test]
     fn font_rows_reflect_computed_values() {
-        let mut style = ComputedStyle::default();
-        style.font_size = 24.0;
-        style.font_weight = 700;
+        let style = ComputedStyle {
+            font_size: 24.0,
+            font_weight: 700,
+            ..ComputedStyle::default()
+        };
         assert_eq!(
             find_row(&inspect_style(&style), "font-size").unwrap().value,
             "24"
@@ -433,12 +439,14 @@ mod tests {
 
     #[test]
     fn flex_grid_float_and_clear_are_listed() {
-        let mut style = ComputedStyle::default();
-        style.flex_direction = FlexDirection::Column;
-        style.align_items = AlignItems::Center;
-        style.float = Float::Left;
-        style.clear = Clear::Both;
-        style.overflow_x = OverflowMode::Hidden;
+        let style = ComputedStyle {
+            flex_direction: FlexDirection::Column,
+            align_items: AlignItems::Center,
+            float: Float::Left,
+            clear: Clear::Both,
+            overflow_x: OverflowMode::Hidden,
+            ..ComputedStyle::default()
+        };
         let rows = inspect_style(&style);
         assert_eq!(find_row(&rows, "flex-direction").unwrap().value, "Column");
         assert_eq!(find_row(&rows, "align-items").unwrap().value, "Center");
@@ -450,8 +458,10 @@ mod tests {
 
     #[test]
     fn rows_serialize_to_json() {
-        let mut style = ComputedStyle::default();
-        style.float = Float::Right;
+        let style = ComputedStyle {
+            float: Float::Right,
+            ..ComputedStyle::default()
+        };
         let json = rows_to_json(&inspect_style(&style));
         assert!(json.starts_with('['));
         assert!(json.contains("\"property\":\"float\""));

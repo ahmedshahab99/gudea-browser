@@ -196,7 +196,7 @@ fn collect_hides<'d, 'a>(
     let element_id: Option<&'a str> = doc.attribute(id, "id");
     // Copy the caller's chain: `Element` is `Copy`, and this local vector is
     // the slice the new `Element` borrows for its `ancestors` field.
-    let ancestor_slice: Vec<Element<'a>> = ancestors.iter().copied().collect();
+    let ancestor_slice: Vec<Element<'a>> = ancestors.to_vec();
     let element = Element::with_ancestors(tag, element_id, &classes, &ancestor_slice);
 
     if policy.check_element(&element).action == Action::Block {

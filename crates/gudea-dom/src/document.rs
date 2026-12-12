@@ -29,6 +29,7 @@ impl Document {
             data: NodeData::Document,
             parent: None,
             children: Vec::new(),
+            template_contents: None,
         };
         Document {
             nodes: vec![root_node],
@@ -144,6 +145,48 @@ impl Document {
             public_id: public_id.to_string(),
             system_id: system_id.to_string(),
         })
+    }
+
+    /// Creates a detached document-fragment container node.
+    ///
+    /// This is the node type used as a `<template>` element's content owner
+    /// (see [`Document::template_contents`]).
+    pub fn create_document_fragment(&mut self) -> NodeId {
+        self.alloc(NodeData::DocumentFragment)
+    }
+
+    /// Returns the content fragment of a `<template>` element, creating it on
+    /// first use.
+    ///
+    /// Following the HTML standard, a template element's children are stored
+    /// in a separate document fragment (`HTMLTemplateElement.content`) rather
+    /// than under the element itself. The fragment is a detached container
+    /// node (no parent, never linked into the tree) remembered on the template
+    /// node; the template element itself has no children.
+    ///
+    /// Returns `None` for non-elements and for elements whose tag name is not
+    /// `template`.
+    pub fn template_contents(&mut self, id: NodeId) -> Option<NodeId> {
+        match self.data(id) {
+            Some(NodeData::Element {
+                tag_name,
+                namespace,
+                ..
+            }) if tag_name == "template" && *namespace == Namespace::Html => {}
+            _ => return None,
+        }
+        if let Some(existing) = self.nodes[id.index()].template_contents {
+            return Some(existing);
+        }
+        let fragment = self.create_document_fragment();
+        self.nodes[id.index()].template_contents = Some(fragment);
+        Some(fragment)
+    }
+
+    /// Read-only variant of [`Document::template_contents`]: returns the
+    /// template contents fragment if one was already created.
+    pub fn template_contents_of(&self, id: NodeId) -> Option<NodeId> {
+        self.nodes.get(id.index()).and_then(|n| n.template_contents)
     }
 
     /// Appends `child` as the last child of `parent`.
@@ -602,6 +645,7 @@ impl Document {
             data,
             parent: None,
             children: Vec::new(),
+            template_contents: None,
         });
         NodeId(id)
     }

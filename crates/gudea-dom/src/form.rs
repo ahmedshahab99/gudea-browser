@@ -240,7 +240,7 @@ impl Document {
 
 fn is_named(doc: &Document, id: NodeId, name: &str) -> bool {
     doc.tag_name(id)
-        .map_or(false, |t| t.eq_ignore_ascii_case(name))
+        .is_some_and(|t| t.eq_ignore_ascii_case(name))
 }
 
 /// Nearest ancestor `form` element. A `form` itself has no owner.
@@ -267,7 +267,7 @@ fn disabled(doc: &Document, id: NodeId) -> bool {
                 .iter()
                 .copied()
                 .find(|&child| is_named(doc, child, "legend"));
-            let in_legend = first_legend.map_or(false, |legend| {
+            let in_legend = first_legend.is_some_and(|legend| {
                 let mut cursor = Some(id);
                 while let Some(node) = cursor {
                     if node == legend {

@@ -157,7 +157,7 @@ pub use image::{
     decode_image, placeholder_image, render_to_canvas, render_to_file, write_png, write_ppm,
     DecodedImage, ImageError, RgbaImage,
 };
-pub use raster::{shadow_mask, Canvas, Rasterizer, ShadowMask};
+pub use raster::{shadow_mask, Canvas, Rasterizer, ShadowMask, ShadowSpec, TransformContext};
 
 #[cfg(test)]
 mod tests;

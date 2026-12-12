@@ -209,10 +209,10 @@ fn set_this(this: &Option<Value>, method: &str) -> Result<Rc<RefCell<SetState>>,
 
 /// Spec `CanonicalizeNumericValue` for keys: `-0` becomes `+0`.
 fn normalize_key(v: Value) -> Value {
-    match v {
-        Value::Number(n) if n == 0.0 => Value::Number(0.0),
-        other => other,
+    if matches!(v, Value::Number(n) if n == 0.0) {
+        return Value::Number(0.0);
     }
+    v
 }
 
 fn map_insert(state: &Rc<RefCell<MapState>>, key: Value, value: Value) {

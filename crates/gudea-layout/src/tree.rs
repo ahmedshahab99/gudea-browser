@@ -88,10 +88,14 @@ fn build_node(
             b.text = Some(text.clone());
             Some((b, Level::Inline))
         }
-        NodeData::Document => {
-            // The document node acts as a block container with initial style.
-            let mut style = ComputedStyle::default();
-            style.display = DisplayMode::Block;
+        NodeData::Document | NodeData::DocumentFragment => {
+            // The document node acts as a block container with initial style
+            // (a template contents fragment is likewise a transparent block
+            // container when laid out directly).
+            let style = ComputedStyle {
+                display: DisplayMode::Block,
+                ..ComputedStyle::default()
+            };
             let mut b = LayoutBox::new(BoxKind::Block, style, Some(id));
             b.children = build_children(doc, id, styles, &style, BoxKind::Block, images);
             Some((b, Level::Block))
@@ -147,7 +151,7 @@ fn build_node(
                 let cached = images
                     .get(&src)
                     .cloned()
-                    .unwrap_or_else(|| CachedImage::broken());
+                    .unwrap_or_else(CachedImage::broken);
                 let aw = parse_length_attr(doc.attribute(id, "width"));
                 let ah = parse_length_attr(doc.attribute(id, "height"));
                 b.image = Some(ImageBox::from_cached(&src, &cached, aw, ah));

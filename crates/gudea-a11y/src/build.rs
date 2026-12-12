@@ -60,7 +60,7 @@ impl<'a> Ctx<'a> {
         if self
             .doc
             .attribute(id, "type")
-            .map_or(false, |v| v.trim().eq_ignore_ascii_case("hidden"))
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("hidden"))
         {
             return true;
         }
@@ -219,7 +219,7 @@ fn compute_state(doc: &Document, id: NodeId, role: AxRole) -> AxState {
     let tabindex_focusable = doc
         .attribute(id, "tabindex")
         .and_then(|v| v.trim().parse::<i32>().ok())
-        .map_or(false, |n| n >= 0);
+        .is_some_and(|n| n >= 0);
     let focusable = !disabled
         && (tabindex_focusable
             || matches!(
@@ -316,14 +316,16 @@ fn visible_text(doc: &Document, id: NodeId, ctx: &Ctx<'_>) -> String {
     match doc.data(id) {
         Some(NodeData::Text(text)) => text.clone(),
         Some(NodeData::Comment(_)) | Some(NodeData::Doctype { .. }) | None => String::new(),
-        Some(NodeData::Document) | Some(NodeData::Element { .. }) => {
+        Some(NodeData::Document)
+        | Some(NodeData::DocumentFragment)
+        | Some(NodeData::Element { .. }) => {
             if ctx.is_hidden(id) {
                 return String::new();
             }
             let mut out = String::new();
             if doc
                 .tag_name(id)
-                .map_or(false, |t| t.eq_ignore_ascii_case("img"))
+                .is_some_and(|t| t.eq_ignore_ascii_case("img"))
             {
                 if let Some(alt) = attr_trimmed(doc, id, "alt") {
                     out.push_str(&alt);
@@ -342,7 +344,7 @@ fn element_by_id(doc: &Document, target: &str) -> Option<NodeId> {
         for &child in doc.children(id) {
             if doc
                 .attribute(child, "id")
-                .map_or(false, |value| value == target)
+                .is_some_and(|value| value == target)
             {
                 return Some(child);
             }
@@ -363,7 +365,7 @@ fn attr_trimmed(doc: &Document, id: NodeId, name: &str) -> Option<String> {
 
 fn attr_is_true(doc: &Document, id: NodeId, name: &str) -> bool {
     doc.attribute(id, name)
-        .map_or(false, |value| value.trim().eq_ignore_ascii_case("true"))
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("true"))
 }
 
 fn is_display_none_inline(style: Option<&str>) -> bool {

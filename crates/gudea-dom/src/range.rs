@@ -68,6 +68,7 @@ pub struct Range {
 fn max_offset(doc: &Document, node: NodeId) -> usize {
     match doc.data(node) {
         Some(NodeData::Document) | Some(NodeData::Element { .. }) => doc.child_count(node),
+        Some(NodeData::DocumentFragment) => doc.child_count(node),
         Some(NodeData::Text(s)) | Some(NodeData::Comment(s)) => s.chars().count(),
         Some(NodeData::Doctype { .. }) | None => 0,
     }

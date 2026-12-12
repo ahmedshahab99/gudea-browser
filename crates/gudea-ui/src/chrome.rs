@@ -802,7 +802,7 @@ mod tests {
     fn overlay_composite_overwrites_only_its_rows() {
         let frame = vec![10u8; 4 * 2 * 3]; // 2px wide, 3px tall
         let overlay = RenderedChrome {
-            pixels: vec![200u8; 4 * 2 * 1],
+            pixels: vec![200u8; 4 * 2],
             width: 2,
             height: 1,
         };
@@ -815,9 +815,9 @@ mod tests {
 
     #[test]
     fn overlay_composite_clips_at_the_frame_bottom() {
-        let frame = vec![10u8; 4 * 1 * 2];
+        let frame = vec![10u8; 4 * 2];
         let overlay = RenderedChrome {
-            pixels: vec![200u8; 4 * 1 * 3],
+            pixels: vec![200u8; 4 * 3],
             width: 1,
             height: 3,
         };
@@ -889,13 +889,13 @@ mod tests {
     #[test]
     fn compose_frame_with_overlay_changes_only_the_overlay_band() {
         let chrome = RenderedChrome {
-            pixels: vec![30u8; 4 * 2 * 1],
+            pixels: vec![30u8; 4 * 2],
             width: 2,
             height: 1,
         };
         let page = vec![255u8; 4 * 2 * 4];
         let overlay = RenderedChrome {
-            pixels: vec![90u8; 4 * 2 * 1],
+            pixels: vec![90u8; 4 * 2],
             width: 2,
             height: 1,
         };

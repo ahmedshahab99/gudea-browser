@@ -166,7 +166,7 @@ const VERTEX_FLOATS: usize = 8;
 const VERTS_PER_QUAD: usize = 6;
 
 fn align256(value: u32) -> u32 {
-    (value + 255) / 256 * 256
+    value.div_ceil(256) * 256
 }
 
 /// Blocking driver for wgpu's immediately-ready native futures.
@@ -666,7 +666,7 @@ impl GpuRasterizer {
             let begin = y * padded_row as usize;
             let row = &view[begin..begin + row_bytes as usize];
             if bgra {
-                for px in row.chunks_exact(4) {
+                for px in row.as_chunks::<4>().0 {
                     out.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
                 }
             } else {
@@ -961,7 +961,7 @@ fn quad_vertices(quad: &crate::gpu::GpuQuad, width: u32, height: u32) -> Vec<f32
 /// Copies vertex floats into a byte buffer in native byte order, without any
 /// pointer casts or `unsafe` code.
 fn f32_to_bytes(values: &[f32]) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(values.len() * std::mem::size_of::<f32>());
+    let mut bytes = Vec::with_capacity(std::mem::size_of_val(values));
     for value in values {
         bytes.extend_from_slice(&value.to_ne_bytes());
     }

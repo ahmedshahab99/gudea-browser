@@ -47,8 +47,7 @@ Related documents: [feasibility-report.md](feasibility-report.md),
 ### 1.2 Planned subsystems (no crate is Planned-only)
 
 No workspace crate is Planned-only; every crate above exists. Remaining
-Planned subsystems inside existing crates: Canvas and dynamic `import()` in
-`gudea-webapi`/`gudea-javascript`, JIT, HTTP/3 in `gudea-network`,
+Planned subsystems inside existing crates: Canvas in `gudea-webapi`, JIT, HTTP/3 in `gudea-network`,
 frameset/templates/fragment parsing in `gudea-html`, advanced grid and
 UAX #14 line breaking in `gudea-layout`, OS sandbox enforcement and site
 isolation enforcement in `gudea-security`/`gudea-platform`, and platform

@@ -153,7 +153,7 @@ struct PromiseState {
 thread_local! {
     static STATES: RefCell<HashMap<usize, Rc<RefCell<PromiseState>>>> = RefCell::new(HashMap::new());
     static ERROR_PROTOS: RefCell<HashMap<String, ObjectRef>> = RefCell::new(HashMap::new());
-    static PROMISE_PROTO: RefCell<Option<ObjectRef>> = RefCell::new(None);
+    static PROMISE_PROTO: RefCell<Option<ObjectRef>> = const { RefCell::new(None) };
 }
 
 fn key_of(v: &Value) -> Option<usize> {

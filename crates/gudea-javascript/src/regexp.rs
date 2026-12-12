@@ -804,7 +804,7 @@ fn m_repeat(
             |st: &mut MatchState, p: usize| m_repeat(node, min, max, greedy, count + 1, st, p, k);
         return m(node, st, pos, &more);
     }
-    if !max.map_or(true, |mx| count < mx) {
+    if !max.is_none_or(|mx| count < mx) {
         return k(st, pos);
     }
     // Guard against a body that matches the empty string: allow one such

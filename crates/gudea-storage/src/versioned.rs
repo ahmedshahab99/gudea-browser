@@ -148,7 +148,7 @@ mod tests {
     #[test]
     fn empty_and_short_inputs_are_typed_errors() {
         assert_eq!(VersionedEnvelope::decode(&[]), Err(EnvelopeError::TooShort));
-        let short = [b'G', b'V', b'E', b'R'];
+        let short = *b"GVER";
         assert_eq!(
             VersionedEnvelope::decode(&short),
             Err(EnvelopeError::TooShort)

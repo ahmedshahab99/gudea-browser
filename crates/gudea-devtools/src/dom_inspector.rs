@@ -49,6 +49,8 @@ pub enum NodeTypeView {
     Element,
     Text,
     Comment,
+    /// A detached document-fragment container (template contents).
+    Fragment,
 }
 
 impl NodeTypeView {
@@ -60,6 +62,7 @@ impl NodeTypeView {
             NodeTypeView::Element => "element",
             NodeTypeView::Text => "text",
             NodeTypeView::Comment => "comment",
+            NodeTypeView::Fragment => "fragment",
         }
     }
 }
@@ -242,6 +245,13 @@ fn build_view(
             text_preview = Some(truncate_preview(text, options.preview_chars));
             attributes = Vec::new();
         }
+        NodeData::DocumentFragment => {
+            node_type = NodeTypeView::Fragment;
+            tag_name = None;
+            name = None;
+            text_preview = None;
+            attributes = Vec::new();
+        }
     }
 
     let child_ids = doc.children(id);
@@ -358,8 +368,10 @@ mod tests {
         let mut doc = Document::new();
         let text = doc.create_text("aé日z");
         doc.append_child(doc.root(), text).unwrap();
-        let mut opts = DomInspectOptions::default();
-        opts.preview_chars = 3;
+        let opts = DomInspectOptions {
+            preview_chars: 3,
+            ..DomInspectOptions::default()
+        };
         let view = inspect_document(&doc, &opts);
         assert_eq!(view.children[0].text_preview.as_deref(), Some("aé日…"));
     }
@@ -367,8 +379,10 @@ mod tests {
     #[test]
     fn depth_limit_reports_real_child_count() {
         let doc = sample_doc();
-        let mut opts = DomInspectOptions::default();
-        opts.max_depth = 1;
+        let opts = DomInspectOptions {
+            max_depth: 1,
+            ..DomInspectOptions::default()
+        };
         let view = inspect_document(&doc, &opts);
         // Root expanded one level; html node has its child cut off.
         let html = &view.children[1];
@@ -384,8 +398,10 @@ mod tests {
             let child = doc.create_element(&format!("c{i}"));
             doc.append_child(doc.root(), child).unwrap();
         }
-        let mut opts = DomInspectOptions::default();
-        opts.max_children = 2;
+        let opts = DomInspectOptions {
+            max_children: 2,
+            ..DomInspectOptions::default()
+        };
         let view = inspect_document(&doc, &opts);
         assert_eq!(view.child_count, 5);
         assert_eq!(view.children.len(), 2);
@@ -400,8 +416,10 @@ mod tests {
             doc.set_attribute(el, &format!("a{i}"), "v").unwrap();
         }
         doc.append_child(doc.root(), el).unwrap();
-        let mut opts = DomInspectOptions::default();
-        opts.max_attributes = 2;
+        let opts = DomInspectOptions {
+            max_attributes: 2,
+            ..DomInspectOptions::default()
+        };
         let view = inspect_document(&doc, &opts);
         assert_eq!(view.children[0].attributes.len(), 2);
         assert!(view.children[0].attributes_truncated);

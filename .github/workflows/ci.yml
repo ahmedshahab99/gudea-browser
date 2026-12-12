@@ -1,16 +1,17 @@
 # CI configuration for GUDEA.
 #
-# NOTE (honest status): this workflow is provided for use when the repository
-# is hosted on GitHub. It has NOT been run anywhere yet — no GitHub remote is
-# configured and no CI run has ever happened. Nothing in this file should be
-# read as a claim that CI passes. The same commands are run locally via the
-# scripts in scripts/ (see scripts/README.md).
+# NOTE (honest status): this workflow is provided for use on GitHub. A remote
+# (`origin`, github.com/ahmedshahab99/gudea-browser) is configured, but no CI
+# run has been verified from this checkout. Nothing in this file should be
+# read as a claim that CI passes. Note: the local branch is `master`, while
+# this workflow triggers on `main` pushes and pull requests. The same
+# commands are run locally via the scripts in scripts/ (see scripts/README.md).
 
 name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, master]
   pull_request:
 
 jobs:
@@ -33,11 +34,12 @@ jobs:
       - name: Test workspace
         run: cargo test --workspace
 
-      # Clippy is run as a warning-only step: the workspace is under active
-      # development and lints must not block landing engine code. Tighten to
-      # `-D warnings` once the codebase is lint-clean.
-      - name: Clippy (advisory, warnings allowed)
-        run: cargo clippy --workspace --all-targets || true
+      # The workspace is lint-clean (verified locally 2026-12-12:
+      # `cargo clippy --workspace --all-targets -- -D warnings` exits 0), so
+      # clippy now gates merges. CI itself has still not been run — see the
+      # header note.
+      - name: Clippy (deny warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Check formatting
         run: cargo fmt --check

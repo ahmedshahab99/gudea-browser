@@ -78,8 +78,8 @@ impl GlyphCache {
     /// Inserts `value` under `key`, evicting the LRU entry when full.
     pub fn insert(&self, key: CacheKey, value: Arc<CoverageMask>) {
         let mut lru = self.lock();
-        if lru.values.contains_key(&key) {
-            lru.values.insert(key, value);
+        if let std::collections::hash_map::Entry::Occupied(mut e) = lru.values.entry(key) {
+            e.insert(value);
             lru.order.retain(|k| k != &key);
             lru.order.push_back(key);
             return;

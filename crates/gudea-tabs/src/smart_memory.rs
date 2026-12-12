@@ -291,7 +291,7 @@ impl SuspendPolicy {
             .filter(|t| !(self.exempt_active && active.contains(&t.id)))
             .filter(|t| now.saturating_sub(t.last_active_at) >= self.min_age_ms)
             .collect();
-        candidates.sort_by(|a, b| (a.last_active_at, a.id).cmp(&(b.last_active_at, b.id)));
+        candidates.sort_by_key(|a| (a.last_active_at, a.id));
         let keep = self.background_count_threshold.min(candidates.len());
         let suspend_count = candidates.len() - keep;
         candidates
@@ -1210,7 +1210,7 @@ fn validate(sm: &SmartMemory) -> Result<(), String> {
                 || !w.items.contains(&SmartItem::Tab(active))
                     && !t
                         .group
-                        .map_or(false, |g| w.items.contains(&SmartItem::Group(g)))
+                        .is_some_and(|g| w.items.contains(&SmartItem::Group(g)))
             {
                 return Err(format!(
                     "active tab {} is not in workspace {}",

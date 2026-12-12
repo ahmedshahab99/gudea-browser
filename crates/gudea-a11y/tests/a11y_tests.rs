@@ -10,9 +10,10 @@ use gudea_engine::style::{ComputedStyle, DisplayMode};
 use gudea_layout::{layout_document, FixedWidthMeasurer, LayoutResult, StyleMap};
 
 fn block_style() -> ComputedStyle {
-    let mut style = ComputedStyle::default();
-    style.display = DisplayMode::Block;
-    style
+    ComputedStyle {
+        display: DisplayMode::Block,
+        ..ComputedStyle::default()
+    }
 }
 
 fn layout_of(doc: &Document, styles: &StyleMap) -> LayoutResult {
@@ -27,7 +28,7 @@ fn layout_of(doc: &Document, styles: &StyleMap) -> LayoutResult {
     .expect("root is not display:none")
 }
 
-fn by_role<'a>(tree: &'a AxTree, role: AxRole) -> &'a AxNode {
+fn by_role(tree: &AxTree, role: AxRole) -> &AxNode {
     tree.nodes()
         .iter()
         .find(|node| node.role == role)
@@ -676,8 +677,10 @@ fn display_none_from_layout_omitted() {
     attach(&mut doc, root, hidden);
     let mut styles = StyleMap::new();
     styles.insert(shown, block_style());
-    let mut hidden_style = ComputedStyle::default();
-    hidden_style.display = DisplayMode::None;
+    let hidden_style = ComputedStyle {
+        display: DisplayMode::None,
+        ..ComputedStyle::default()
+    };
     styles.insert(hidden, hidden_style);
     let layout = layout_of(&doc, &styles);
     let tree = build_tree(&doc, Some(&layout));
@@ -748,7 +751,7 @@ fn layout_does_not_change_roles_or_names() {
     let signature = |tree: &AxTree| {
         tree.nodes()
             .iter()
-            .map(|node| (node.role.clone(), node.name.clone()))
+            .map(|node| (node.role, node.name.clone()))
             .collect::<Vec<_>>()
     };
     assert_eq!(signature(&plain), signature(&laid_out));

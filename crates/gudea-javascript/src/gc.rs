@@ -72,10 +72,10 @@ type EnvWeak = Weak<RefCell<Env>>;
 /// Identity key for an `Rc` node. Strong refs are held for the whole mark
 /// phase, so no address can be recycled while keys are in use.
 fn obj_key(o: &ObjectRef) -> usize {
-    Rc::as_ptr(o) as *const RefCell<JsObject> as usize
+    Rc::as_ptr(o) as usize
 }
 fn env_key(e: &EnvRef) -> usize {
-    Rc::as_ptr(e) as *const RefCell<Env> as usize
+    Rc::as_ptr(e) as usize
 }
 
 /// Called by `JsObject::new` for every object built while an arena is active.
@@ -268,10 +268,8 @@ impl GcArena {
                         }
                     }
                 }
-                for slot in &b.elements {
-                    if let Some(v) = slot {
-                        pending.push(v.clone());
-                    }
+                for v in b.elements.iter().flatten() {
+                    pending.push(v.clone());
                 }
             }
         }

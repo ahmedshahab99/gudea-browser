@@ -576,11 +576,13 @@ pub fn parse_selector_list(src: &str) -> Result<Vec<SimpleSelector>, String> {
     parse_selector_list_with_groups(src).map(|(selectors, _)| selectors)
 }
 
+/// The flat compound vector and the half-open ranges of each
+/// comma-separated alternative in a selector list.
+type SelectorGroups = (Vec<SimpleSelector>, Vec<(usize, usize)>);
+
 /// Parse the body of an element-hiding rule, returning the flat compound
 /// vector and the half-open ranges of each comma-separated alternative.
-fn parse_selector_list_with_groups(
-    src: &str,
-) -> Result<(Vec<SimpleSelector>, Vec<(usize, usize)>), String> {
+fn parse_selector_list_with_groups(src: &str) -> Result<SelectorGroups, String> {
     let mut out = Vec::new();
     let mut groups = Vec::new();
     for part in src.split(',') {

@@ -33,7 +33,7 @@
 //!   from cached `gudea_devtools` data: DOM tree, computed styles of the
 //!   selected node, display-list counts and a synthetic benchmark fixture.
 //!   Tab cycles panels, Up/Down selects a node, Escape/F12 closes. Precedence
-//!   is DevTools > command palette > address bar; the two overlays are
+//!   is DevTools > panels > command palette > address bar; the overlays are
 //!   mutually exclusive. Opening DevTools never re-runs page scripts.
 //! * Engine-rendered history, bookmarks and downloads panels ([`panels`]) built
 //!   from real `gudea-storage` records: `Ctrl+H` / `Ctrl+B` / `Ctrl+J` open them,

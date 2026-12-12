@@ -97,7 +97,7 @@ impl DevToolsSnapshot {
                 "performance",
                 self.performance
                     .as_ref()
-                    .map(|p| performance_to_json(p))
+                    .map(performance_to_json)
                     .unwrap_or(Json::Null),
             ),
         ])

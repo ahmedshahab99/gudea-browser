@@ -4,7 +4,7 @@
 //! against real `gudea-dom` trees. Unsupported values are asserted to be
 //! *invalid* (they fall through the cascade), never faked.
 
-use gudea_css::{parse_stylesheet, GridLine, TrackBreadth};
+use gudea_css::{parse_stylesheet, GridLine, TrackBound, TrackBreadth};
 use gudea_dom::{Document, NodeId};
 use gudea_engine::style::{ComputedStyle, DisplayMode, SizeValue, StyleEngine};
 
@@ -134,11 +134,101 @@ fn grid_properties_are_not_inherited_but_inherit_keyword_works() {
 }
 
 #[test]
+fn template_columns_minmax_is_retained_in_computed_style() {
+    // Authored `minmax()` flows end-to-end (parser -> computed style) as a
+    // retained `MinMax` breadth, not dropped or replaced by a fallback.
+    let s = compute("#x { grid-template-columns: minmax(100px, 1fr) 200px }");
+    assert_eq!(
+        s.grid_template_columns.as_slice(),
+        &[
+            TrackBreadth::MinMax {
+                min: TrackBound::Px(100.0),
+                max: TrackBound::Fr(1.0),
+            },
+            TrackBreadth::Px(200.0),
+        ]
+    );
+    let rows = compute("#x { grid-template-rows: repeat(2, minmax(0, 1fr)) }");
+    assert_eq!(
+        rows.grid_template_rows.as_slice(),
+        &[
+            TrackBreadth::MinMax {
+                min: TrackBound::Px(0.0),
+                max: TrackBound::Fr(1.0),
+            },
+            TrackBreadth::MinMax {
+                min: TrackBound::Px(0.0),
+                max: TrackBound::Fr(1.0),
+            },
+        ]
+    );
+}
+
+#[test]
+fn template_columns_mixing_calc_and_minmax() {
+    // The math path (`SpecTrack`) resolves plain `minmax()` bounds alongside
+    // evaluated `calc()` breadths in the same list.
+    // Leading track is `minmax()` (not `calc()`) so the stylesheet parser's
+    // whole-value math check, which only triggers on a leading math
+    // function, does not reject the multi-track value (see
+    // `math_and_animation::grid_track_math`).
+    let s = compute("#x { grid-template-columns: minmax(100px, 1fr) calc(50px + 10px) }");
+    assert_eq!(
+        s.grid_template_columns.as_slice(),
+        &[
+            TrackBreadth::MinMax {
+                min: TrackBound::Px(100.0),
+                max: TrackBound::Fr(1.0),
+            },
+            TrackBreadth::Px(60.0),
+        ]
+    );
+    let s2 = compute("#x { grid-template-columns: minmax(10%, 2fr) calc(20px * 2) }");
+    assert_eq!(
+        s2.grid_template_columns.as_slice(),
+        &[
+            TrackBreadth::MinMax {
+                min: TrackBound::Percent(10.0),
+                max: TrackBound::Fr(2.0),
+            },
+            TrackBreadth::Px(40.0),
+        ]
+    );
+    // `repeat()` of a `minmax()` on the math path (presence of `calc()`).
+    let s3 = compute("#x { grid-template-columns: repeat(2, minmax(0, 1fr)) calc(10px) }");
+    assert_eq!(
+        s3.grid_template_columns.as_slice(),
+        &[
+            TrackBreadth::MinMax {
+                min: TrackBound::Px(0.0),
+                max: TrackBound::Fr(1.0),
+            },
+            TrackBreadth::MinMax {
+                min: TrackBound::Px(0.0),
+                max: TrackBound::Fr(1.0),
+            },
+            TrackBreadth::Px(10.0),
+        ]
+    );
+}
+
+#[test]
 fn unsupported_grid_values_are_invalid_declarations() {
+    // `minmax()` is now supported, so the later valid declaration wins.
     let valid =
         compute("#x { grid-template-columns: 20px; grid-template-columns: minmax(1px, 2fr) }");
     assert_eq!(
         valid.grid_template_columns.as_slice(),
+        &[TrackBreadth::MinMax {
+            min: TrackBound::Px(1.0),
+            max: TrackBound::Fr(2.0),
+        }]
+    );
+    // An `fr` minimum is invalid, so the declaration falls through.
+    let fr_min =
+        compute("#x { grid-template-columns: 20px; grid-template-columns: minmax(1fr, 2fr) }");
+    assert_eq!(
+        fr_min.grid_template_columns.as_slice(),
         &[TrackBreadth::Px(20.0)]
     );
     let zero_fr = compute("#x { grid-template-columns: 1fr 0fr }");

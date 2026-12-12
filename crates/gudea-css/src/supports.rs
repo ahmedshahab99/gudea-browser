@@ -263,7 +263,7 @@ impl<'a> SupportsParser<'a> {
                 Some(Token::Semicolon) => {
                     return Err(self.error("unexpected ';' in supports declaration"));
                 }
-                Some(t) if matches!(t, Token::BadString | Token::BadUrl) => {
+                Some(Token::BadString | Token::BadUrl) => {
                     return Err(self.error("bad string or url in supports declaration"));
                 }
                 Some(_) => self.pos += 1,

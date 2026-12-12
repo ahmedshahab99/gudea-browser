@@ -135,8 +135,7 @@ pub fn parse_child_mode(args: &[String]) -> Result<Option<u64>, String> {
 
 /// The exact `gudea-window --help` text.
 pub fn usage() -> String {
-    format!(
-        "gudea-window — GUDEA Browser native window (engine-rendered page)\n\
+    "gudea-window — GUDEA Browser native window (engine-rendered page)\n\
          \n\
          usage:\n\
          \x20 gudea-window [file.html|http://host/path] [--width N] [--height N] [--download-dir DIR]\n\
@@ -161,8 +160,7 @@ pub fn usage() -> String {
          \n\
          The page and chrome are parsed, styled, laid out and rasterized by\n\
          GUDEA's own engine, composited into one RGBA buffer and uploaded to\n\
-         the GPU as a texture. No WebView is used."
-    )
+         the GPU as a texture. No WebView is used.".to_string()
 }
 
 /// A self-contained page that exercises the HTML/CSS/layout/render pipeline

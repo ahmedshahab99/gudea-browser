@@ -161,14 +161,13 @@ impl SequenceMask {
 
 impl MaskSource for SequenceMask {
     fn next_mask(&mut self) -> [u8; 4] {
-        let mask = if self.masks.is_empty() {
+        if self.masks.is_empty() {
             FixedMask::default().0
         } else {
             let mask = self.masks[self.index % self.masks.len()];
             self.index += 1;
             mask
-        };
-        mask
+        }
     }
 }
 

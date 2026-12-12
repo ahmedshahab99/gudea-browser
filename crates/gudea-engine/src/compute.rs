@@ -356,542 +356,555 @@ fn compute_element(
         root_font,
         parent_width: parent.map(|p| p.style.width),
     };
-    let mut out = ComputedStyle::default();
-    out.font_size = font_size;
-
-    // display: UA default table when nothing cascades.
-    out.display = resolve_display(&cands, &tag, parent, init.display);
-
-    // Sizes kept with percentages for layout (width/height/margins/insets).
-    out.width = resolve_nonneg_size(
-        &cands,
-        Property::Width,
-        pv(parent, |s| s.width, init.width),
-        init.width,
-        &ctx,
-        MathAxis::Inline,
-    );
-    out.height = resolve_nonneg_size(
-        &cands,
-        Property::Height,
-        pv(parent, |s| s.height, init.height),
-        init.height,
-        &ctx,
-        MathAxis::Block,
-    );
-    out.margin = EdgeSizes {
-        top: resolve_size(
-            &cands,
-            Property::MarginTop,
-            pv(parent, |s| s.margin.top, init.margin.top),
-            init.margin.top,
-            &ctx,
-            MathAxis::Block,
-        ),
-        right: resolve_size(
-            &cands,
-            Property::MarginRight,
-            pv(parent, |s| s.margin.right, init.margin.right),
-            init.margin.right,
-            &ctx,
-            MathAxis::Inline,
-        ),
-        bottom: resolve_size(
-            &cands,
-            Property::MarginBottom,
-            pv(parent, |s| s.margin.bottom, init.margin.bottom),
-            init.margin.bottom,
-            &ctx,
-            MathAxis::Block,
-        ),
-        left: resolve_size(
-            &cands,
-            Property::MarginLeft,
-            pv(parent, |s| s.margin.left, init.margin.left),
-            init.margin.left,
-            &ctx,
-            MathAxis::Inline,
-        ),
-    };
-    out.top = resolve_size(
-        &cands,
-        Property::Top,
-        pv(parent, |s| s.top, init.top),
-        init.top,
-        &ctx,
-        MathAxis::Block,
-    );
-    out.right = resolve_size(
-        &cands,
-        Property::Right,
-        pv(parent, |s| s.right, init.right),
-        init.right,
-        &ctx,
-        MathAxis::Inline,
-    );
-    out.bottom = resolve_size(
-        &cands,
-        Property::Bottom,
-        pv(parent, |s| s.bottom, init.bottom),
-        init.bottom,
-        &ctx,
-        MathAxis::Block,
-    );
-    out.left = resolve_size(
-        &cands,
-        Property::Left,
-        pv(parent, |s| s.left, init.left),
-        init.left,
-        &ctx,
-        MathAxis::Inline,
-    );
-
-    // Resolved-pixel edges: padding and borders.
-    out.padding = EdgeF32 {
-        top: resolve_edge(
-            &cands,
-            Property::PaddingTop,
-            pv(parent, |s| s.padding.top, init.padding.top),
-            init.padding.top,
-            &ctx,
-        ),
-        right: resolve_edge(
-            &cands,
-            Property::PaddingRight,
-            pv(parent, |s| s.padding.right, init.padding.right),
-            init.padding.right,
-            &ctx,
-        ),
-        bottom: resolve_edge(
-            &cands,
-            Property::PaddingBottom,
-            pv(parent, |s| s.padding.bottom, init.padding.bottom),
-            init.padding.bottom,
-            &ctx,
-        ),
-        left: resolve_edge(
-            &cands,
-            Property::PaddingLeft,
-            pv(parent, |s| s.padding.left, init.padding.left),
-            init.padding.left,
-            &ctx,
-        ),
-    };
-    out.border_width = EdgeF32 {
-        top: resolve_edge(
-            &cands,
-            Property::BorderTopWidth,
-            pv(parent, |s| s.border_width.top, init.border_width.top),
-            init.border_width.top,
-            &ctx,
-        ),
-        right: resolve_edge(
-            &cands,
-            Property::BorderRightWidth,
-            pv(parent, |s| s.border_width.right, init.border_width.right),
-            init.border_width.right,
-            &ctx,
-        ),
-        bottom: resolve_edge(
-            &cands,
-            Property::BorderBottomWidth,
-            pv(parent, |s| s.border_width.bottom, init.border_width.bottom),
-            init.border_width.bottom,
-            &ctx,
-        ),
-        left: resolve_edge(
-            &cands,
-            Property::BorderLeftWidth,
-            pv(parent, |s| s.border_width.left, init.border_width.left),
-            init.border_width.left,
-            &ctx,
-        ),
-    };
-
-    // Enum-valued properties.
-    out.box_sizing = resolve_with(
-        &cands,
-        Property::BoxSizing,
-        pv(parent, |s| s.box_sizing, init.box_sizing),
-        init.box_sizing,
-        |spec| match spec {
-            SpecValue::BoxSizing(v) => Some(v),
-            _ => None,
-        },
-    );
-    out.position = resolve_with(
-        &cands,
-        Property::Position,
-        pv(parent, |s| s.position, init.position),
-        init.position,
-        |spec| match spec {
-            SpecValue::Position(v) => Some(v),
-            _ => None,
-        },
-    );
-    // `float` / `clear` are non-inherited (explicit `inherit` works).
-    out.float = resolve_with(
-        &cands,
-        Property::Float,
-        pv(parent, |s| s.float, init.float),
-        init.float,
-        |spec| match spec {
-            SpecValue::Float(v) => Some(v),
-            _ => None,
-        },
-    );
-    out.clear = resolve_with(
-        &cands,
-        Property::Clear,
-        pv(parent, |s| s.clear, init.clear),
-        init.clear,
-        |spec| match spec {
-            SpecValue::Clear(v) => Some(v),
-            _ => None,
-        },
-    );
-    // Fragmentation properties: non-inherited enum values (explicit
-    // `inherit` works). See `crate::style::BreakValue` for the subset.
-    out.break_before = resolve_with(
-        &cands,
-        Property::BreakBefore,
-        pv(parent, |s| s.break_before, init.break_before),
-        init.break_before,
-        |spec| match spec {
-            SpecValue::BreakValue(v) => Some(v),
-            _ => None,
-        },
-    );
-    out.break_after = resolve_with(
-        &cands,
-        Property::BreakAfter,
-        pv(parent, |s| s.break_after, init.break_after),
-        init.break_after,
-        |spec| match spec {
-            SpecValue::BreakValue(v) => Some(v),
-            _ => None,
-        },
-    );
-    out.break_inside = resolve_with(
-        &cands,
-        Property::BreakInside,
-        pv(parent, |s| s.break_inside, init.break_inside),
-        init.break_inside,
-        |spec| match spec {
-            SpecValue::BreakValue(v) => Some(v),
-            _ => None,
-        },
-    );
-    // CSS table properties: all non-inherited (explicit `inherit` works) and
-    // the `border-spacing` lengths resolve to pixels at compute time.
-    out.border_collapse = resolve_with(
-        &cands,
-        Property::BorderCollapse,
-        pv(parent, |s| s.border_collapse, init.border_collapse),
-        init.border_collapse,
-        |spec| match spec {
-            SpecValue::BorderCollapse(v) => Some(v),
-            _ => None,
-        },
-    );
-    out.table_layout = resolve_with(
-        &cands,
-        Property::TableLayout,
-        pv(parent, |s| s.table_layout, init.table_layout),
-        init.table_layout,
-        |spec| match spec {
-            SpecValue::TableLayout(v) => Some(v),
-            _ => None,
-        },
-    );
-    out.vertical_align = resolve_with(
-        &cands,
-        Property::VerticalAlign,
-        pv(parent, |s| s.vertical_align, init.vertical_align),
-        init.vertical_align,
-        |spec| match spec {
-            SpecValue::VerticalAlign(v) => Some(v),
-            _ => None,
-        },
-    );
-    out.border_spacing = resolve_with(
-        &cands,
-        Property::BorderSpacing,
-        pv(parent, |s| s.border_spacing, init.border_spacing),
-        init.border_spacing,
-        |spec| match spec {
-            SpecValue::BorderSpacing {
-                horizontal,
-                vertical,
-            } => Some(BorderSpacing {
-                horizontal: ctx.length_px(horizontal)?.max(0.0),
-                vertical: ctx.length_px(vertical)?.max(0.0),
-            }),
-            _ => None,
-        },
-    );
-    out.text_align = resolve_with(
-        &cands,
-        Property::TextAlign,
-        pv(parent, |s| s.text_align, init.text_align),
-        init.text_align,
-        |spec| match spec {
-            SpecValue::TextAlign(v) => Some(v),
-            _ => None,
-        },
-    );
-    out.white_space = resolve_with(
-        &cands,
-        Property::WhiteSpace,
-        pv(parent, |s| s.white_space, init.white_space),
-        init.white_space,
-        |spec| match spec {
-            SpecValue::WhiteSpace(v) => Some(v),
-            _ => None,
-        },
-    );
-    out.overflow_x = resolve_with(
-        &cands,
-        Property::OverflowX,
-        pv(parent, |s| s.overflow_x, init.overflow_x),
-        init.overflow_x,
-        |spec| match spec {
-            SpecValue::Overflow(v) => Some(v),
-            _ => None,
-        },
-    );
-    out.overflow_y = resolve_with(
-        &cands,
-        Property::OverflowY,
-        pv(parent, |s| s.overflow_y, init.overflow_y),
-        init.overflow_y,
-        |spec| match spec {
-            SpecValue::Overflow(v) => Some(v),
-            _ => None,
-        },
-    );
-
-    // Flexbox properties (all non-inherited; percentages on flex-basis and
-    // gaps stay in SizeValue for layout to resolve against the content box).
-    out.flex_direction = resolve_with(
-        &cands,
-        Property::FlexDirection,
-        pv(parent, |s| s.flex_direction, init.flex_direction),
-        init.flex_direction,
-        |spec| match spec {
-            SpecValue::FlexDirection(v) => Some(v),
-            _ => None,
-        },
-    );
-    out.flex_wrap = resolve_with(
-        &cands,
-        Property::FlexWrap,
-        pv(parent, |s| s.flex_wrap, init.flex_wrap),
-        init.flex_wrap,
-        |spec| match spec {
-            SpecValue::FlexWrap(v) => Some(v),
-            _ => None,
-        },
-    );
-    out.justify_content = resolve_with(
-        &cands,
-        Property::JustifyContent,
-        pv(parent, |s| s.justify_content, init.justify_content),
-        init.justify_content,
-        |spec| match spec {
-            SpecValue::JustifyContent(v) => Some(v),
-            _ => None,
-        },
-    );
-    out.align_items = resolve_with(
-        &cands,
-        Property::AlignItems,
-        pv(parent, |s| s.align_items, init.align_items),
-        init.align_items,
-        |spec| match spec {
-            SpecValue::AlignItems(v) => Some(v),
-            _ => None,
-        },
-    );
-    out.align_self = resolve_with(
-        &cands,
-        Property::AlignSelf,
-        pv(parent, |s| s.align_self, init.align_self),
-        init.align_self,
-        |spec| match spec {
-            SpecValue::AlignSelf(v) => Some(v),
-            _ => None,
-        },
-    );
-    out.flex_grow = resolve_with(
-        &cands,
-        Property::FlexGrow,
-        pv(parent, |s| s.flex_grow, init.flex_grow),
-        init.flex_grow,
-        |spec| match spec {
-            SpecValue::Number(v) => Some(v),
-            _ => None,
-        },
-    );
-    out.flex_shrink = resolve_with(
-        &cands,
-        Property::FlexShrink,
-        pv(parent, |s| s.flex_shrink, init.flex_shrink),
-        init.flex_shrink,
-        |spec| match spec {
-            SpecValue::Number(v) => Some(v),
-            _ => None,
-        },
-    );
-    out.flex_basis = resolve_nonneg_size(
-        &cands,
-        Property::FlexBasis,
-        pv(parent, |s| s.flex_basis, init.flex_basis),
-        init.flex_basis,
-        &ctx,
-        MathAxis::Inline,
-    );
-    out.row_gap = resolve_nonneg_size(
-        &cands,
-        Property::RowGap,
-        pv(parent, |s| s.row_gap, init.row_gap),
-        init.row_gap,
-        &ctx,
-        MathAxis::Block,
-    );
-    out.column_gap = resolve_nonneg_size(
-        &cands,
-        Property::ColumnGap,
-        pv(parent, |s| s.column_gap, init.column_gap),
-        init.column_gap,
-        &ctx,
-        MathAxis::Inline,
-    );
-
-    // Grid properties (all non-inherited; percentages stay in TrackBreadth
-    // for layout to resolve against the grid container's content box).
-    out.grid_template_columns = resolve_tracks(
-        &cands,
-        Property::GridTemplateColumns,
-        pv(
-            parent,
-            |s| s.grid_template_columns,
-            init.grid_template_columns,
-        ),
-        init.grid_template_columns,
-        &ctx,
-        MathAxis::Inline,
-    );
-    out.grid_template_rows = resolve_tracks(
-        &cands,
-        Property::GridTemplateRows,
-        pv(parent, |s| s.grid_template_rows, init.grid_template_rows),
-        init.grid_template_rows,
-        &ctx,
-        MathAxis::Block,
-    );
-    out.grid_column_start = resolve_with(
-        &cands,
-        Property::GridColumnStart,
-        pv(parent, |s| s.grid_column_start, init.grid_column_start),
-        init.grid_column_start,
-        |spec| match spec {
-            SpecValue::GridLine(v) => Some(v),
-            _ => None,
-        },
-    );
-    out.grid_column_end = resolve_with(
-        &cands,
-        Property::GridColumnEnd,
-        pv(parent, |s| s.grid_column_end, init.grid_column_end),
-        init.grid_column_end,
-        |spec| match spec {
-            SpecValue::GridLine(v) => Some(v),
-            _ => None,
-        },
-    );
-    out.grid_row_start = resolve_with(
-        &cands,
-        Property::GridRowStart,
-        pv(parent, |s| s.grid_row_start, init.grid_row_start),
-        init.grid_row_start,
-        |spec| match spec {
-            SpecValue::GridLine(v) => Some(v),
-            _ => None,
-        },
-    );
-    out.grid_row_end = resolve_with(
-        &cands,
-        Property::GridRowEnd,
-        pv(parent, |s| s.grid_row_end, init.grid_row_end),
-        init.grid_row_end,
-        |spec| match spec {
-            SpecValue::GridLine(v) => Some(v),
-            _ => None,
-        },
-    );
-
-    // Transitions / animations (data model only; no clock or interpolation).
-    out.transitions = resolve_transitions(
-        &cands,
-        pv(parent, |s| s.transitions, TransitionList::default()),
-    );
-    out.animations = resolve_animations(
-        &cands,
-        pv(parent, |s| s.animations, AnimationList::default()),
-    );
-
-    // Fonts.
-    out.font_weight = resolve_font_weight(&cands, pv(parent, |s| s.font_weight, init.font_weight));
     let (line_height_px, line_height) = resolve_line_height(&cands, parent, font_size, root_font);
-    out.line_height = line_height_px;
-
-    // Colors (`currentcolor` resolves to the element's computed color).
     let parent_color = pv(parent, |s| s.color, init.color);
-    out.color = resolve_color(
+    let color = resolve_color(
         &cands,
         Property::Color,
         parent_color,
         init.color,
         parent_color,
     );
-    out.background_color = resolve_color(
-        &cands,
-        Property::BackgroundColor,
-        pv(parent, |s| s.background_color, init.background_color),
-        init.background_color,
-        out.color,
-    );
+    let out = ComputedStyle {
+        font_size,
 
-    // Border colors: `border-color` is NOT inherited, and `currentcolor` —
-    // including the CSS initial value of each side — resolves to this
-    // element's own computed `color` (matching the pre-extension behavior
-    // of borders painting in `color`).
-    out.border_color = BorderColors {
-        top: resolve_border_color(
+        // display: UA default table when nothing cascades.
+        display: resolve_display(&cands, &tag, parent, init.display),
+
+        // Sizes kept with percentages for layout (width/height/margins/insets).
+        width: resolve_nonneg_size(
             &cands,
-            Property::BorderTopColor,
-            pv(parent, |s| s.border_color.top, init.border_color.top),
-            out.color,
+            Property::Width,
+            pv(parent, |s| s.width, init.width),
+            init.width,
+            &ctx,
+            MathAxis::Inline,
         ),
-        right: resolve_border_color(
+        height: resolve_nonneg_size(
             &cands,
-            Property::BorderRightColor,
-            pv(parent, |s| s.border_color.right, init.border_color.right),
-            out.color,
+            Property::Height,
+            pv(parent, |s| s.height, init.height),
+            init.height,
+            &ctx,
+            MathAxis::Block,
         ),
-        bottom: resolve_border_color(
+        margin: EdgeSizes {
+            top: resolve_size(
+                &cands,
+                Property::MarginTop,
+                pv(parent, |s| s.margin.top, init.margin.top),
+                init.margin.top,
+                &ctx,
+                MathAxis::Block,
+            ),
+            right: resolve_size(
+                &cands,
+                Property::MarginRight,
+                pv(parent, |s| s.margin.right, init.margin.right),
+                init.margin.right,
+                &ctx,
+                MathAxis::Inline,
+            ),
+            bottom: resolve_size(
+                &cands,
+                Property::MarginBottom,
+                pv(parent, |s| s.margin.bottom, init.margin.bottom),
+                init.margin.bottom,
+                &ctx,
+                MathAxis::Block,
+            ),
+            left: resolve_size(
+                &cands,
+                Property::MarginLeft,
+                pv(parent, |s| s.margin.left, init.margin.left),
+                init.margin.left,
+                &ctx,
+                MathAxis::Inline,
+            ),
+        },
+        top: resolve_size(
             &cands,
-            Property::BorderBottomColor,
-            pv(parent, |s| s.border_color.bottom, init.border_color.bottom),
-            out.color,
+            Property::Top,
+            pv(parent, |s| s.top, init.top),
+            init.top,
+            &ctx,
+            MathAxis::Block,
         ),
-        left: resolve_border_color(
+        right: resolve_size(
             &cands,
-            Property::BorderLeftColor,
-            pv(parent, |s| s.border_color.left, init.border_color.left),
-            out.color,
+            Property::Right,
+            pv(parent, |s| s.right, init.right),
+            init.right,
+            &ctx,
+            MathAxis::Inline,
         ),
+        bottom: resolve_size(
+            &cands,
+            Property::Bottom,
+            pv(parent, |s| s.bottom, init.bottom),
+            init.bottom,
+            &ctx,
+            MathAxis::Block,
+        ),
+        left: resolve_size(
+            &cands,
+            Property::Left,
+            pv(parent, |s| s.left, init.left),
+            init.left,
+            &ctx,
+            MathAxis::Inline,
+        ),
+
+        // Resolved-pixel edges: padding and borders.
+        padding: EdgeF32 {
+            top: resolve_edge(
+                &cands,
+                Property::PaddingTop,
+                pv(parent, |s| s.padding.top, init.padding.top),
+                init.padding.top,
+                &ctx,
+            ),
+            right: resolve_edge(
+                &cands,
+                Property::PaddingRight,
+                pv(parent, |s| s.padding.right, init.padding.right),
+                init.padding.right,
+                &ctx,
+            ),
+            bottom: resolve_edge(
+                &cands,
+                Property::PaddingBottom,
+                pv(parent, |s| s.padding.bottom, init.padding.bottom),
+                init.padding.bottom,
+                &ctx,
+            ),
+            left: resolve_edge(
+                &cands,
+                Property::PaddingLeft,
+                pv(parent, |s| s.padding.left, init.padding.left),
+                init.padding.left,
+                &ctx,
+            ),
+        },
+        border_width: EdgeF32 {
+            top: resolve_edge(
+                &cands,
+                Property::BorderTopWidth,
+                pv(parent, |s| s.border_width.top, init.border_width.top),
+                init.border_width.top,
+                &ctx,
+            ),
+            right: resolve_edge(
+                &cands,
+                Property::BorderRightWidth,
+                pv(parent, |s| s.border_width.right, init.border_width.right),
+                init.border_width.right,
+                &ctx,
+            ),
+            bottom: resolve_edge(
+                &cands,
+                Property::BorderBottomWidth,
+                pv(parent, |s| s.border_width.bottom, init.border_width.bottom),
+                init.border_width.bottom,
+                &ctx,
+            ),
+            left: resolve_edge(
+                &cands,
+                Property::BorderLeftWidth,
+                pv(parent, |s| s.border_width.left, init.border_width.left),
+                init.border_width.left,
+                &ctx,
+            ),
+        },
+
+        // Enum-valued properties.
+        box_sizing: resolve_with(
+            &cands,
+            Property::BoxSizing,
+            pv(parent, |s| s.box_sizing, init.box_sizing),
+            init.box_sizing,
+            |spec| match spec {
+                SpecValue::BoxSizing(v) => Some(v),
+                _ => None,
+            },
+        ),
+        position: resolve_with(
+            &cands,
+            Property::Position,
+            pv(parent, |s| s.position, init.position),
+            init.position,
+            |spec| match spec {
+                SpecValue::Position(v) => Some(v),
+                _ => None,
+            },
+        ),
+        // `float` / `clear` are non-inherited (explicit `inherit` works).
+        float: resolve_with(
+            &cands,
+            Property::Float,
+            pv(parent, |s| s.float, init.float),
+            init.float,
+            |spec| match spec {
+                SpecValue::Float(v) => Some(v),
+                _ => None,
+            },
+        ),
+        clear: resolve_with(
+            &cands,
+            Property::Clear,
+            pv(parent, |s| s.clear, init.clear),
+            init.clear,
+            |spec| match spec {
+                SpecValue::Clear(v) => Some(v),
+                _ => None,
+            },
+        ),
+        // Fragmentation properties: non-inherited enum values (explicit
+        // `inherit` works). See `crate::style::BreakValue` for the subset.
+        break_before: resolve_with(
+            &cands,
+            Property::BreakBefore,
+            pv(parent, |s| s.break_before, init.break_before),
+            init.break_before,
+            |spec| match spec {
+                SpecValue::BreakValue(v) => Some(v),
+                _ => None,
+            },
+        ),
+        break_after: resolve_with(
+            &cands,
+            Property::BreakAfter,
+            pv(parent, |s| s.break_after, init.break_after),
+            init.break_after,
+            |spec| match spec {
+                SpecValue::BreakValue(v) => Some(v),
+                _ => None,
+            },
+        ),
+        break_inside: resolve_with(
+            &cands,
+            Property::BreakInside,
+            pv(parent, |s| s.break_inside, init.break_inside),
+            init.break_inside,
+            |spec| match spec {
+                SpecValue::BreakValue(v) => Some(v),
+                _ => None,
+            },
+        ),
+        // CSS table properties: all non-inherited (explicit `inherit` works) and
+        // the `border-spacing` lengths resolve to pixels at compute time.
+        border_collapse: resolve_with(
+            &cands,
+            Property::BorderCollapse,
+            pv(parent, |s| s.border_collapse, init.border_collapse),
+            init.border_collapse,
+            |spec| match spec {
+                SpecValue::BorderCollapse(v) => Some(v),
+                _ => None,
+            },
+        ),
+        table_layout: resolve_with(
+            &cands,
+            Property::TableLayout,
+            pv(parent, |s| s.table_layout, init.table_layout),
+            init.table_layout,
+            |spec| match spec {
+                SpecValue::TableLayout(v) => Some(v),
+                _ => None,
+            },
+        ),
+        vertical_align: resolve_with(
+            &cands,
+            Property::VerticalAlign,
+            pv(parent, |s| s.vertical_align, init.vertical_align),
+            init.vertical_align,
+            |spec| match spec {
+                SpecValue::VerticalAlign(v) => Some(v),
+                _ => None,
+            },
+        ),
+        border_spacing: resolve_with(
+            &cands,
+            Property::BorderSpacing,
+            pv(parent, |s| s.border_spacing, init.border_spacing),
+            init.border_spacing,
+            |spec| match spec {
+                SpecValue::BorderSpacing {
+                    horizontal,
+                    vertical,
+                } => Some(BorderSpacing {
+                    horizontal: ctx.length_px(horizontal)?.max(0.0),
+                    vertical: ctx.length_px(vertical)?.max(0.0),
+                }),
+                _ => None,
+            },
+        ),
+        text_align: resolve_with(
+            &cands,
+            Property::TextAlign,
+            pv(parent, |s| s.text_align, init.text_align),
+            init.text_align,
+            |spec| match spec {
+                SpecValue::TextAlign(v) => Some(v),
+                _ => None,
+            },
+        ),
+        white_space: resolve_with(
+            &cands,
+            Property::WhiteSpace,
+            pv(parent, |s| s.white_space, init.white_space),
+            init.white_space,
+            |spec| match spec {
+                SpecValue::WhiteSpace(v) => Some(v),
+                _ => None,
+            },
+        ),
+        overflow_x: resolve_with(
+            &cands,
+            Property::OverflowX,
+            pv(parent, |s| s.overflow_x, init.overflow_x),
+            init.overflow_x,
+            |spec| match spec {
+                SpecValue::Overflow(v) => Some(v),
+                _ => None,
+            },
+        ),
+        overflow_y: resolve_with(
+            &cands,
+            Property::OverflowY,
+            pv(parent, |s| s.overflow_y, init.overflow_y),
+            init.overflow_y,
+            |spec| match spec {
+                SpecValue::Overflow(v) => Some(v),
+                _ => None,
+            },
+        ),
+
+        // Flexbox properties (all non-inherited; percentages on flex-basis and
+        // gaps stay in SizeValue for layout to resolve against the content box).
+        flex_direction: resolve_with(
+            &cands,
+            Property::FlexDirection,
+            pv(parent, |s| s.flex_direction, init.flex_direction),
+            init.flex_direction,
+            |spec| match spec {
+                SpecValue::FlexDirection(v) => Some(v),
+                _ => None,
+            },
+        ),
+        flex_wrap: resolve_with(
+            &cands,
+            Property::FlexWrap,
+            pv(parent, |s| s.flex_wrap, init.flex_wrap),
+            init.flex_wrap,
+            |spec| match spec {
+                SpecValue::FlexWrap(v) => Some(v),
+                _ => None,
+            },
+        ),
+        justify_content: resolve_with(
+            &cands,
+            Property::JustifyContent,
+            pv(parent, |s| s.justify_content, init.justify_content),
+            init.justify_content,
+            |spec| match spec {
+                SpecValue::JustifyContent(v) => Some(v),
+                _ => None,
+            },
+        ),
+        align_items: resolve_with(
+            &cands,
+            Property::AlignItems,
+            pv(parent, |s| s.align_items, init.align_items),
+            init.align_items,
+            |spec| match spec {
+                SpecValue::AlignItems(v) => Some(v),
+                _ => None,
+            },
+        ),
+        align_self: resolve_with(
+            &cands,
+            Property::AlignSelf,
+            pv(parent, |s| s.align_self, init.align_self),
+            init.align_self,
+            |spec| match spec {
+                SpecValue::AlignSelf(v) => Some(v),
+                _ => None,
+            },
+        ),
+        flex_grow: resolve_with(
+            &cands,
+            Property::FlexGrow,
+            pv(parent, |s| s.flex_grow, init.flex_grow),
+            init.flex_grow,
+            |spec| match spec {
+                SpecValue::Number(v) => Some(v),
+                _ => None,
+            },
+        ),
+        flex_shrink: resolve_with(
+            &cands,
+            Property::FlexShrink,
+            pv(parent, |s| s.flex_shrink, init.flex_shrink),
+            init.flex_shrink,
+            |spec| match spec {
+                SpecValue::Number(v) => Some(v),
+                _ => None,
+            },
+        ),
+        order: resolve_with(
+            &cands,
+            Property::Order,
+            pv(parent, |s| s.order, init.order),
+            init.order,
+            |spec| match spec {
+                SpecValue::Integer(v) => Some(v),
+                _ => None,
+            },
+        ),
+        flex_basis: resolve_nonneg_size(
+            &cands,
+            Property::FlexBasis,
+            pv(parent, |s| s.flex_basis, init.flex_basis),
+            init.flex_basis,
+            &ctx,
+            MathAxis::Inline,
+        ),
+        row_gap: resolve_nonneg_size(
+            &cands,
+            Property::RowGap,
+            pv(parent, |s| s.row_gap, init.row_gap),
+            init.row_gap,
+            &ctx,
+            MathAxis::Block,
+        ),
+        column_gap: resolve_nonneg_size(
+            &cands,
+            Property::ColumnGap,
+            pv(parent, |s| s.column_gap, init.column_gap),
+            init.column_gap,
+            &ctx,
+            MathAxis::Inline,
+        ),
+
+        // Grid properties (all non-inherited; percentages stay in TrackBreadth
+        // for layout to resolve against the grid container's content box).
+        grid_template_columns: resolve_tracks(
+            &cands,
+            Property::GridTemplateColumns,
+            pv(
+                parent,
+                |s| s.grid_template_columns,
+                init.grid_template_columns,
+            ),
+            init.grid_template_columns,
+            &ctx,
+            MathAxis::Inline,
+        ),
+        grid_template_rows: resolve_tracks(
+            &cands,
+            Property::GridTemplateRows,
+            pv(parent, |s| s.grid_template_rows, init.grid_template_rows),
+            init.grid_template_rows,
+            &ctx,
+            MathAxis::Block,
+        ),
+        grid_column_start: resolve_with(
+            &cands,
+            Property::GridColumnStart,
+            pv(parent, |s| s.grid_column_start, init.grid_column_start),
+            init.grid_column_start,
+            |spec| match spec {
+                SpecValue::GridLine(v) => Some(v),
+                _ => None,
+            },
+        ),
+        grid_column_end: resolve_with(
+            &cands,
+            Property::GridColumnEnd,
+            pv(parent, |s| s.grid_column_end, init.grid_column_end),
+            init.grid_column_end,
+            |spec| match spec {
+                SpecValue::GridLine(v) => Some(v),
+                _ => None,
+            },
+        ),
+        grid_row_start: resolve_with(
+            &cands,
+            Property::GridRowStart,
+            pv(parent, |s| s.grid_row_start, init.grid_row_start),
+            init.grid_row_start,
+            |spec| match spec {
+                SpecValue::GridLine(v) => Some(v),
+                _ => None,
+            },
+        ),
+        grid_row_end: resolve_with(
+            &cands,
+            Property::GridRowEnd,
+            pv(parent, |s| s.grid_row_end, init.grid_row_end),
+            init.grid_row_end,
+            |spec| match spec {
+                SpecValue::GridLine(v) => Some(v),
+                _ => None,
+            },
+        ),
+
+        // Transitions / animations (data model only; no clock or interpolation).
+        transitions: resolve_transitions(
+            &cands,
+            pv(parent, |s| s.transitions, TransitionList::default()),
+        ),
+        animations: resolve_animations(
+            &cands,
+            pv(parent, |s| s.animations, AnimationList::default()),
+        ),
+
+        // Fonts.
+        font_weight: resolve_font_weight(&cands, pv(parent, |s| s.font_weight, init.font_weight)),
+        line_height: line_height_px,
+
+        // Colors (`currentcolor` resolves to the element's computed color).
+        color,
+        background_color: resolve_color(
+            &cands,
+            Property::BackgroundColor,
+            pv(parent, |s| s.background_color, init.background_color),
+            init.background_color,
+            color,
+        ),
+
+        // Border colors: `border-color` is NOT inherited, and `currentcolor` —
+        // including the CSS initial value of each side — resolves to this
+        // element's own computed `color` (matching the pre-extension behavior
+        // of borders painting in `color`).
+        border_color: BorderColors {
+            top: resolve_border_color(
+                &cands,
+                Property::BorderTopColor,
+                pv(parent, |s| s.border_color.top, init.border_color.top),
+                color,
+            ),
+            right: resolve_border_color(
+                &cands,
+                Property::BorderRightColor,
+                pv(parent, |s| s.border_color.right, init.border_color.right),
+                color,
+            ),
+            bottom: resolve_border_color(
+                &cands,
+                Property::BorderBottomColor,
+                pv(parent, |s| s.border_color.bottom, init.border_color.bottom),
+                color,
+            ),
+            left: resolve_border_color(
+                &cands,
+                Property::BorderLeftColor,
+                pv(parent, |s| s.border_color.left, init.border_color.left),
+                color,
+            ),
+        },
+        ..Default::default()
     };
 
     ParentInfo {
@@ -986,6 +999,7 @@ fn resolve_tracks(
             for track in t.as_slice() {
                 let breadth = match *track {
                     SpecTrack::Breadth(b) => b,
+                    SpecTrack::MinMax { min, max } => TrackBreadth::MinMax { min, max },
                     SpecTrack::Math(e) => match e.evaluate(ctx.math_basis(), axis).ok()? {
                         SizeValue::Px(v) => TrackBreadth::Px(v.max(0.0)),
                         SizeValue::Percent(v) => TrackBreadth::Percent(v.max(0.0)),
@@ -1022,7 +1036,7 @@ fn resolve_transitions(cands: &ExpandedCandidates, parent_val: TransitionList) -
     let no_name = NameList::default();
     let props = resolve_with(
         cands,
-        Property::TransitionProperty,
+        Property::TransitionProp,
         no_name,
         no_name,
         |s| match s {

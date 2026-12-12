@@ -13,9 +13,10 @@ use crate::{layout_document, FixedWidthMeasurer, LayoutBox, LayoutResult, StyleM
 
 /// A minimal block-level style: `display: block`, everything else initial.
 pub(crate) fn block_style() -> ComputedStyle {
-    let mut s = ComputedStyle::default();
-    s.display = DisplayMode::Block;
-    s
+    ComputedStyle {
+        display: DisplayMode::Block,
+        ..ComputedStyle::default()
+    }
 }
 
 /// Asserts that `actual` equals `expected` within 1e-3 (geometry epsilon).
@@ -58,7 +59,7 @@ pub(crate) fn run_sized(
 }
 
 /// The laid-out box for a DOM node.
-pub(crate) fn find<'a>(r: &'a LayoutResult, id: NodeId) -> &'a LayoutBox {
+pub(crate) fn find(r: &LayoutResult, id: NodeId) -> &LayoutBox {
     r.root.find_by_node(id).expect("expected a box for node")
 }
 

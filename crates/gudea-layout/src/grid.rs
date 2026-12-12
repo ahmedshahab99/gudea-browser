@@ -57,13 +57,16 @@
 //!   fragmentation, and no `justify-items`/`justify-self` or
 //!   `align-content`. `start`/`end` alignment are spelled `flex-start`/
 //!   `flex-end` (the existing frozen [`AlignItems`] enum).
-//! * `minmax()` is **not yet reachable from authored CSS**: the track model
-//!   (`TrackBreadth`) and its parser live in `gudea-css` (re-exported by
-//!   `gudea-engine`), both of which reject `minmax()` today, so layout
-//!   supplies the sizing against its own [`LayoutTrackBreadth`] model via
-//!   the `LayoutExtras` track overrides. `repeat()` needs no layout change
-//!   when the parser lands: its existing expansion copies one breadth `n`
-//!   times, and each `minmax()` copy then sizes independently here.
+//! * `minmax()` **is reachable from authored CSS**: the track model
+//!   (`TrackBreadth::MinMax` with `TrackBound` bounds) and its parser live
+//!   in `gudea-css` (re-exported by `gudea-engine`), and
+//!   `declared_tracks` converts computed-style breadths into the layout
+//!   model here (bounds map to plain `TrackBreadth`s). The
+//!   `LayoutExtras` track overrides remain for programmatically built
+//!   lists. `repeat()` copies one breadth `n` times at parse time, and
+//!   each `minmax()` copy sizes independently here. An `fr` minimum —
+//!   rejected by the parser, but constructible by hand in the layout
+//!   model — contributes a zero basis (see `min_basis_definite`).
 //! * `minmax()` sizing simplifications (all pinned by tests): a fixed max is
 //!   taken at face value (no spec "maximize tracks" shrink toward the min),
 //!   so `minmax(0, 200px)` in a 100px container is a 200px track that
@@ -185,12 +188,13 @@ fn declared_tracks(
 }
 
 /// Resolves a fixed (`px`/`%`) track bound against a definite inner size.
-/// `Fr` and `Auto` bounds are not fixed and return `None`.
+/// `Fr`, `Auto`, and (hand-built only) nested `MinMax` bounds are not fixed
+/// and return `None`.
 fn fixed_bound(bound: TrackBreadth, inner: f32) -> Option<f32> {
     match bound {
         TrackBreadth::Px(v) => Some(v.max(0.0)),
         TrackBreadth::Percent(p) => Some((p / 100.0 * inner).max(0.0)),
-        TrackBreadth::Fr(_) | TrackBreadth::Auto => None,
+        TrackBreadth::Fr(_) | TrackBreadth::Auto | TrackBreadth::MinMax { .. } => None,
     }
 }
 
@@ -340,8 +344,11 @@ fn resolve_indefinite(tracks: &[LayoutTrackBreadth], content: &[f32]) -> Vec<f32
                     TrackBreadth::Px(v) => v.max(0.0).max(min_px),
                     TrackBreadth::Percent(_) => min_px,
                     // Flexible/content max: largest measured content,
-                    // floored at the min.
-                    TrackBreadth::Fr(_) | TrackBreadth::Auto => content[i].max(0.0).max(min_px),
+                    // floored at the min. A hand-built nested `MinMax` max
+                    // is tolerated the same way.
+                    TrackBreadth::Fr(_) | TrackBreadth::Auto | TrackBreadth::MinMax { .. } => {
+                        content[i].max(0.0).max(min_px)
+                    }
                 }
             }
         })

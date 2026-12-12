@@ -270,34 +270,36 @@ mod tests {
         doc.append_child(root, div).unwrap();
 
         let mut styles = StyleMap::new();
-        let mut style = ComputedStyle::default();
-        style.display = DisplayMode::Block;
-        style.width = SizeValue::Px(100.0);
-        style.background_color = Color {
-            r: 0,
-            g: 128,
-            b: 255,
-            a: 255,
-        };
         let border_color = Color {
             r: 1,
             g: 2,
             b: 3,
             a: 255,
         };
-        style.border_color = BorderColors {
-            top: border_color,
-            right: border_color,
-            bottom: border_color,
-            left: border_color,
+        let style = ComputedStyle {
+            display: DisplayMode::Block,
+            width: SizeValue::Px(100.0),
+            background_color: Color {
+                r: 0,
+                g: 128,
+                b: 255,
+                a: 255,
+            },
+            border_color: BorderColors {
+                top: border_color,
+                right: border_color,
+                bottom: border_color,
+                left: border_color,
+            },
+            border_width: EdgeF32 {
+                top: 1.0,
+                right: 1.0,
+                bottom: 1.0,
+                left: 1.0,
+            },
+            overflow_x: OverflowMode::Hidden,
+            ..ComputedStyle::default()
         };
-        style.border_width = EdgeF32 {
-            top: 1.0,
-            right: 1.0,
-            bottom: 1.0,
-            left: 1.0,
-        };
-        style.overflow_x = OverflowMode::Hidden;
         styles.insert(div, style);
 
         let layout = layout_document(

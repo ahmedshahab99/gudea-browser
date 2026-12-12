@@ -126,8 +126,10 @@ fn css_width_overrides_presentational_attribute() {
     cache.insert("p.png", decoded(40, 20));
     let mut styles = StyleMap::new();
     styles.insert(root, block_style());
-    let mut img_style = ComputedStyle::default();
-    img_style.width = SizeValue::Px(25.0);
+    let img_style = ComputedStyle {
+        width: SizeValue::Px(25.0),
+        ..ComputedStyle::default()
+    };
     styles.insert(img, img_style);
     let res = run_images(&doc, root, &styles, 200.0, &cache);
     let b = find(&res, img);
@@ -142,8 +144,10 @@ fn css_width_preserves_aspect_ratio_without_attributes() {
     cache.insert("p.png", decoded(40, 20));
     let mut styles = StyleMap::new();
     styles.insert(root, block_style());
-    let mut img_style = ComputedStyle::default();
-    img_style.width = SizeValue::Px(30.0);
+    let img_style = ComputedStyle {
+        width: SizeValue::Px(30.0),
+        ..ComputedStyle::default()
+    };
     styles.insert(img, img_style);
     let res = run_images(&doc, root, &styles, 200.0, &cache);
     let b = find(&res, img);
@@ -158,8 +162,10 @@ fn border_box_sizing_subtracts_padding_from_attribute() {
     cache.insert("p.png", decoded(40, 20));
     let mut styles = StyleMap::new();
     styles.insert(root, block_style());
-    let mut img_style = ComputedStyle::default();
-    img_style.box_sizing = BoxSizing::BorderBox;
+    let mut img_style = ComputedStyle {
+        box_sizing: BoxSizing::BorderBox,
+        ..ComputedStyle::default()
+    };
     img_style.padding.top = 5.0;
     img_style.padding.right = 5.0;
     img_style.padding.bottom = 5.0;
@@ -233,8 +239,10 @@ fn block_display_image_participates_in_block_formatting() {
     cache.insert("p.png", decoded(40, 20));
     let mut styles = StyleMap::new();
     styles.insert(root, block_style());
-    let mut img_style = ComputedStyle::default();
-    img_style.display = DisplayMode::Block;
+    let img_style = ComputedStyle {
+        display: DisplayMode::Block,
+        ..ComputedStyle::default()
+    };
     styles.insert(img, img_style);
     let res = run_images(&doc, root, &styles, 200.0, &cache);
     let b = find(&res, img);

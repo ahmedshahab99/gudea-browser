@@ -36,7 +36,7 @@ fn element_children(doc: &Document, parent: NodeId) -> Vec<NodeId> {
     doc.children(parent)
         .iter()
         .copied()
-        .filter(|&id| doc.data(id).map_or(false, NodeData::is_element))
+        .filter(|&id| doc.data(id).is_some_and(NodeData::is_element))
         .collect()
 }
 

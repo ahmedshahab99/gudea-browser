@@ -587,7 +587,7 @@ mod tests {
     #[test]
     fn record_roundtrip_preserves_every_field() {
         let entry = persisted("GET", "https://example.test/a", b"payload");
-        let loaded = decode(&encode(&[entry.clone()])).expect("decode");
+        let loaded = decode(&encode(std::slice::from_ref(&entry))).expect("decode");
         assert_eq!(loaded.corrupted_records, 0);
         assert_eq!(loaded.entries, vec![entry]);
     }
@@ -605,7 +605,7 @@ mod tests {
     fn arbitrary_binary_bodies_survive_roundtrip() {
         let body = b"\x00\xff\n:\r\nGUDEA-CACHE v1\n\x80";
         let entry = persisted("GET", "https://example.test/bin", body);
-        let loaded = decode(&encode(&[entry.clone()])).expect("decode");
+        let loaded = decode(&encode(std::slice::from_ref(&entry))).expect("decode");
         assert_eq!(loaded.entries[0].response.body, body);
         assert_eq!(loaded.entries, vec![entry]);
     }
@@ -614,7 +614,7 @@ mod tests {
     fn empty_body_and_empty_header_values_roundtrip() {
         let mut entry = persisted("GET", "https://example.test/empty", b"");
         entry.response.headers.append("X-Empty", "");
-        let loaded = decode(&encode(&[entry.clone()])).expect("decode");
+        let loaded = decode(&encode(std::slice::from_ref(&entry))).expect("decode");
         assert_eq!(loaded.corrupted_records, 0);
         assert_eq!(loaded.entries, vec![entry]);
     }
@@ -623,7 +623,7 @@ mod tests {
     fn header_values_with_newlines_and_colons_survive_roundtrip() {
         let mut entry = persisted("GET", "https://example.test/h", b"x");
         entry.response.headers.append("X-Multi", "a: b\nc");
-        let loaded = decode(&encode(&[entry.clone()])).expect("decode");
+        let loaded = decode(&encode(std::slice::from_ref(&entry))).expect("decode");
         assert_eq!(loaded.entries, vec![entry]);
     }
 
@@ -632,7 +632,7 @@ mod tests {
         let mut entry = persisted("GET", "https://example.test/old", b"x");
         entry.response.received_at = UNIX_EPOCH - Duration::new(5, 700_000_000);
         entry.response.date_value = UNIX_EPOCH - Duration::new(9, 250_000_000);
-        let loaded = decode(&encode(&[entry.clone()])).expect("decode");
+        let loaded = decode(&encode(std::slice::from_ref(&entry))).expect("decode");
         assert_eq!(loaded.entries, vec![entry]);
     }
 
@@ -644,7 +644,7 @@ mod tests {
             .vary
             .variant_key(&headers(&[("Accept-Encoding", "gzip")]))
             .unwrap();
-        let loaded = decode(&encode(&[entry.clone()])).expect("decode");
+        let loaded = decode(&encode(std::slice::from_ref(&entry))).expect("decode");
         assert_eq!(loaded.entries, vec![entry]);
     }
 
@@ -664,7 +664,7 @@ mod tests {
     #[test]
     fn a_corrupt_record_is_skipped_without_losing_good_ones() {
         let good = persisted("GET", "https://example.test/good", b"ok");
-        let bytes = encode(&[good.clone()]);
+        let bytes = encode(std::slice::from_ref(&good));
         let mut damaged = bytes.clone();
         // Corrupt the first token tag of the only record.
         let record_start = bytes.iter().position(|&b| b == b'\n').unwrap() + 1;
@@ -680,7 +680,7 @@ mod tests {
         assert!(loaded.entries.is_empty());
 
         // A good record after a damaged one is still loaded.
-        let mut two = encode(&[good.clone()]);
+        let mut two = encode(std::slice::from_ref(&good));
         let second = encode(&[persisted("GET", "https://example.test/second", b"two")]);
         two.extend_from_slice(&second[CACHE_FORMAT_MAGIC.len()..]);
         let loaded = decode(&two).expect("decode");
@@ -704,16 +704,16 @@ mod tests {
         let store = MemoryCacheStore::new();
         assert_eq!(store.name(), "memory");
         assert_eq!(store.load().unwrap().entries.len(), 0);
-        store.save(&[entry.clone()]).unwrap();
+        store.save(std::slice::from_ref(&entry)).unwrap();
         assert!(store.encoded_len() > CACHE_FORMAT_MAGIC.len());
-        assert_eq!(store.snapshot(), encode(&[entry.clone()]));
+        assert_eq!(store.snapshot(), encode(std::slice::from_ref(&entry)));
         assert_eq!(store.load().unwrap().entries, vec![entry]);
     }
 
     #[test]
     fn memory_store_can_be_seeded_from_captured_bytes() {
         let entry = persisted("GET", "https://example.test/seed", b"seed");
-        let store = MemoryCacheStore::from_bytes(encode(&[entry.clone()]));
+        let store = MemoryCacheStore::from_bytes(encode(std::slice::from_ref(&entry)));
         assert_eq!(store.load().unwrap().entries, vec![entry]);
     }
 
@@ -726,9 +726,12 @@ mod tests {
         assert_eq!(store.path(), path.as_path());
         assert_eq!(store.load().unwrap().entries.len(), 0); // missing file = empty
         let entry = persisted("GET", "https://example.test/f", b"file body");
-        store.save(&[entry.clone()]).unwrap();
+        store.save(std::slice::from_ref(&entry)).unwrap();
         assert!(path.exists());
-        assert_eq!(fs::read(&path).unwrap(), encode(&[entry.clone()]));
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            encode(std::slice::from_ref(&entry))
+        );
         assert_eq!(store.load().unwrap().entries, vec![entry]);
         fs::remove_dir_all(&dir).ok();
     }

@@ -32,7 +32,7 @@ fn supports_at_rule(css: &str) -> gudea_css::AtRule {
         parsed.errors
     );
     match &parsed.stylesheet.rules[0] {
-        Rule::At(at) => at.clone(),
+        Rule::At(at) => (**at).clone(),
         _ => panic!("expected an at-rule"),
     }
 }

@@ -16,9 +16,17 @@
 //! * The cookie-date parser ([`date::parse_cookie_date`]) accepts the
 //!   standard cookie-date shapes; the time zone token is ignored per
 //!   §5.1.1.
-//! * **Planned:** jar persistence to disk, `SameSite`/`HttpOnly`
-//!   *enforcement* (both attributes are parsed and stored; enforcement
-//!   belongs to the fetch/script policy layers).
+//! * **SameSite enforcement (RFC 6265bis subset):** `Strict` is never sent
+//!   cross-site; `Lax` is sent cross-site only for top-level GET navigations;
+//!   `None` is sent in any context (subject to the usual `Secure`/domain/
+//!   path/expiry rules). An absent `SameSite` attribute — and an unknown or
+//!   invalid value, which is parsed as `Lax` — behaves as `Lax` (the modern
+//!   default). `SameSite=None` without the `Secure` attribute is rejected at
+//!   storage time (modern browser behaviour). The timestamped
+//!   "Lax-Allow-Unsafe" POST grace window is **not** implemented.
+//! * **Planned:** jar persistence to disk and `HttpOnly` *enforcement*
+//!   against script access (the attribute is parsed and stored; that layer
+//!   belongs to the script policy layer).
 
 pub mod date;
 mod jar;
@@ -30,13 +38,90 @@ pub use jar::{CookieJar, StoreOutcome};
 
 use std::time::{Duration, SystemTime};
 
-/// The `SameSite` attribute of a cookie (parsed and stored; enforcement is
-/// **Planned**).
+/// The `SameSite` attribute of a cookie.
+///
+/// Enforcement subset (RFC 6265bis): see [`SameSiteContext`]. An absent
+/// attribute is stored as `None` on [`SetCookie`]/[`Cookie`] (`same_site`)
+/// and *behaves* as `Lax`; use [`effective_same_site`] (or
+/// [`Cookie::effective_same_site`]) for the enforced value. An unknown or
+/// invalid attribute value is parsed as `Lax` — see [`parse_set_cookie`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SameSite {
     Strict,
     Lax,
     None,
+}
+
+/// The enforced `SameSite` value for a stored attribute: absent (`None`)
+/// behaves as `Lax`, the modern default. Explicit values are used as-is.
+pub fn effective_same_site(stored: Option<SameSite>) -> SameSite {
+    stored.unwrap_or(SameSite::Lax)
+}
+
+/// The context of one outgoing request for `SameSite` enforcement.
+///
+/// * `cross_site` — the initiating site differs from the target site
+///   (callers compute this; [`crate::fetch::FetchSession`] uses the
+///   registrable-domain approximation in `gudea-privacy`, not the Public
+///   Suffix List).
+/// * `top_level` — a top-level navigation (a document fetch), as opposed
+///   to a subresource/subdocument request.
+/// * `method_is_get` — the request method is `GET`.
+///
+/// Rules: a same-site request (`cross_site == false`) always sends the
+/// cookie; `Strict` never sends cross-site; `Lax` sends cross-site only
+/// when `top_level && method_is_get`; `None` always sends (the usual
+/// `Secure`/domain/path/expiry rules still apply). The
+/// "Lax-Allow-Unsafe" two-minute cross-site POST grace window is **not**
+/// implemented.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SameSiteContext {
+    pub cross_site: bool,
+    pub top_level: bool,
+    pub method_is_get: bool,
+}
+
+impl SameSiteContext {
+    /// Build a context from its three facts.
+    pub const fn new(cross_site: bool, top_level: bool, method_is_get: bool) -> Self {
+        SameSiteContext {
+            cross_site,
+            top_level,
+            method_is_get,
+        }
+    }
+
+    /// A same-site context: every cookie is allowed, so `top_level` and
+    /// `method_is_get` do not affect the outcome here. Callers with no
+    /// initiator information (the legacy `cookie_header` /
+    /// `cookies_for_request` entry points) assume this context.
+    pub const fn same_site() -> Self {
+        SameSiteContext {
+            cross_site: false,
+            top_level: true,
+            method_is_get: true,
+        }
+    }
+
+    /// Whether a cookie whose *enforced* `SameSite` value is `effective`
+    /// may be sent in this context.
+    pub fn allows(self, effective: SameSite) -> bool {
+        if !self.cross_site {
+            return true;
+        }
+        match effective {
+            SameSite::Strict => false,
+            SameSite::Lax => self.top_level && self.method_is_get,
+            SameSite::None => true,
+        }
+    }
+}
+
+impl Default for SameSiteContext {
+    /// [`SameSiteContext::same_site`]: the no-initiator-information default.
+    fn default() -> Self {
+        SameSiteContext::same_site()
+    }
 }
 
 /// A parsed `Set-Cookie` header value, before the §5.3 storage model
@@ -57,6 +142,14 @@ pub struct SetCookie {
     pub secure: bool,
     pub http_only: bool,
     pub same_site: Option<SameSite>,
+}
+
+impl SetCookie {
+    /// The `SameSite` value enforced for this cookie: the parsed attribute,
+    /// or `Lax` when absent (the modern default).
+    pub fn effective_same_site(&self) -> SameSite {
+        effective_same_site(self.same_site)
+    }
 }
 
 /// A stored cookie after the RFC 6265 §5.3 storage model has run.
@@ -80,6 +173,14 @@ pub struct Cookie {
     pub last_access_time: SystemTime,
 }
 
+impl Cookie {
+    /// The `SameSite` value enforced for this cookie: the stored attribute,
+    /// or `Lax` when absent (the modern default; see [`effective_same_site`]).
+    pub fn effective_same_site(&self) -> SameSite {
+        effective_same_site(self.same_site)
+    }
+}
+
 /// Typed errors from `Set-Cookie` parsing and cookie storage.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CookieError {
@@ -95,6 +196,10 @@ pub enum CookieError {
     /// A `__Host-` / `__Secure-` name prefix rule (RFC 6265bis §5.6) was
     /// violated — the cookie is rejected.
     InvalidPrefix { name: String },
+    /// `SameSite=None` was given without the `Secure` attribute — the
+    /// cookie is rejected (modern browser behaviour; RFC 6265bis requires
+    /// `Secure` for cross-site cookies).
+    SameSiteNoneWithoutSecure,
 }
 
 impl std::fmt::Display for CookieError {
@@ -105,6 +210,9 @@ impl std::fmt::Display for CookieError {
             CookieError::PublicSuffixDomain => write!(f, "cookie Domain is a public suffix"),
             CookieError::InvalidPrefix { name } => {
                 write!(f, "cookie name {name:?} violates its name-prefix rules")
+            }
+            CookieError::SameSiteNoneWithoutSecure => {
+                write!(f, "SameSite=None cookie without the Secure attribute")
             }
         }
     }
@@ -203,6 +311,10 @@ fn is_ip_literal(host: &str) -> bool {
 /// `Max-Age` is ignored, an empty `Domain` is ignored, and a `Path` that
 /// does not start with `/` is ignored. A missing `=` in the name-value pair
 /// yields [`CookieError::NoNameValue`] ("ignore the set-cookie-string").
+/// For `SameSite`, `Strict`/`Lax`/`None` are matched case-insensitively and
+/// any other value is treated as `Lax` (documented deviation from the
+/// older "ignore unknown values" reading; an absent attribute enforces as
+/// `Lax` too, via [`SetCookie::effective_same_site`]).
 pub fn parse_set_cookie(input: &str) -> Result<SetCookie, CookieError> {
     let mut parts = input.split(';');
     let name_value = parts.next().unwrap_or("").trim();
@@ -248,14 +360,17 @@ pub fn parse_set_cookie(input: &str) -> Result<SetCookie, CookieError> {
         } else if attr_name.eq_ignore_ascii_case("httponly") {
             cookie.http_only = true;
         } else if attr_name.eq_ignore_ascii_case("samesite") {
+            // Case-insensitive Strict/Lax/None. An unknown or invalid value
+            // (including an empty one) is treated as Lax rather than being
+            // ignored: the enforced difference from an absent attribute is
+            // only in the stored representation (`Some(Lax)` here vs `None`
+            // when the attribute is absent); both enforce as Lax.
             cookie.same_site = if attr_value.eq_ignore_ascii_case("strict") {
                 Some(SameSite::Strict)
-            } else if attr_value.eq_ignore_ascii_case("lax") {
-                Some(SameSite::Lax)
             } else if attr_value.eq_ignore_ascii_case("none") {
                 Some(SameSite::None)
             } else {
-                None // unknown values ignored
+                Some(SameSite::Lax)
             };
         }
         // unknown attributes are ignored per §5.2

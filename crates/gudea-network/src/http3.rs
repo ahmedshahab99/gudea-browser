@@ -310,7 +310,7 @@ impl FrameType {
 /// 0x40, 0x5f, …). Grease frames have no semantics and exist to force
 /// receivers to ignore unknown frame types.
 pub fn is_grease_frame_type(value: u64) -> bool {
-    value >= 0x21 && (value - 0x21) % 0x1f == 0
+    value >= 0x21 && (value - 0x21).is_multiple_of(0x1f)
 }
 
 /// A decoded HTTP/3 frame header (RFC 9114 §7.1): frame type varint +

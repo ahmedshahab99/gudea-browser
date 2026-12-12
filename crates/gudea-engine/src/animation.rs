@@ -64,6 +64,13 @@ impl CssName {
 
     /// Builds a name from a string. Returns `None` when it is not a plain
     /// ASCII CSS identifier or does not fit in [`NAME_LEN`] bytes.
+    ///
+    /// Kept alongside the [`std::str::FromStr`] implementation below because
+    /// `Option`-returning call sites are the common case across the
+    /// workspace; the trait is provided for generic `str::parse` users.
+    /// (`#[allow]` because clippy flags the inherent name even though the
+    /// trait is implemented; renaming would break existing callers.)
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Option<Self> {
         let bytes = s.as_bytes();
         if bytes.is_empty() || bytes.len() > NAME_LEN {
@@ -94,6 +101,14 @@ impl CssName {
     /// `true` for the CSS keyword `none`.
     pub fn is_none(&self) -> bool {
         self.as_str().eq_ignore_ascii_case("none")
+    }
+}
+
+impl std::str::FromStr for CssName {
+    type Err = ();
+
+    fn from_str(s: &str) -> Result<Self, ()> {
+        CssName::from_str(s).ok_or(())
     }
 }
 
@@ -175,19 +190,15 @@ impl<T: Copy, const N: usize> Fixed<T, N> {
 }
 
 /// The five supported CSS timing keywords.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum TimingFunction {
     Linear,
+    /// The initial value (`ease`).
+    #[default]
     Ease,
     EaseIn,
     EaseOut,
     EaseInOut,
-}
-
-impl Default for TimingFunction {
-    fn default() -> Self {
-        TimingFunction::Ease
-    }
 }
 
 impl TimingFunction {
@@ -373,7 +384,7 @@ mod tests {
     fn css_name_round_trip_and_validation() {
         let n = name("fade-in_2");
         assert_eq!(n.as_str(), "fade-in_2");
-        assert!(n.is_all() == false);
+        assert!(!n.is_all());
         assert!(name("all").is_all());
         assert!(name("none").is_none());
         assert_eq!(CssName::from_str(""), None);

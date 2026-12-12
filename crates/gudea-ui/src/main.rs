@@ -6,6 +6,8 @@
 //! sandboxed renderer: it inherits the ordinary OS security context and only
 //! the parent-side attestation gate controls what is dispatched to it.
 
+#![forbid(unsafe_code)]
+
 use std::process::ExitCode;
 
 use gudea_ui::{parse_args, parse_child_mode, run, run_child_mode, usage};

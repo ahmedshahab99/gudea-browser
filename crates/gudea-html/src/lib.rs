@@ -12,8 +12,10 @@
 //!
 //! [`parse_fragment`] parses a fragment as the children of a context element
 //! ([`tree_builder::FragmentContext`]) with no implied `html`/`head`/`body`
-//! wrappers; since `gudea-dom` has no DocumentFragment type, the returned
-//! document node is the detached fragment container.
+//! wrappers; the returned document node is the detached fragment container.
+//! Template contents are the one place `gudea-dom` uses a real
+//! `DocumentFragment` node: a `<template>` element's children live in a
+//! detached fragment owned by the element (`Document::template_contents`).
 //!
 //! ## Status
 //!

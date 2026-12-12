@@ -11,7 +11,7 @@ use std::time::SystemTime;
 
 use super::{
     default_path, domain_matches, expiry_at, is_public_suffix, parse_set_cookie, path_matches,
-    Cookie, CookieError, SetCookie,
+    Cookie, CookieError, SameSite, SameSiteContext, SetCookie,
 };
 
 /// Result of storing a `Set-Cookie` value.
@@ -85,16 +85,25 @@ impl CookieJar {
                     name: set.name.clone(),
                 });
             }
-        } else if lower_name.starts_with("__host-") {
-            if !(set.secure
+        } else if lower_name.starts_with("__host-")
+            && !(set.secure
                 && is_secure_context
                 && set.domain.is_none()
                 && set.path.as_deref() == Some("/"))
-            {
-                return Err(CookieError::InvalidPrefix {
-                    name: set.name.clone(),
-                });
-            }
+        {
+            return Err(CookieError::InvalidPrefix {
+                name: set.name.clone(),
+            });
+        }
+
+        // RFC 6265bis: SameSite=None requires the Secure attribute; modern
+        // browsers reject the cookie outright otherwise. This is an
+        // attribute-combination check (not a transport check): a `Secure`
+        // cookie may still be *set* over http, as before, it just will not
+        // be *sent* over http. Rejection happens before any replacement or
+        // deletion, so an existing cookie is left untouched.
+        if set.same_site == Some(SameSite::None) && !set.secure {
+            return Err(CookieError::SameSiteNoneWithoutSecure);
         }
 
         // §5.3 steps 5-6: Domain attribute handling.
@@ -162,6 +171,13 @@ impl CookieJar {
     /// Cookies to send to `host` + `path`, in RFC 6265 §5.4 order (longer
     /// paths first, then earlier creation time). Expired cookies and
     /// `Secure` cookies over insecure requests are excluded.
+    ///
+    /// This legacy entry point has no initiator information, so it
+    /// delegates with a same-site [`SameSiteContext`] (see
+    /// [`CookieJar::cookies_for_request_in_context`]): every cookie passes
+    /// the `SameSite` layer, which preserves the pre-enforcement behaviour
+    /// for existing callers. Callers that know the initiating site should
+    /// use the contextful API.
     pub fn cookies_for_request(
         &self,
         scheme_is_secure: bool,
@@ -169,10 +185,36 @@ impl CookieJar {
         path: &str,
         now: SystemTime,
     ) -> Vec<Cookie> {
+        self.cookies_for_request_in_context(
+            scheme_is_secure,
+            host,
+            path,
+            now,
+            SameSiteContext::same_site(),
+        )
+    }
+
+    /// Like [`CookieJar::cookies_for_request`], additionally applying the
+    /// RFC 6265bis `SameSite` policy for `context` (see
+    /// [`SameSiteContext`]): `Strict` is never sent cross-site, `Lax` (and
+    /// an absent attribute, which enforces as `Lax`) is sent cross-site
+    /// only for top-level GET navigations, and `None` is always sent. The
+    /// `Secure`/domain/path/expiry rules apply unchanged in every context.
+    pub fn cookies_for_request_in_context(
+        &self,
+        scheme_is_secure: bool,
+        host: &str,
+        path: &str,
+        now: SystemTime,
+        context: SameSiteContext,
+    ) -> Vec<Cookie> {
         let mut selected: Vec<Cookie> = Vec::new();
         for bucket in self.hosts.values() {
             for cookie in bucket {
                 if !cookie_matches(cookie, scheme_is_secure, host, path, now) {
+                    continue;
+                }
+                if !context.allows(cookie.effective_same_site()) {
                     continue;
                 }
                 selected.push(cookie.clone());
@@ -188,7 +230,9 @@ impl CookieJar {
     }
 
     /// The `Cookie:` header value for a request (§5.4), or `None` when no
-    /// cookie matches.
+    /// cookie matches. Delegates with a same-site [`SameSiteContext`]
+    /// (documented assumption: callers using this entry point have no
+    /// initiator context; see [`CookieJar::cookie_header_in_context`]).
     pub fn cookie_header(
         &self,
         scheme_is_secure: bool,
@@ -196,7 +240,28 @@ impl CookieJar {
         path: &str,
         now: SystemTime,
     ) -> Option<String> {
-        let cookies = self.cookies_for_request(scheme_is_secure, host, path, now);
+        self.cookie_header_in_context(
+            scheme_is_secure,
+            host,
+            path,
+            now,
+            SameSiteContext::same_site(),
+        )
+    }
+
+    /// The `Cookie:` header value for a request in `context` (§5.4 plus
+    /// the `SameSite` policy for that context), or `None` when no cookie
+    /// matches.
+    pub fn cookie_header_in_context(
+        &self,
+        scheme_is_secure: bool,
+        host: &str,
+        path: &str,
+        now: SystemTime,
+        context: SameSiteContext,
+    ) -> Option<String> {
+        let cookies =
+            self.cookies_for_request_in_context(scheme_is_secure, host, path, now, context);
         if cookies.is_empty() {
             return None;
         }
@@ -253,8 +318,10 @@ impl CookieJar {
     }
 }
 
-/// RFC 6265 §5.4 `cookie-matches` (minus the `HttpOnly`/`SameSite` policy
-/// layers, which are **Planned**).
+/// RFC 6265 §5.4 `cookie-matches` (domain/path/`Secure`/expiry; the
+/// `SameSite` layer is applied by the caller via
+/// [`SameSiteContext::allows`], and `HttpOnly` enforcement against script
+/// access remains a separate policy layer).
 fn cookie_matches(
     cookie: &Cookie,
     scheme_is_secure: bool,

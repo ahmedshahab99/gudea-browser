@@ -56,7 +56,8 @@
 //!   limitation of replay.
 //! - Modules: `import`/`export` items are handled by [`crate::module`]
 //!   (linking + evaluation with live bindings) — **Implemented and tested**.
-//!   `import.meta` and dynamic `import()` remain parse-only / **Planned**.
+//!   Registry-based dynamic `import()` is implemented there too (see
+//!   [`crate::module`]); `import.meta` remains parse-only / **Planned**.
 //! - BigInt — **Planned**. `with` — **Planned**. Direct `eval` — **Planned**.
 //! - Class fields, private names (`#x`), static blocks, computed method keys
 //!   with side effects ordering quirks — fields/private/static blocks raise
@@ -123,6 +124,13 @@ pub(crate) enum Flow {
     Continue(Option<String>),
     /// `return [value]`.
     Return(Value),
+}
+
+/// Environment + enclosing labels shared by the loop executors
+/// (`exec_for`/`exec_for_items`/`exec_for_in`/`exec_for_of`).
+struct LoopEnv<'a> {
+    env: &'a EnvRef,
+    labels: &'a [String],
 }
 
 /// Per-call evaluation context: `this`, `new.target`, `super` home.
@@ -268,7 +276,7 @@ thread_local! {
     /// Active coroutine trace, if any. Ordinary function calls temporarily
     /// remove it so their (uncoroutine) steps are not recorded — otherwise a
     /// replay would skip them and step ids would drift.
-    static ACTIVE_TRACE: RefCell<Option<Trace>> = RefCell::new(None);
+    static ACTIVE_TRACE: RefCell<Option<Trace>> = const { RefCell::new(None) };
     /// Step id currently being evaluated (set by the traced wrappers).
     static CURRENT_STEP: Cell<usize> = const { Cell::new(0) };
 }
@@ -363,6 +371,70 @@ fn trace_set_delegate(id: usize, state: DelegateState) {
     });
 }
 
+/// Shared state behind dynamic `import()` (registry-based V1, see
+/// [`crate::module`]). One instance is shared — via `Rc` — between a
+/// `ModuleGraph`, its interpreter, and every later interpreter created for
+/// callbacks of functions that graph produced, so the namespace cache and
+/// the already-loaded module sources survive the graph itself.
+pub(crate) struct DynamicImportState {
+    /// `(specifier, promise)` pairs recorded while a module graph is
+    /// evaluating; the graph settles them as it processes its queue.
+    pub(crate) pending: Vec<(String, Value)>,
+    /// Namespaces of modules that have finished evaluating, by specifier.
+    /// Repeated `import()` of a specifier resolves to the same object.
+    pub(crate) cache: HashMap<String, Value>,
+    /// Source text of every module loaded so far, by specifier. Lets a
+    /// dynamic import that happens *after* graph evaluation build a fresh
+    /// graph over the interpreter's shared global environment.
+    pub(crate) sources: HashMap<String, String>,
+    /// Global environment of the owning graph's interpreter (set once the
+    /// graph exists).
+    pub(crate) global: Option<EnvRef>,
+    /// GC arena of the owning graph's interpreter.
+    pub(crate) arena: Option<Rc<GcArena>>,
+    /// True while a module graph is inside its evaluation entry points.
+    /// While active, `import()` records a pending request instead of
+    /// evaluating inline (the interpreter is borrowed by the graph then).
+    pub(crate) active: bool,
+}
+
+impl DynamicImportState {
+    pub(crate) fn new() -> Self {
+        DynamicImportState {
+            pending: Vec::new(),
+            cache: HashMap::new(),
+            sources: HashMap::new(),
+            global: None,
+            arena: None,
+            active: false,
+        }
+    }
+}
+
+/// Shared handle to a [`DynamicImportState`].
+pub(crate) type DynamicImportStateRef = Rc<RefCell<DynamicImportState>>;
+
+thread_local! {
+    static DYNAMIC_IMPORT_STATE: RefCell<Option<DynamicImportStateRef>> =
+        const { RefCell::new(None) };
+}
+
+/// The registry installed on this thread, if any. Mirrors the thread-local
+/// promise-prototype registry in [`crate::promise`]: the engine is
+/// single-threaded (`Rc` values), so this is the channel through which
+/// callback interpreters (which are created fresh by `call_raw`) can still
+/// reach the registry of the graph that produced their functions.
+pub(crate) fn current_dynamic_import_state() -> Option<DynamicImportStateRef> {
+    DYNAMIC_IMPORT_STATE.with(|s| s.borrow().clone())
+}
+
+/// Install `state` as this thread's dynamic-import registry, replacing any
+/// previous one. Called by [`crate::module::ModuleGraph`] when it creates
+/// its shared interpreter.
+pub(crate) fn install_dynamic_import_state(state: DynamicImportStateRef) {
+    DYNAMIC_IMPORT_STATE.with(|s| *s.borrow_mut() = Some(state));
+}
+
 /// The AST-walking interpreter (see module docs).
 pub struct Interp {
     source: Rc<str>,
@@ -394,6 +466,13 @@ pub struct Interp {
     gc_roots: Vec<Value>,
     /// Additional environment roots owned by the host (active scopes).
     gc_env_roots: Vec<EnvRef>,
+    /// Registry consulted by `import(...)`. Installed by
+    /// [`crate::module::ModuleGraph`] on its shared interpreter; also read
+    /// from a thread-local slot so interpreters created later for callbacks
+    /// (`call_raw`, promise reactions, coroutine forks) keep resolving
+    /// against the same registry. `None` until a module graph installs one
+    /// (plain scripts then reject dynamic imports).
+    dynamic_imports: Option<DynamicImportStateRef>,
 }
 
 impl Interp {
@@ -440,6 +519,7 @@ impl Interp {
             arena,
             gc_roots: Vec::new(),
             gc_env_roots: Vec::new(),
+            dynamic_imports: current_dynamic_import_state(),
         }
     }
 
@@ -592,6 +672,30 @@ impl Interp {
     /// for the duration of their evaluation).
     pub(crate) fn set_module_strict(&mut self, strict: bool) {
         self.module_strict = strict;
+    }
+
+    /// Evaluate `import.meta`: the per-module meta object installed in the
+    /// module environment where the running code was defined (see
+    /// [`crate::module`]'s `ensure_environments`). Looking it up through the
+    /// lexical env chain binds it to the *defining* module — functions keep
+    /// working after their module body finished evaluating, and code from
+    /// different modules never sees each other's meta object. The object is
+    /// created once per module (like the spec's `[[ImportMeta]]`), so
+    /// repeated reads are identical. The parser already rejects
+    /// `import.meta` in scripts; a missing binding here means hand-built
+    /// ASTs or host code, which gets a defensive error instead.
+    fn import_meta_value(&mut self, env: &EnvRef, span: Span) -> Result<Value, JsError> {
+        match Env::try_get(env, crate::module::IMPORT_META_BINDING) {
+            Ok(Some(v)) => Ok(v),
+            Ok(None) => Err(self.ierr("`import.meta` outside a module", span)),
+            Err(e) => Err(self.wrap(e)),
+        }
+    }
+
+    /// Install the dynamic-import registry consulted by `import(...)` in
+    /// code running under this interpreter (see [`DynamicImportState`]).
+    pub(crate) fn set_dynamic_imports(&mut self, state: DynamicImportStateRef) {
+        self.dynamic_imports = Some(state);
     }
 
     // -- error helpers (attach line/column from the source) ----------------
@@ -1088,7 +1192,7 @@ impl Interp {
                 update,
                 body,
                 ..
-            } => self.exec_for(init, test, update, body, env, ctx, labels),
+            } => self.exec_for(init, test, update, body, ctx, LoopEnv { env, labels }),
             Stmt::ForIn {
                 target,
                 object,
@@ -1097,7 +1201,7 @@ impl Interp {
             } => {
                 let kind =
                     for_head_decl_kind(&self.source.clone(), *span, target_span(target), *span);
-                self.exec_for_in(target, object, body, kind, env, ctx, labels)
+                self.exec_for_in(target, object, body, kind, ctx, LoopEnv { env, labels })
             }
             Stmt::ForOf {
                 target,
@@ -1111,7 +1215,7 @@ impl Interp {
                 }
                 let kind =
                     for_head_decl_kind(&self.source.clone(), *span, target_span(target), *span);
-                self.exec_for_of(target, object, body, kind, env, ctx, labels)
+                self.exec_for_of(target, object, body, kind, ctx, LoopEnv { env, labels })
             }
             Stmt::Switch {
                 discriminant,
@@ -1144,18 +1248,14 @@ impl Interp {
                 // statement so `break`/`continue` can target any label.
                 let mut chain: Vec<String> = vec![label.name.clone()];
                 let mut cur: &Stmt = body;
-                loop {
-                    match cur {
-                        Stmt::Labeled {
-                            label: l2,
-                            body: b2,
-                            ..
-                        } => {
-                            chain.push(l2.name.clone());
-                            cur = b2;
-                        }
-                        _ => break,
-                    }
+                while let Stmt::Labeled {
+                    label: l2,
+                    body: b2,
+                    ..
+                } = cur
+                {
+                    chain.push(l2.name.clone());
+                    cur = b2;
                 }
                 match cur {
                     Stmt::While { .. }
@@ -1305,10 +1405,10 @@ impl Interp {
         test: &Option<Expr>,
         update: &Option<Expr>,
         body: &Stmt,
-        env: &EnvRef,
         ctx: &mut Ctx,
-        labels: &[String],
+        loop_env: LoopEnv<'_>,
     ) -> Result<Flow, JsError> {
+        let LoopEnv { env, labels } = loop_env;
         let mut last: Option<Value> = None;
         let lexical = matches!(
             init,
@@ -1413,10 +1513,10 @@ impl Interp {
         items: Vec<Value>,
         kind: Option<VarKind>,
         body: &Stmt,
-        env: &EnvRef,
         ctx: &mut Ctx,
-        labels: &[String],
+        loop_env: LoopEnv<'_>,
     ) -> Result<Flow, JsError> {
+        let LoopEnv { env, labels } = loop_env;
         let mut last: Option<Value> = None;
         let lexical = matches!(kind, Some(VarKind::Let) | Some(VarKind::Const));
         for item in items {
@@ -1450,14 +1550,13 @@ impl Interp {
         object: &Expr,
         body: &Stmt,
         kind: Option<VarKind>,
-        env: &EnvRef,
         ctx: &mut Ctx,
-        labels: &[String],
+        loop_env: LoopEnv<'_>,
     ) -> Result<Flow, JsError> {
-        let obj_v = self.eval_expr(object, env, ctx)?;
+        let obj_v = self.eval_expr(object, loop_env.env, ctx)?;
         let keys = self.enumerate_keys(&obj_v);
         let items = keys.into_iter().map(Value::str).collect();
-        self.exec_for_items(target, items, kind, body, env, ctx, labels)
+        self.exec_for_items(target, items, kind, body, ctx, loop_env)
     }
 
     /// `for (target of object)` — arrays and strings (minimal iteration
@@ -1468,13 +1567,12 @@ impl Interp {
         object: &Expr,
         body: &Stmt,
         kind: Option<VarKind>,
-        env: &EnvRef,
         ctx: &mut Ctx,
-        labels: &[String],
+        loop_env: LoopEnv<'_>,
     ) -> Result<Flow, JsError> {
-        let obj_v = self.eval_expr(object, env, ctx)?;
+        let obj_v = self.eval_expr(object, loop_env.env, ctx)?;
         let items = self.iter_values(&obj_v, expr_span(object))?;
-        self.exec_for_items(target, items, kind, body, env, ctx, labels)
+        self.exec_for_items(target, items, kind, body, ctx, loop_env)
     }
 
     /// `switch` with fall-through: case tests are compared with `===` in
@@ -1646,6 +1744,88 @@ impl Interp {
         }
     }
 
+    /// Evaluate `import(specifier)` (registry-based V1, see
+    /// [`crate::module`]). Never throws for a bad specifier: per spec the
+    /// failure is a *rejected promise*, not a synchronous throw. The
+    /// specifier is **not** coerced — anything but a string primitive
+    /// rejects with a `TypeError`.
+    fn dynamic_import(&mut self, specifier_value: Value, span: Span) -> Result<Value, JsError> {
+        fn rejected(err: JsError) -> Value {
+            let p = crate::promise::new_pending();
+            crate::promise::reject(&p, crate::promise::error_to_reason(&err));
+            p
+        }
+        let specifier = match &specifier_value {
+            Value::String(s) => s.to_string(),
+            _ => {
+                return Ok(rejected(self.terr(
+                    "dynamic import() specifier must be a string \
+                     (GUDEA V1 does not coerce specifiers)",
+                    span,
+                )));
+            }
+        };
+        let state = match self
+            .dynamic_imports
+            .clone()
+            .or_else(current_dynamic_import_state)
+        {
+            Some(s) => s,
+            None => {
+                return Ok(rejected(self.terr(
+                    format!(
+                        "Cannot find module '{specifier}' \
+                         (no module registry is installed for dynamic import())"
+                    ),
+                    span,
+                )));
+            }
+        };
+        enum Action {
+            Fulfilled(Value),
+            Pending(Value),
+            Evaluate,
+        }
+        let action = {
+            let mut st = state.borrow_mut();
+            if let Some(ns) = st.cache.get(&specifier) {
+                Action::Fulfilled(ns.clone())
+            } else if st.active {
+                // A module graph is evaluating right now (this interpreter
+                // is borrowed by it), so the load is deferred: the graph
+                // processes the pending queue between module bodies and
+                // settles this promise with the namespace.
+                let p = crate::promise::new_pending();
+                st.pending.push((specifier.clone(), p.clone()));
+                Action::Pending(p)
+            } else {
+                Action::Evaluate
+            }
+        };
+        match action {
+            Action::Fulfilled(ns) => {
+                let p = crate::promise::new_pending();
+                crate::promise::fulfill(&p, ns);
+                Ok(p)
+            }
+            Action::Pending(p) => Ok(p),
+            Action::Evaluate => {
+                // No graph is evaluating (e.g. an exported async function
+                // called by the host after evaluation): load and evaluate
+                // the module now, behind the returned promise, over the
+                // already-loaded sources of the registry.
+                match crate::module::evaluate_registered_dynamic(&specifier, &state) {
+                    Ok(ns) => {
+                        let p = crate::promise::new_pending();
+                        crate::promise::fulfill(&p, ns);
+                        Ok(p)
+                    }
+                    Err(e) => Ok(rejected(e)),
+                }
+            }
+        }
+    }
+
     fn eval_expr_inner(
         &mut self,
         expr: &Expr,
@@ -1674,8 +1854,10 @@ impl Interp {
             Expr::Super { span } => {
                 Err(self.ierr("`super` outside a class method (unsupported)", *span))
             }
-            Expr::ImportMeta { span } | Expr::ImportCall { span, .. } => {
-                Err(self.ierr("module evaluation is not supported (Planned)", *span))
+            Expr::ImportMeta { span } => self.import_meta_value(env, *span),
+            Expr::ImportCall { source, span } => {
+                let specifier = self.eval_expr(source, env, ctx)?;
+                self.dynamic_import(specifier, *span)
             }
             Expr::Regex {
                 pattern,
@@ -3006,9 +3188,8 @@ impl Interp {
         match base {
             Value::Object(o) => {
                 let obj = o.borrow();
-                let max = obj.elements.len();
-                for i in 0..max {
-                    if obj.elements[i].is_some() {
+                for (i, element) in obj.elements.iter().enumerate() {
+                    if element.is_some() {
                         out.push(i.to_string());
                     }
                 }
@@ -3774,6 +3955,60 @@ impl Interp {
             arena: self.arena.clone(),
             gc_roots: self.gc_roots.clone(),
             gc_env_roots: self.gc_env_roots.clone(),
+            dynamic_imports: self.dynamic_imports.clone(),
+        }
+    }
+
+    /// An interpreter over an *existing* global environment (no builtins are
+    /// re-installed, so identities such as the `Promise` constructor object
+    /// are preserved). Used to evaluate a dynamically imported module after
+    /// its owning graph has finished: the new module's environment is
+    /// parented to the same global environment, so host globals and
+    /// builtins are exactly the ones the importing code sees.
+    pub(crate) fn fork_with_global(source: &str, global: &EnvRef, arena: Rc<GcArena>) -> Interp {
+        let _gc_guard = crate::gc::enter_arena(&arena);
+        let regexp_proto = match Env::try_get(global, "RegExp").ok().flatten() {
+            Some(regexp) => match find_property_raw(&regexp, "prototype") {
+                Some(Property::Data(Value::Object(o))) => o,
+                _ => JsObject::ordinary(None),
+            },
+            None => JsObject::ordinary(None),
+        };
+        let function_proto = match Env::try_get(global, "Function").ok().flatten() {
+            Some(f) => match find_property_raw(&f, "prototype") {
+                Some(Property::Data(Value::Object(o))) => o,
+                _ => JsObject::ordinary(None),
+            },
+            None => JsObject::ordinary(None),
+        };
+        let mut error_protos: HashMap<String, ObjectRef> = HashMap::new();
+        for name in [
+            "Error",
+            "TypeError",
+            "ReferenceError",
+            "RangeError",
+            "SyntaxError",
+        ] {
+            if let Ok(Some(Value::Object(o))) = Env::try_get(global, name) {
+                if let Some(Property::Data(Value::Object(proto))) =
+                    find_property_raw(&Value::Object(o), "prototype")
+                {
+                    error_protos.insert(name.to_string(), proto);
+                }
+            }
+        }
+        Interp {
+            source: Rc::from(source),
+            global: global.clone(),
+            global_this: Value::Object(JsObject::ordinary(None)),
+            regexp_proto,
+            function_proto,
+            error_protos,
+            module_strict: false,
+            arena,
+            gc_roots: Vec::new(),
+            gc_env_roots: Vec::new(),
+            dynamic_imports: current_dynamic_import_state(),
         }
     }
 

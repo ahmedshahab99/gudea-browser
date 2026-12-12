@@ -28,10 +28,7 @@ pub fn derive_filename(raw: &str) -> String {
         Some(i) => &raw[..i],
         None => raw,
     };
-    let segment = without_query
-        .rsplit(|c| c == '/' || c == '\\')
-        .next()
-        .unwrap_or("");
+    let segment = without_query.rsplit(['/', '\\']).next().unwrap_or("");
     let decoded_bytes = percent_decode(segment.as_bytes());
     let decoded = String::from_utf8_lossy(&decoded_bytes);
 

@@ -26,7 +26,7 @@
 //!    the `fragments` of ancestor inline boxes; painting from the leaf
 //!    `Text`/`Marker` boxes only guarantees exactly-once emission with the
 //!    right clip nesting.
-//! 4a. **Images** — a replaced [`BoxKind::Image`] emits one
+//!    4a. **Images** — a replaced [`BoxKind::Image`] emits one
 //!    [`DisplayCommand::DrawImage`] over its content box, using the decoded
 //!    pixel handle attached by layout. A broken or missing handle emits the
 //!    documented gray-with-red-cross placeholder instead; never a panic.

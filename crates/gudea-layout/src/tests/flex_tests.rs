@@ -491,6 +491,75 @@ fn flex_column_wrap_uses_row_gap_as_main_gap() {
 }
 
 #[test]
+fn wrap_reverse_stacks_lines_from_cross_end() {
+    let (doc, _, f, kids, mut styles) = basic();
+    let mut fs = flex_style();
+    fs.width = SizeValue::Px(100.0);
+    fs.flex_wrap = FlexWrap::WrapReverse;
+    fs.column_gap = SizeValue::Px(10.0);
+    fs.row_gap = SizeValue::Px(5.0);
+    styles.insert(f, fs);
+    let res = run(&doc, f, &styles, 200.0);
+    // Same line breaking as `wrap` (two items on line 0, one on line 1),
+    // but the lines stack from the bottom: line 0 at the cross-end.
+    approx(find(&res, kids[0]).border_box.x, 0.0);
+    approx(find(&res, kids[1]).border_box.x, 40.0);
+    approx(find(&res, kids[2]).border_box.x, 0.0);
+    approx(find(&res, kids[0]).border_box.y, 25.0);
+    approx(find(&res, kids[2]).border_box.y, 0.0);
+    approx(find(&res, f).border_box.height, 45.0);
+}
+
+#[test]
+fn wrap_reverse_mirrors_align_items_within_line() {
+    let (doc, _, f, kids, mut styles) = basic();
+    let mut fs = flex_style();
+    fs.flex_wrap = FlexWrap::WrapReverse;
+    fs.align_items = AlignItems::FlexEnd;
+    styles.insert(f, fs);
+    // Shorten the middle item so cross alignment is observable.
+    let mut short = item(30.0, 20.0);
+    short.height = SizeValue::Px(10.0);
+    styles.insert(kids[1], short);
+    let res = run(&doc, f, &styles, 200.0);
+    // One 20px line: full-height items fill it; the 10px item keeps its
+    // offset from the line's start edge as measured in the mirrored axis,
+    // i.e. `flex-end` under `wrap-reverse` hugs the line's top.
+    approx(find(&res, kids[0]).border_box.y, 0.0);
+    approx(find(&res, kids[1]).border_box.y, 0.0);
+    approx(find(&res, f).border_box.height, 20.0);
+}
+
+#[test]
+fn wrap_reverse_column_stacks_lines_from_right() {
+    let (doc, r, f, kids) = fixture(3);
+    let mut styles = StyleMap::new();
+    styles.insert(r, block_style());
+    let mut fs = flex_style();
+    fs.flex_direction = FlexDirection::Column;
+    fs.flex_wrap = FlexWrap::WrapReverse;
+    fs.height = SizeValue::Px(30.0);
+    fs.row_gap = SizeValue::Px(4.0);
+    fs.column_gap = SizeValue::Px(8.0);
+    styles.insert(f, fs);
+    for &k in &kids {
+        styles.insert(k, item(20.0, 10.0));
+    }
+    let res = run(&doc, f, &styles, 200.0);
+    // Column 0 holds items 0-1 (main axis unchanged), column 1 holds item 2.
+    // `wrap-reverse` stacks columns from the cross-end (right edge): the
+    // 200px-wide container packs them against the right, first column last.
+    approx(find(&res, kids[0]).border_box.x, 180.0);
+    approx(find(&res, kids[1]).border_box.x, 180.0);
+    approx(find(&res, kids[2]).border_box.x, 152.0);
+    approx(find(&res, kids[0]).border_box.y, 0.0);
+    approx(find(&res, kids[1]).border_box.y, 14.0);
+    approx(find(&res, kids[2]).border_box.y, 0.0);
+    approx(find(&res, f).border_box.width, 200.0);
+    approx(find(&res, f).border_box.height, 30.0);
+}
+
+#[test]
 fn inline_flex_is_an_atomic_inline_container() {
     let (doc, r, f, kids) = fixture(2);
     let mut styles = StyleMap::new();

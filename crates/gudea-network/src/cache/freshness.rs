@@ -48,9 +48,10 @@ pub enum CacheRole {
 ///
 /// Guessing is never silent: callers must choose [`HeuristicFreshness::Enabled`]
 /// with an explicit fraction and cap. The default is [`HeuristicFreshness::Disabled`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum HeuristicFreshness {
     /// Never guess freshness. Responses without explicit freshness are stale.
+    #[default]
     Disabled,
     /// Estimate a lifetime as `percent / 100` of the time between
     /// `Last-Modified` and `Date`, capped at `cap`. Only applies when no
@@ -60,12 +61,6 @@ pub enum HeuristicFreshness {
     /// `Last-Modified` far in the past. All inputs come from headers or the
     /// injected entry time — the wall clock is never read.
     Enabled { percent: u32, cap: Duration },
-}
-
-impl Default for HeuristicFreshness {
-    fn default() -> Self {
-        HeuristicFreshness::Disabled
-    }
 }
 
 /// Non-negative elapsed time between two injected absolute times.

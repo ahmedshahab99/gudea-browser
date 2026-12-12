@@ -7,7 +7,97 @@ number appears here without a live measurement behind it; see
 feature matrix and [documentation/benchmarks.md](documentation/benchmarks.md)
 for how measurements are produced.
 
-## Wave 17 (in progress)
+## Wave 19
+
+- **Dynamic `import()` and `import.meta`**: `import(specifier)` resolves
+  through the same registry static imports use (modules already in the graph
+  plus resolver-supplied sources), evaluates the target's dependency closure
+  dependency-first exactly once, and fulfils with the identical namespace
+  object static imports see; unknown/non-string specifiers and
+  top-level-`await` targets under synchronous evaluation reject with a
+  `TypeError`. `import.meta` is a per-module object (created once, like the
+  spec's `[[ImportMeta]]`) whose `url` is the module's specifier verbatim
+  (V1 has no URL resolution layer), bound in the module environment so
+  functions defined in a module read their own meta object whenever called;
+  `import.meta` remains a `SyntaxError` in classic scripts. 10 dynamic-import
+  tests + 6 `import.meta` tests (`crates/gudea-javascript/tests/`); conformance
+  c79 gained machine-verified rows (pending 10 → 9).
+- **Flexbox `wrap-reverse` / `justify-content: space-evenly` end-to-end**: the
+  style engine already modelled both values (Wave 19 enum work); layout now
+  honours them — `wrap-reverse` breaks lines like `wrap` and mirrors the
+  cross axis (line stacking, `align-content` packing and per-line
+  `flex-start`/`flex-end` alignment), and `space-evenly` main-axis
+  distribution is wired from the computed style (geometry tests in
+  `gudea-layout`, computed-style tests in `gudea-engine`).
+- **`element.style` (CSSStyleDeclaration subset)**: `getPropertyValue` /
+  `setProperty` / `removeProperty` (kebab-case, plus camelCase names on the
+  generic methods), camelCase accessors for a documented property set
+  (`color`, `backgroundColor`, `display`, `width`, `height`, `marginTop`,
+  `paddingLeft`, `fontSize`, `visibility`, `opacity`, `top`), `cssText`
+  get/set with CSS error recovery (invalid names/values dropped, never
+  corrupting the attribute), custom properties with case preserved,
+  `!important` handling, and two-way reflection with the inline `style`
+  attribute (`gudea-webapi`). 32 real-JS tests.
+- **Workspace hygiene / no temp clutter**: test scratch and VS Code task logs
+  now live under the git-ignored `target/` directory (`.cargo/config.toml`
+  routes `TEMP`/`TMP` there; the three duplicate root-logging VS Code tasks
+  were removed); root `*.log` / `*-summary.txt` outputs are git-ignored and
+  stray demo/log files were deleted.
+- **Lint fixes**: clippy deny-level errors fixed (`absurd_extreme_comparisons`
+  in the robustness fuzz test, `erasing_op` in an ignored GPU test);
+  `cargo clippy --workspace --all-targets` exits 0 (advisory warnings remain,
+  per the CI workflow's documented warning-only policy).
+
+- **Conformance closure**: the last 9 pending sections (c103 async/microtask
+  ordering, c107 MessagePort scheduling, c108 pagination geometry, c109
+  SVG/MathML tree shape, c110 accessibility roles/names, c79 dynamic
+  `import()`/`import.meta`) are now machine-verified end-to-end against the
+  real engines — **415 verified / 1 allowlisted / 0 failing / 0 pending**
+  (918 machine checks). HSTS (subset: no preload/PSL/persistence) and
+  authored-CSS `minmax()` parsing were verified already-implemented and the
+  stale "Planned/pending" documentation rows corrected.
+- **20-agent finish wave**: every crate taken to zero clippy warnings
+  (403 advisory warnings fixed across all crates; the workspace now passes
+  `cargo clippy --workspace --all-targets -- -D warnings`, and CI gates on
+  it). Reviews found and fixed 4 real `element.style` bugs (camelCase
+  setters accepting `!important`, `setProperty(name, undefined)` deleting
+  declarations, `split_important` false positives, non-CSS opacity
+  spellings), added 14 hostile-input a11y dispatch tests and 16
+  async-ordering tests, fixed a misleading `run.ps1` example, and added
+  `#![forbid(unsafe_code)]` to the remaining lib/bin roots — workspace
+  invariant audit confirms zero `unsafe`, zero embedded-engine deps.
+
+Verification (final run, 2026-12-12): `cargo fmt --all -- --check` clean;
+`cargo clippy --workspace --all-targets -- -D warnings` exit 0;
+`cargo test --workspace` → **4732 passed, 0 failed (27 ignored)** across
+160 suites; conformance **111 files / 416 scenarios / 415 verified /
+1 allowlisted / 0 failing / 0 pending**. (3 async-generator replay tests
+remain `#[ignore]`d: loop environment chains are not snapshotted by the
+trace-replay suspension mechanism, so those cases hang on replay — a
+documented suspension-redesign limitation, not a silent pass.)
+
+## Wave 18
+
+- **Template element**: `<template>` now follows the WHATWG tree-construction
+  rules. `gudea-dom` gains a `DocumentFragment` node type and
+  `Document::template_contents`/`template_contents_of`: a template's children
+  are stored in a detached fragment owned by the element (the
+  `HTMLTemplateElement.content` model) and serialized as the element's
+  content. `gudea-html` gains the "in template" insertion mode (with the
+  template-mode stack), the formatting marker, template-aware foster
+  parenting, `</template>` recovery, EOF-in-template recovery, nested
+  templates and a `template` fragment context. Foreign (SVG/MathML)
+  `template` elements are ordinary foreign elements. Downstream consumers
+  updated: `innerHTML` get/set preserves template contents (`gudea-webapi`),
+  the DevTools DOM inspector has a `fragment` node type, layout treats a
+  fragment as a transparent container, and range/serialization handles the
+  new node. New tests in `crates/gudea-html/tests/template.rs` and
+  `crates/gudea-dom/tests/template_contents.rs`, plus conformance scenario
+  c111. Verified: `cargo test --workspace` → **4635 passed, 0 failed
+  (27 ignored)**; conformance **111 files / 416 scenarios / 405 verified /
+  1 allowlisted / 0 failing / 10 pending**.
+
+## Wave 17
 
 - **Documentation reconciliation**: the detailed status tables, roadmap phase
   overview, README milestone table and MSRV references now agree with the

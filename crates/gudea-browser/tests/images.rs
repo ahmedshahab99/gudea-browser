@@ -65,7 +65,9 @@ fn temp_dir(test: &str) -> PathBuf {
 fn has_color(page: &gudea_browser::RenderedPage, c: Color) -> bool {
     page.canvas
         .pixels()
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .any(|p| p[0] == c.r && p[1] == c.g && p[2] == c.b && p[3] == c.a)
 }
 
@@ -197,7 +199,7 @@ fn local_relative_file_renders_decoded_pixels() {
     }
     let pixels = &bytes[start..];
     assert!(
-        pixels.chunks_exact(3).any(|p| p == [0, 200, 0]),
+        pixels.as_chunks::<3>().0.iter().any(|p| p == &[0, 200, 0]),
         "decoded local image pixels must appear in the PPM"
     );
     let _ = fs::remove_dir_all(&dir);

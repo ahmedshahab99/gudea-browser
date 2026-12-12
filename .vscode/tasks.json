@@ -1,0 +1,28 @@
+{
+	"version": "2.0.0",
+	"tasks": [
+		{
+			"label": "workspace tests",
+			"type": "shell",
+			"command": "cargo test --workspace",
+			"group": "test"
+		},
+		{
+			"label": "workspace tests summary",
+			"type": "shell",
+			"command": "cargo test --workspace *> target/workspace-test.log; $results = Select-String -Path target/workspace-test.log -Pattern '^test result: (ok|FAILED)\\. (\\d+) passed; (\\d+) failed; (\\d+) ignored' -AllMatches | ForEach-Object { $_.Matches } | ForEach-Object { $m = $_[0]; [pscustomobject]@{ status=$m.Groups[1].Value; passed=[int]$m.Groups[2].Value; failed=[int]$m.Groups[3].Value; ignored=[int]$m.Groups[4].Value } }; @('suites=' + $results.Count, 'passed=' + ($results | Measure-Object passed -Sum).Sum, 'failed=' + ($results | Measure-Object failed -Sum).Sum, 'ignored=' + ($results | Measure-Object ignored -Sum).Sum, 'not_ok=' + (($results | Where-Object { $_.status -ne 'ok' }).Count)) | Out-File -Encoding utf8 target/workspace-test-summary.txt",
+			"group": "test"
+		},
+		{
+			"label": "list cargo processes",
+			"type": "shell",
+			"command": "Get-Process | Where-Object { $_.ProcessName -match 'cargo|rustc' } | Select-Object Id, ProcessName | Format-Table | Out-String"
+		},
+		{
+			"label": "import.meta tests",
+			"type": "shell",
+			"command": "cargo test -p gudea-javascript --test import_meta_tests --test dynamic_import_tests *> target/import-meta-test.log; \"exit=$LASTEXITCODE\" | Out-File -Append -Encoding utf8 target/import-meta-test.log; Select-String -Path target/import-meta-test.log -Pattern 'test result:|^error|FAILED|panicked' | ForEach-Object { $_.Line } | Out-File -Encoding utf8 target/import-meta-test-summary.txt",
+			"group": "test"
+		}
+	]
+}

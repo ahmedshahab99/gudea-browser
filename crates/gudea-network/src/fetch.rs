@@ -40,8 +40,14 @@
 //!
 //! # Scope / honest limitations
 //!
-//! * No HSTS state, no HTTP/3, no proxy/CONNECT support, no cookie
-//!   persistence and no cookie encryption. HTTP/2 is an explicit opt-in via
+//! * No HTTP/3, no proxy/CONNECT support, no cookie persistence and no
+//!   cookie encryption. HSTS state is held in a session-owned
+//!   [`crate::hsts::HstsStore`]: `Strict-Transport-Security` headers from
+//!   HTTPS responses are recorded, and a listed host's http URLs are
+//!   upgraded to https before the initial fetch and before every redirect
+//!   hop — HSTS wins even when HTTPS-first is `Disabled`, and an
+//!   HSTS-mandated upgrade never falls back to http. HTTP/2 is an explicit
+//!   opt-in via
 //!   [`FetchSession::with_h2_transport`]: the default transport is HTTP/1.1,
 //!   TLS/ALPN is performed by the caller, and [`ProtocolPreference`] is policy
 //!   data checked against the caller-reported
@@ -73,7 +79,8 @@ use std::time::{Duration, SystemTime};
 
 pub use gudea_privacy::ResourceType;
 use gudea_privacy::{
-    Action, Decision as PrivacyShieldDecision, DecisionReason, Request as PolicyRequest, RuleSet,
+    registrable_domain, Action, Decision as PrivacyShieldDecision, DecisionReason,
+    Request as PolicyRequest, RuleSet,
 };
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, StreamOwned};
@@ -83,14 +90,15 @@ use crate::cache::{
     CacheStoreError, HttpCache, Lookup, RangeParse, StoredResponse,
 };
 use crate::connection::{self, ConnectionError};
-use crate::cookies::CookieJar;
+use crate::cookies::{CookieJar, SameSiteContext};
 use crate::h2::{
     H2FetchError, H2FetchResponse, H2FetchSession, NegotiatedProtocol, ProtocolPreference,
 };
+use crate::hsts::HstsStore;
 use crate::http::{
     self, reason_phrase, Completeness, Headers, HttpVersion, MessageKind, Method, Request, Response,
 };
-use crate::https_first::{self, Attempt, HttpsFirstMode, UpgradeAction};
+use crate::https_first::{self, is_local_host, Attempt, HttpsFirstMode, UpgradeAction};
 
 /// Default `User-Agent` sent with every fetch.
 pub const USER_AGENT: &str = "GUDEA/0.1 (independent Rust engine)";
@@ -612,7 +620,12 @@ pub type H2TransportFactory = dyn FnMut(&ParsedUrl) -> Result<H2Transport, Fetch
 /// * an [`HttpCache`] keyed by GET + URL (fragments excluded), used to serve
 ///   fresh hits without a request and to revalidate stale entries;
 /// * a [`CookieJar`] populated from `Set-Cookie` and consulted for every
-///   outgoing request (including redirect hops);
+///   outgoing request (including redirect hops), with RFC 6265bis
+///   `SameSite` enforcement in context (document navigations are
+///   top-level GETs; other resource types are treated as non-top-level);
+/// * an [`HstsStore`] populated from HTTPS responses and consulted before
+///   the initial fetch and every redirect hop (HSTS wins over
+///   HTTPS-first `Disabled`);
 /// * an HTTPS-first [`HttpsFirstMode`] and a redirect limit;
 /// * an injected [`SessionClock`] so all time decisions are deterministic;
 /// * an optional Privacy Shield [`RuleSet`], consulted before *every*
@@ -624,6 +637,7 @@ pub type H2TransportFactory = dyn FnMut(&ParsedUrl) -> Result<H2Transport, Fetch
 pub struct FetchSession {
     cache: HttpCache,
     cookies: CookieJar,
+    hsts: HstsStore,
     mode: HttpsFirstMode,
     clock: SessionClock,
     redirect_limit: usize,
@@ -643,6 +657,7 @@ impl std::fmt::Debug for FetchSession {
         f.debug_struct("FetchSession")
             .field("cache", &self.cache)
             .field("cookies", &self.cookies)
+            .field("hsts", &self.hsts)
             .field("mode", &self.mode)
             .field("clock", &self.clock)
             .field("redirect_limit", &self.redirect_limit)
@@ -683,6 +698,7 @@ impl FetchSession {
         FetchSession {
             cache: HttpCache::new(),
             cookies: CookieJar::new(),
+            hsts: HstsStore::new(),
             mode,
             clock: SessionClock::System,
             redirect_limit: DEFAULT_REDIRECT_LIMIT,
@@ -862,6 +878,18 @@ impl FetchSession {
     /// Mutable access to the session's cookie jar (for test setup).
     pub fn cookie_jar_mut(&mut self) -> &mut CookieJar {
         &mut self.cookies
+    }
+
+    /// The session's HSTS store (empty unless HTTPS responses carrying
+    /// `Strict-Transport-Security` have been observed, or a caller seeded
+    /// it via [`FetchSession::hsts_store_mut`]).
+    pub fn hsts_store(&self) -> &HstsStore {
+        &self.hsts
+    }
+
+    /// Mutable access to the session's HSTS store (for test setup).
+    pub fn hsts_store_mut(&mut self) -> &mut HstsStore {
+        &mut self.hsts
     }
 
     // -----------------------------------------------------------------------
@@ -1084,17 +1112,63 @@ impl FetchSession {
         // Check the caller-supplied URL *before* HTTPS-first rewrites it, so a
         // rule written for the http URL cannot be bypassed by an upgrade.
         self.enforce_privacy(url, resource_type, &page_host)?;
+        // HSTS is independent of (and outranks) the HTTPS-first mode: a
+        // listed http host is upgraded even when the mode is Disabled, and
+        // an HSTS-mandated upgrade never falls back to http on a connect
+        // failure. The privacy check above already ran on the original
+        // URL; the upgraded form is re-checked at the top of the loop.
+        // Loopback/local hosts are exempt from HSTS upgrades exactly as for
+        // HTTPS-first, so a policy seeded for `localhost`/`127.*`/`::1`
+        // never forces a local dev server onto TLS. (The store itself is
+        // policy-blind; this session applies the exemption.)
+        let start_now = self.clock.now();
+        let hsts_forces_https = original.scheme == "http"
+            && !is_local_host(&original.host)
+            && self.hsts.should_upgrade(&original.host, start_now);
         let initial = choose_initial_url(url, self.mode)?;
+        let initial = if hsts_forces_https {
+            self.hsts
+                .upgrade_url(&initial, start_now)
+                .unwrap_or(initial)
+        } else {
+            // Loopback hosts stay http even with a seeded/observed policy:
+            // hsts_forces_https already encodes the exemption. Non-loopback
+            // hosts where the store has no covering policy also skip this
+            // rewrite (upgrade_url would return None anyway); HTTPS-first
+            // upgrades from choose_initial_url are untouched either way.
+            initial
+        };
         let upgraded = initial != url;
         let mut current = initial;
         let mut redirects = 0usize;
         let mut fallback_used = false;
+        // Set on the HTTPS-first http fallback hop only, so the per-hop
+        // HSTS check at the top of the loop does not immediately undo the
+        // (non-HSTS) fallback by re-upgrading it. Redirects clear it again.
+        let mut suppress_hsts_upgrade = false;
 
         loop {
             // Every hop (including each redirect target) is classified before
             // the cache is consulted and before any network I/O.
             if current != url {
                 self.enforce_privacy(&current, resource_type, &page_host)?;
+            }
+            // Per-hop HSTS check, like the privacy check: a redirect target
+            // on a listed http host is rewritten to https before any cache
+            // lookup or transport call, and the rewritten form is
+            // privacy-checked too. Loopback targets are exempt, matching
+            // the initial-URL rule above.
+            if !suppress_hsts_upgrade {
+                if let Some(hsts_upgraded) = self.hsts.upgrade_url(&current, self.clock.now()) {
+                    if hsts_upgraded != current {
+                        let target_host_is_loopback = parse_url(&hsts_upgraded)
+                            .is_ok_and(|parsed| is_local_host(&parsed.host));
+                        if !target_host_is_loopback {
+                            current = hsts_upgraded;
+                            self.enforce_privacy(&current, resource_type, &page_host)?;
+                        }
+                    }
+                }
             }
             let parsed = parse_url(&current)?;
             let now = self.clock.now();
@@ -1105,7 +1179,7 @@ impl FetchSession {
             for (name, value) in extra_headers {
                 request.headers.insert(name.clone(), value.clone());
             }
-            if let Some(cookie) = self.cookie_header_for(&parsed, now) {
+            if let Some(cookie) = self.cookie_header_for(&parsed, now, &page_host, resource_type) {
                 request.headers.insert("Cookie", cookie);
             }
             // Range handling (no range merging): a single well-formed
@@ -1173,12 +1247,16 @@ impl FetchSession {
                             Err(error)
                                 if upgraded
                                     && !fallback_used
+                                    // An HSTS-mandated upgrade never falls
+                                    // back to http, in any HTTPS-first mode.
+                                    && !hsts_forces_https
                                     && original.scheme == "http"
                                     && is_connect_failure(&error) =>
                             {
                                 match fallback_url(url, self.mode) {
                                     Some(fallback) => {
                                         fallback_used = true;
+                                        suppress_hsts_upgrade = true;
                                         current = fallback;
                                         continue;
                                     }
@@ -1189,6 +1267,7 @@ impl FetchSession {
                         };
 
                         self.store_cookies(&parsed, &network, now);
+                        self.store_hsts(&parsed, &network, now);
                         match decision {
                             Lookup::Miss => {
                                 if !storage_bypass {
@@ -1237,8 +1316,10 @@ impl FetchSession {
                     current = next_redirect(&current, location, redirects, self.redirect_limit)?;
                     redirects += 1;
                     // Redirect targets are authoritative: never re-apply the
-                    // HTTPS-first upgrade policy to them.
+                    // HTTPS-first upgrade policy to them. (The per-hop HSTS
+                    // check above still applies to redirect targets.)
                     fallback_used = true;
+                    suppress_hsts_upgrade = false;
                     continue;
                 }
             }
@@ -1265,11 +1346,7 @@ impl FetchSession {
             let h2 = factory(url)?;
             if self.h2_preference.use_h2(h2.negotiated)? {
                 let full_url = format!("{}://{}{}", url.scheme, url.host_header, url.target);
-                let headers: Vec<(&str, &str)> = request
-                    .headers
-                    .iter()
-                    .map(|(name, value)| (name, value))
-                    .collect();
+                let headers: Vec<(&str, &str)> = request.headers.iter().collect();
                 let mut session = H2FetchSession::new(h2.stream, self.h2_preference, h2.negotiated);
                 let response =
                     session.request(request.method.clone(), &full_url, &headers, &request.body)?;
@@ -1283,13 +1360,49 @@ impl FetchSession {
         send_request(url, request, resolved.as_deref())
     }
 
-    fn cookie_header_for(&self, url: &ParsedUrl, now: SystemTime) -> Option<String> {
-        self.cookies.cookie_header(
+    /// The `Cookie:` header for one hop, with `SameSite` enforcement.
+    ///
+    /// Minimal session wiring: document navigations
+    /// ([`ResourceType::Document`]) are top-level GETs and every other
+    /// resource type is a non-top-level GET (this session only ever
+    /// issues GET — see [`build_request`], so `method_is_get` is always
+    /// `true` here). Cross-site is decided against `page_host` (the
+    /// explicit override, or the original navigation host) using the
+    /// registrable-domain approximation already used by the Privacy
+    /// Shield in `gudea-privacy` — **not** the Public Suffix List;
+    /// schemes and ports are ignored by that comparison.
+    fn cookie_header_for(
+        &self,
+        url: &ParsedUrl,
+        now: SystemTime,
+        page_host: &str,
+        resource_type: ResourceType,
+    ) -> Option<String> {
+        let context = SameSiteContext {
+            cross_site: is_cross_site(page_host, &url.host),
+            top_level: matches!(resource_type, ResourceType::Document),
+            method_is_get: true,
+        };
+        self.cookies.cookie_header_in_context(
             url.scheme == "https",
             &url.host,
             request_path(&url.target),
             now,
+            context,
         )
+    }
+
+    /// Feed every `Strict-Transport-Security` header of an HTTPS network
+    /// response to the HSTS store. Headers over HTTP are ignored by
+    /// [`HstsStore::observe`] itself; the scheme guard here just avoids
+    /// the scan.
+    fn store_hsts(&mut self, url: &ParsedUrl, response: &Response, now: SystemTime) {
+        if url.scheme != "https" {
+            return;
+        }
+        for value in response.headers.get_all("strict-transport-security") {
+            self.hsts.observe(&url.host, value, true, now);
+        }
     }
 
     fn store_cookies(&mut self, url: &ParsedUrl, response: &Response, now: SystemTime) {
@@ -1323,6 +1436,18 @@ fn h2_response_to_http(h2: H2FetchResponse) -> Response {
         response.headers.append(name, value);
     }
     response
+}
+
+/// Whether `target_host` is cross-site with respect to `page_host`, for
+/// `SameSite` purposes: their registrable domains (the `gudea-privacy`
+/// last-two-labels approximation — no Public Suffix List) differ, ASCII
+/// case-insensitively. An empty host on either side counts as cross-site
+/// (conservative, mirroring `gudea_privacy::is_third_party`).
+fn is_cross_site(page_host: &str, target_host: &str) -> bool {
+    if page_host.is_empty() || target_host.is_empty() {
+        return true;
+    }
+    !registrable_domain(page_host).eq_ignore_ascii_case(registrable_domain(target_host))
 }
 
 /// The path portion of an origin-form request target (query excluded).
@@ -1441,9 +1566,8 @@ fn read_response_from<R: Read>(reader: &mut R) -> Result<Response, FetchError> {
             .map_err(|e| FetchError::Http(e.to_string()))?
         {
             Completeness::Complete(n) => {
-                return Ok(
-                    http::parse_response(&buf[..n]).map_err(|e| FetchError::Http(e.to_string()))?
-                );
+                return http::parse_response(&buf[..n])
+                    .map_err(|e| FetchError::Http(e.to_string()));
             }
             Completeness::NeedsEof | Completeness::Incomplete => {}
         }

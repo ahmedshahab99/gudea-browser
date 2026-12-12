@@ -407,24 +407,13 @@ impl Default for AnimationClock {
 /// time. Deterministic: identical `set_targets`/`sample` inputs always yield
 /// identical styles. The number of active transitions is bounded by
 /// [`MAX_TRANSITIONS`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct TransitionDriver {
     old: ComputedStyle,
     new: ComputedStyle,
     active: crate::animation::Fixed<TransitionSpec, MAX_TRANSITIONS>,
     /// Start timestamp captured on the first `sample` after `set_targets`.
     start_ms: Option<f64>,
-}
-
-impl Default for TransitionDriver {
-    fn default() -> Self {
-        TransitionDriver {
-            old: ComputedStyle::default(),
-            new: ComputedStyle::default(),
-            active: crate::animation::Fixed::default(),
-            start_ms: None,
-        }
-    }
 }
 
 impl TransitionDriver {
@@ -635,12 +624,16 @@ mod tests {
 
     #[test]
     fn interpolate_endpoints_round_trip() {
-        let mut from = ComputedStyle::default();
-        from.width = SizeValue::Px(100.0);
-        from.opacity = 0.2;
-        let mut to = ComputedStyle::default();
-        to.width = SizeValue::Px(300.0);
-        to.opacity = 0.8;
+        let from = ComputedStyle {
+            width: SizeValue::Px(100.0),
+            opacity: 0.2,
+            ..Default::default()
+        };
+        let to = ComputedStyle {
+            width: SizeValue::Px(300.0),
+            opacity: 0.8,
+            ..Default::default()
+        };
         assert_eq!(interpolate(&from, &to, 0.0).width, SizeValue::Px(100.0));
         assert_eq!(interpolate(&from, &to, 1.0).opacity, 0.8);
         let mid = interpolate(&from, &to, 0.5);
@@ -650,10 +643,14 @@ mod tests {
 
     #[test]
     fn interpolate_clamps_progress() {
-        let mut from = ComputedStyle::default();
-        from.width = SizeValue::Px(0.0);
-        let mut to = ComputedStyle::default();
-        to.width = SizeValue::Px(100.0);
+        let from = ComputedStyle {
+            width: SizeValue::Px(0.0),
+            ..Default::default()
+        };
+        let to = ComputedStyle {
+            width: SizeValue::Px(100.0),
+            ..Default::default()
+        };
         assert_eq!(interpolate(&from, &to, -5.0).width, SizeValue::Px(0.0));
         assert_eq!(interpolate(&from, &to, 5.0).width, SizeValue::Px(100.0));
         assert_eq!(interpolate(&from, &to, f32::NAN).width, SizeValue::Px(0.0));
@@ -661,12 +658,16 @@ mod tests {
 
     #[test]
     fn discrete_display_and_position_are_never_blended() {
-        let mut from = ComputedStyle::default();
-        from.display = DisplayMode::Block;
-        from.position = PositionMode::Relative;
-        let mut to = ComputedStyle::default();
-        to.display = DisplayMode::None;
-        to.position = PositionMode::Absolute;
+        let from = ComputedStyle {
+            display: DisplayMode::Block,
+            position: PositionMode::Relative,
+            ..Default::default()
+        };
+        let to = ComputedStyle {
+            display: DisplayMode::None,
+            position: PositionMode::Absolute,
+            ..Default::default()
+        };
         for p in [0.0, 0.25, 0.5, 0.75, 1.0] {
             let s = interpolate(&from, &to, p);
             assert_eq!(s.display, DisplayMode::None);
@@ -676,22 +677,44 @@ mod tests {
 
     #[test]
     fn colors_lengths_edges_and_gaps_interpolate() {
-        let mut from = ComputedStyle::default();
-        from.color = red();
-        from.background_color = Color::TRANSPARENT;
-        from.margin.left = SizeValue::Px(0.0);
-        from.padding.top = 0.0;
-        from.border_width.right = 0.0;
-        from.row_gap = SizeValue::Px(0.0);
-        from.font_size = 10.0;
-        let mut to = ComputedStyle::default();
-        to.color = white();
-        to.background_color = white();
-        to.margin.left = SizeValue::Px(40.0);
-        to.padding.top = 10.0;
-        to.border_width.right = 8.0;
-        to.row_gap = SizeValue::Px(20.0);
-        to.font_size = 20.0;
+        let from = ComputedStyle {
+            color: red(),
+            background_color: Color::TRANSPARENT,
+            margin: EdgeSizes {
+                left: SizeValue::Px(0.0),
+                ..Default::default()
+            },
+            padding: EdgeF32 {
+                top: 0.0,
+                ..Default::default()
+            },
+            border_width: EdgeF32 {
+                right: 0.0,
+                ..Default::default()
+            },
+            row_gap: SizeValue::Px(0.0),
+            font_size: 10.0,
+            ..Default::default()
+        };
+        let to = ComputedStyle {
+            color: white(),
+            background_color: white(),
+            margin: EdgeSizes {
+                left: SizeValue::Px(40.0),
+                ..Default::default()
+            },
+            padding: EdgeF32 {
+                top: 10.0,
+                ..Default::default()
+            },
+            border_width: EdgeF32 {
+                right: 8.0,
+                ..Default::default()
+            },
+            row_gap: SizeValue::Px(20.0),
+            font_size: 20.0,
+            ..Default::default()
+        };
         let mid = interpolate(&from, &to, 0.5);
         assert_eq!(mid.color, lerp_color(red(), white(), 0.5));
         assert_eq!(mid.background_color.a, 128);
@@ -704,17 +727,27 @@ mod tests {
 
     #[test]
     fn border_colors_and_spacing_interpolate() {
-        let mut from = ComputedStyle::default();
-        from.border_color.top = red();
-        from.border_spacing = BorderSpacing {
-            horizontal: 0.0,
-            vertical: 4.0,
+        let from = ComputedStyle {
+            border_color: BorderColors {
+                top: red(),
+                ..Default::default()
+            },
+            border_spacing: BorderSpacing {
+                horizontal: 0.0,
+                vertical: 4.0,
+            },
+            ..Default::default()
         };
-        let mut to = ComputedStyle::default();
-        to.border_color.top = white();
-        to.border_spacing = BorderSpacing {
-            horizontal: 10.0,
-            vertical: 4.0,
+        let to = ComputedStyle {
+            border_color: BorderColors {
+                top: white(),
+                ..Default::default()
+            },
+            border_spacing: BorderSpacing {
+                horizontal: 10.0,
+                vertical: 4.0,
+            },
+            ..Default::default()
         };
         let mid = interpolate(&from, &to, 0.5);
         assert_eq!(mid.border_color.top, lerp_color(red(), white(), 0.5));
@@ -724,16 +757,20 @@ mod tests {
 
     #[test]
     fn font_weight_and_numeric_fields_interpolate() {
-        let mut from = ComputedStyle::default();
-        from.font_weight = 400;
-        from.flex_grow = 0.0;
-        from.flex_shrink = 1.0;
-        from.line_height = 10.0;
-        let mut to = ComputedStyle::default();
-        to.font_weight = 700;
-        to.flex_grow = 2.0;
-        to.flex_shrink = 0.0;
-        to.line_height = 20.0;
+        let from = ComputedStyle {
+            font_weight: 400,
+            flex_grow: 0.0,
+            flex_shrink: 1.0,
+            line_height: 10.0,
+            ..Default::default()
+        };
+        let to = ComputedStyle {
+            font_weight: 700,
+            flex_grow: 2.0,
+            flex_shrink: 0.0,
+            line_height: 20.0,
+            ..Default::default()
+        };
         let mid = interpolate(&from, &to, 0.5);
         assert_eq!(mid.font_weight, 550);
         assert!((mid.flex_grow - 1.0).abs() < 1e-6);
@@ -754,12 +791,16 @@ mod tests {
 
     #[test]
     fn named_property_only_touches_that_property() {
-        let mut from = ComputedStyle::default();
-        from.width = SizeValue::Px(0.0);
-        from.height = SizeValue::Px(0.0);
-        let mut to = ComputedStyle::default();
-        to.width = SizeValue::Px(100.0);
-        to.height = SizeValue::Px(100.0);
+        let from = ComputedStyle {
+            width: SizeValue::Px(0.0),
+            height: SizeValue::Px(0.0),
+            ..Default::default()
+        };
+        let to = ComputedStyle {
+            width: SizeValue::Px(100.0),
+            height: SizeValue::Px(100.0),
+            ..Default::default()
+        };
         let mut out = to;
         assert!(apply_property(&mut out, &from, &to, "width", 0.5));
         assert_eq!(out.width, SizeValue::Px(50.0));
@@ -789,10 +830,14 @@ mod tests {
 
     #[test]
     fn interpolate_timed_honors_delay_duration_easing() {
-        let mut from = ComputedStyle::default();
-        from.width = SizeValue::Px(0.0);
-        let mut to = ComputedStyle::default();
-        to.width = SizeValue::Px(100.0);
+        let from = ComputedStyle {
+            width: SizeValue::Px(0.0),
+            ..Default::default()
+        };
+        let to = ComputedStyle {
+            width: SizeValue::Px(100.0),
+            ..Default::default()
+        };
         let spec = TransitionSpec::new(1.0, TimingFunction::Linear, 0.5);
         assert_eq!(
             interpolate_timed(&from, &to, spec, 0.4).width,
@@ -836,11 +881,14 @@ mod tests {
     // --- driver lifecycle --------------------------------------------------
 
     fn width_pair(from_px: f32, to_px: f32, name: &str) -> (ComputedStyle, ComputedStyle) {
-        let mut from = ComputedStyle::default();
-        from.width = SizeValue::Px(from_px);
-        let to = property_style(name, 1.0, TimingFunction::Linear);
-        let mut to = to;
-        to.width = SizeValue::Px(to_px);
+        let from = ComputedStyle {
+            width: SizeValue::Px(from_px),
+            ..Default::default()
+        };
+        let to = ComputedStyle {
+            width: SizeValue::Px(to_px),
+            ..property_style(name, 1.0, TimingFunction::Linear)
+        };
         (from, to)
     }
 
@@ -906,17 +954,21 @@ mod tests {
 
     #[test]
     fn driver_delay_respected() {
-        let mut from = ComputedStyle::default();
-        from.opacity = 0.0;
-        let mut to = property_style("opacity", 1.0, TimingFunction::Linear);
-        to.opacity = 1.0;
-        to.transitions = TransitionList::from_slice(&[TransitionSpec::with_property(
-            CssName::from_str("opacity").unwrap(),
-            1.0,
-            TimingFunction::Linear,
-            0.25,
-        )])
-        .unwrap();
+        let from = ComputedStyle {
+            opacity: 0.0,
+            ..Default::default()
+        };
+        let to = ComputedStyle {
+            opacity: 1.0,
+            transitions: TransitionList::from_slice(&[TransitionSpec::with_property(
+                CssName::from_str("opacity").unwrap(),
+                1.0,
+                TimingFunction::Linear,
+                0.25,
+            )])
+            .unwrap(),
+            ..property_style("opacity", 1.0, TimingFunction::Linear)
+        };
         let mut d = TransitionDriver::new();
         d.set_targets(from, to);
         let s = d.sample_clock(&AnimationClock::new(0.0));
@@ -929,17 +981,24 @@ mod tests {
 
     #[test]
     fn driver_all_property_blends_every_animatable_field() {
-        let mut from = ComputedStyle::default();
-        from.width = SizeValue::Px(0.0);
-        from.opacity = 0.0;
-        from.display = DisplayMode::Block;
-        let mut to = ComputedStyle::default();
-        to.width = SizeValue::Px(100.0);
-        to.opacity = 1.0;
-        to.display = DisplayMode::None;
-        to.transitions =
-            TransitionList::from_slice(&[TransitionSpec::new(1.0, TimingFunction::Linear, 0.0)])
-                .unwrap();
+        let from = ComputedStyle {
+            width: SizeValue::Px(0.0),
+            opacity: 0.0,
+            display: DisplayMode::Block,
+            ..Default::default()
+        };
+        let to = ComputedStyle {
+            width: SizeValue::Px(100.0),
+            opacity: 1.0,
+            display: DisplayMode::None,
+            transitions: TransitionList::from_slice(&[TransitionSpec::new(
+                1.0,
+                TimingFunction::Linear,
+                0.0,
+            )])
+            .unwrap(),
+            ..Default::default()
+        };
         let mut d = TransitionDriver::new();
         d.set_targets(from, to);
         let _ = d.sample(0.0); // establish the start time
@@ -955,11 +1014,15 @@ mod tests {
 
     #[test]
     fn driver_non_animatable_layer_is_a_noop() {
-        let mut from = ComputedStyle::default();
-        from.width = SizeValue::Px(0.0);
-        let mut to = property_style("display", 1.0, TimingFunction::Linear);
-        to.width = SizeValue::Px(100.0);
-        to.display = DisplayMode::None;
+        let from = ComputedStyle {
+            width: SizeValue::Px(0.0),
+            ..Default::default()
+        };
+        let to = ComputedStyle {
+            width: SizeValue::Px(100.0),
+            display: DisplayMode::None,
+            ..property_style("display", 1.0, TimingFunction::Linear)
+        };
         let mut d = TransitionDriver::new();
         d.set_targets(from, to);
         let _ = d.sample(0.0);

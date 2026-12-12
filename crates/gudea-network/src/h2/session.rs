@@ -300,7 +300,7 @@ impl<S: Read + Write> H2FetchSession<S> {
             let done = self
                 .mux
                 .stream(stream_id)
-                .map_or(false, |s| s.end_stream() || s.is_closed());
+                .is_some_and(|s| s.end_stream() || s.is_closed());
             if done {
                 return Ok(());
             }

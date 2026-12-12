@@ -334,16 +334,12 @@ fn parse_url(input: &str) -> Result<UrlData, String> {
     let rest = &s[colon + 1..];
 
     let (authority, after): (Option<&str>, &str) = if let Some(r) = rest.strip_prefix("//") {
-        let end = r
-            .find(|c| c == '/' || c == '?' || c == '#')
-            .unwrap_or(r.len());
+        let end = r.find(['/', '?', '#']).unwrap_or(r.len());
         (Some(&r[..end]), &r[end..])
     } else if special {
         // Special schemes tolerate a missing `//`: `http:example.com` is a
         // valid (if unusual) absolute URL in browsers.
-        let end = rest
-            .find(|c| c == '/' || c == '?' || c == '#')
-            .unwrap_or(rest.len());
+        let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
         (Some(&rest[..end]), &rest[end..])
     } else {
         (None, rest)

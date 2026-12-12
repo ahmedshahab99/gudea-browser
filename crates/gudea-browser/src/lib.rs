@@ -36,6 +36,16 @@
 //! URLs are returned as data. No filter list is downloaded, no JavaScript is
 //! injected, and rule syntax is the documented `gudea-privacy` subset.
 //!
+//! ## Opt-in text measurement
+//!
+//! Default renders keep the documented `FixedWidthMeasurer` placeholder
+//! (stage 5 below). Callers that want font-backed metrics pass a
+//! `gudea_layout::TextMeasurer` to [`render_html_source_with_measurer`];
+//! [`font_measurer::FontMeasurer`] is the shipped provider-based
+//! implementation (injected coverage/advance closures per font, no
+//! `gudea-font` dependency in this crate). The privacy path does not take
+//! a measurer yet and always uses the default placeholder.
+//!
 //! ## The `render` pipeline, stage by stage
 //!
 //! | # | Stage | Driven by | Status |
@@ -113,10 +123,12 @@
 
 #![forbid(unsafe_code)]
 
+pub mod font_measurer;
 pub mod forms;
 pub mod images;
 pub mod privacy;
 
+pub use font_measurer::{FontCandidate, FontMeasurer};
 pub use forms::{
     append_query, collect_form_submissions, encode_fields, form_control_markup, form_urlencode,
     inject_form_overlay, json_quote, FormControlMarkup, FormSubmission, FORM_OVERLAY_CSS,
@@ -138,7 +150,7 @@ use std::time::{Duration, Instant};
 use gudea_dom::{Document, NodeId};
 use gudea_engine::style::StyleEngine;
 use gudea_javascript::JsError;
-use gudea_layout::{FixedWidthMeasurer, LayoutBox, StyleSource};
+use gudea_layout::{FixedWidthMeasurer, LayoutBox, StyleSource, TextMeasurer};
 use gudea_renderer::{render_to_canvas, write_png, write_ppm, Canvas, Color, DisplayListBuilder};
 use gudea_webapi::Runtime;
 
@@ -697,7 +709,7 @@ pub fn collect_style_text(doc: &Document) -> String {
     for id in doc.walk(doc.root()) {
         if doc
             .tag_name(id)
-            .map_or(false, |t| t.eq_ignore_ascii_case("style"))
+            .is_some_and(|t| t.eq_ignore_ascii_case("style"))
         {
             css.push_str(&doc.text_content(id));
             css.push('\n');
@@ -824,7 +836,7 @@ fn content_extent(doc: &Document, root: &LayoutBox) -> (f32, f32, usize) {
     let mut stack: Vec<&LayoutBox> = vec![root];
     while let Some(b) = stack.pop() {
         if b.node
-            .map_or(false, |id| doc.data(id).map_or(false, |d| d.is_element()))
+            .is_some_and(|id| doc.data(id).is_some_and(|d| d.is_element()))
         {
             elements += 1;
         }
@@ -956,6 +968,45 @@ pub fn render_html_source_with_scripts_in(
     render_document(parsed.document, width, base_dir)
 }
 
+/// Like [`render_html_source`], but measures text with the caller-supplied
+/// `measurer` instead of the default `FixedWidthMeasurer` placeholder.
+///
+/// This is the **opt-in** font-backed measuring path (see
+/// [`font_measurer::FontMeasurer`]): every other stage is identical to
+/// [`render_html_source`], page-script errors go to stderr, and the
+/// default render path — including its snapshot metrics — is unchanged.
+/// The privacy render path does not accept a measurer yet.
+pub fn render_html_source_with_measurer(
+    source: &str,
+    width: u32,
+    measurer: &dyn TextMeasurer,
+) -> Result<RenderedPage, RenderError> {
+    let (page, script_errors) =
+        render_html_source_with_scripts_and_measurer(source, width, None, measurer)?;
+    let mut stderr = std::io::stderr();
+    report_page_script_errors(&script_errors, &mut stderr);
+    Ok(page)
+}
+
+/// The base-directory-aware, script-error-returning form of
+/// [`render_html_source_with_measurer`]: identical pipeline stages, with
+/// layout's text metrics supplied by `measurer` instead of the default
+/// placeholder. Nothing is written to stderr here (parse errors aside,
+/// matching [`render_html_source_with_scripts_in`]).
+pub fn render_html_source_with_scripts_and_measurer(
+    source: &str,
+    width: u32,
+    base_dir: Option<&Path>,
+    measurer: &dyn TextMeasurer,
+) -> Result<(RenderedPage, Vec<PageScriptError>), RenderError> {
+    // Stage 1: HTML parse.
+    let parsed = gudea_html::parse(source);
+    for error in &parsed.errors {
+        eprintln!("parse error: {}", error.message);
+    }
+    render_document_with_measurer(parsed.document, width, base_dir, measurer)
+}
+
 /// Raster width derived from a viewport's CSS-pixel width (never zero).
 fn viewport_pixel_width(viewport: Viewport) -> u32 {
     (viewport.width.max(1.0).round()) as u32
@@ -989,12 +1040,14 @@ pub fn render_html_source_with_scripts_in_viewport(
     for error in &parsed.errors {
         eprintln!("parse error: {}", error.message);
     }
+    let measurer = FixedWidthMeasurer::new();
     render_document_in_viewport(
         parsed.document,
         viewport_pixel_width(viewport),
         viewport.height,
         None,
         viewport,
+        &measurer,
     )
 }
 
@@ -1006,6 +1059,20 @@ fn render_document(
     width: u32,
     base_dir: Option<&Path>,
 ) -> Result<(RenderedPage, Vec<PageScriptError>), RenderError> {
+    let measurer = FixedWidthMeasurer::new();
+    render_document_with_measurer(doc, width, base_dir, &measurer)
+}
+
+/// [`render_document`] with an explicit text measurer — the opt-in path
+/// behind [`render_html_source_with_measurer`]. The default paths pass
+/// the `FixedWidthMeasurer` placeholder here, so their metrics are
+/// unchanged; only layout's text metrics differ on this path.
+fn render_document_with_measurer(
+    doc: Document,
+    width: u32,
+    base_dir: Option<&Path>,
+    measurer: &dyn TextMeasurer,
+) -> Result<(RenderedPage, Vec<PageScriptError>), RenderError> {
     // Backwards-compatible default: the style engine keeps its documented
     // 800x600 viewport and the layout height stays a nominal 4:3 of `width`.
     // Callers that need responsive behaviour use the `*_in_viewport` APIs.
@@ -1015,18 +1082,22 @@ fn render_document(
         width as f32 * 3.0 / 4.0,
         base_dir,
         Viewport::default(),
+        measurer,
     )
 }
 
 /// Stages 1a–8 with an explicit style viewport. `viewport` drives `@media`
 /// evaluation in the cascade; `viewport_height` drives percentage heights and
 /// `position: fixed` in layout. `width` remains the raster/image width.
+/// `measurer` supplies layout's text metrics (the default paths pass the
+/// `FixedWidthMeasurer` placeholder).
 fn render_document_in_viewport(
     doc: Document,
     width: u32,
     viewport_height: f32,
     base_dir: Option<&Path>,
     viewport: Viewport,
+    measurer: &dyn TextMeasurer,
 ) -> Result<(RenderedPage, Vec<PageScriptError>), RenderError> {
     // Stage 1a: run page scripts against this very document BEFORE any CSS
     // collection, cascade, layout or raster. Scripts share one interpreter,
@@ -1068,17 +1139,17 @@ fn render_document_in_viewport(
 
     // Stage 5: layout. The viewport height only feeds percentage heights and
     // position: fixed; the image height below is content-driven. Text metrics
-    // use the documented placeholder measurer until GUDEA's font stack lands.
+    // come from `measurer` (default: the documented FixedWidthMeasurer
+    // placeholder; opt-in: see `render_html_source_with_measurer`).
     // <img> sources are resolved before layout: data: URLs and local files
     // only (no network). Failures become documented placeholder boxes.
     let image_cache = collect_images(&doc, base_dir);
-    let measurer = FixedWidthMeasurer::new();
     let viewport_width = width as f32;
     let layout = gudea_layout::layout_document_with_images(
         &doc,
         doc.root(),
         styles,
-        &measurer,
+        measurer,
         viewport_width,
         viewport_height,
         &image_cache,
@@ -1176,12 +1247,14 @@ pub fn render_html_source_with_privacy_in_viewport(
         .filter(|decision| decision.is_blocked())
         .cloned()
         .collect();
+    let measurer = FixedWidthMeasurer::new();
     let (page, script_errors) = render_document_in_viewport(
         doc,
         viewport_pixel_width(viewport),
         viewport.height,
         None,
         viewport,
+        &measurer,
     )?;
     Ok(PrivacyRenderResult {
         page,
@@ -1571,9 +1644,19 @@ mod tests {
 
     #[test]
     fn script_command_mutates_the_parsed_page() {
-        let dir = std::env::temp_dir();
-        let html = dir.join(format!("gudea-script-{}.html", std::process::id()));
-        let js = dir.join(format!("gudea-script-{}.js", std::process::id()));
+        // Scratch files live under the workspace `target/` dir (git-ignored),
+        // never in %TEMP%: the temp dir is unreliable on this machine and the
+        // project rule is to keep Temp clean.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("gudea-script-test-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let html = dir.join("page.html");
+        let js = dir.join("page.js");
         std::fs::write(
             &html,
             "<!DOCTYPE html><html><head></head><body><p id=\"target\">old</p></body></html>",
@@ -1607,7 +1690,6 @@ mod tests {
             stdout.contains("class=\"changed\""),
             "attribute set: {stdout}"
         );
-        let _ = std::fs::remove_file(&html);
-        let _ = std::fs::remove_file(&js);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

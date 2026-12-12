@@ -59,7 +59,8 @@
 //!   `and`) — **Implemented and tested**. Conditions are *evaluated* by
 //!   `gudea-engine`, not here.
 //! - [`grid`]: structured parsing of the documented CSS Grid value subset
-//!   (track breadths `px`/`%`/`fr`, `repeat(n, …)`, grid line integers and
+//!   (track breadths `px`/`%`/`fr`, `minmax(<inflexible>, <breadth>)` with an
+//!   `fr` minimum rejected, `repeat(n, …)`, grid line integers and
 //!   `span N`) into fixed-capacity, `Copy` values for the frozen computed
 //!   style — **Implemented and tested**. Declaration values remain verbatim;
 //!   this helper never changes serialization.
@@ -167,7 +168,7 @@ pub use container::{
 pub use error::ParseError;
 pub use grid::{
     parse_grid_line, parse_grid_line_tokens, parse_track_list, parse_track_list_tokens, GridLine,
-    TrackBreadth, TrackList, MAX_TRACKS,
+    TrackBound, TrackBreadth, TrackList, MAX_TRACKS,
 };
 pub use layer::{parse_layer_prelude, parse_layer_prelude_from_str, LayerParseError, LayerPrelude};
 pub use math::{parse_math_expr, parse_math_expr_from_tokens, MathExpr, MathParseError};

@@ -29,7 +29,7 @@ pub fn build_pipeline(html: &str, css: &str) -> Pipeline {
     engine.add_stylesheet(parsed_css.stylesheet);
     let elements: Vec<NodeId> = doc
         .walk(doc.root())
-        .filter(|&id| doc.data(id).map_or(false, |d| d.is_element()))
+        .filter(|&id| doc.data(id).is_some_and(|d| d.is_element()))
         .collect();
     Pipeline {
         doc,

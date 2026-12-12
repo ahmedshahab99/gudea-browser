@@ -267,7 +267,7 @@ fn expand_with(
     let mut i = 0usize;
     let mut prev: Option<char> = None;
     while i < raw.len() {
-        if is_var_at(bytes, i) && !prev.map_or(false, is_ident_code_point) {
+        if is_var_at(bytes, i) && !prev.is_some_and(is_ident_code_point) {
             let open = i + 3;
             let close = matching_paren(raw, open)?;
             let inner = &raw[open + 1..close];
@@ -289,15 +289,15 @@ fn expand_with(
             });
             match value {
                 Some(v) => out.push_str(&v),
-                None => match fallback {
+                None => {
                     // CSS strips whitespace around the fallback text.
-                    Some(fb) => out.push_str(&expand_with(fb.trim(), map, stack, depth + 1, vp)?),
-                    None => return None, // undefined variable, no fallback
-                },
+                    let fb = fallback?; // undefined variable, no fallback
+                    out.push_str(&expand_with(fb.trim(), map, stack, depth + 1, vp)?)
+                }
             }
             i = close + 1;
             prev = None;
-        } else if is_env_at(bytes, i) && !prev.map_or(false, is_ident_code_point) {
+        } else if is_env_at(bytes, i) && !prev.is_some_and(is_ident_code_point) {
             let open = i + 3;
             let close = matching_paren(raw, open)?;
             let inner = &raw[open + 1..close];
@@ -321,10 +321,10 @@ fn expand_with(
                 },
                 // Unknown env() name: fallback, else substitution failure
                 // (declaration dropped — the var() IACVT behavior).
-                None => match fallback {
-                    Some(fb) => out.push_str(&expand_with(fb.trim(), map, stack, depth + 1, vp)?),
-                    None => return None,
-                },
+                None => {
+                    let fb = fallback?;
+                    out.push_str(&expand_with(fb.trim(), map, stack, depth + 1, vp)?)
+                }
             }
             i = close + 1;
             prev = None;

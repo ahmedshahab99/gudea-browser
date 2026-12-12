@@ -315,10 +315,9 @@ fn validate_101_accepts_good_response() {
 
 #[test]
 fn validate_101_rejects_wrong_accept() {
-    let bytes = format!(
-        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: AAAAAAAAAAAAAAAAAAAAAAAAAAA=\r\n\r\n"
-    )
-    .into_bytes();
+    let bytes = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: AAAAAAAAAAAAAAAAAAAAAAAAAAA=\r\n\r\n"
+        .to_string()
+        .into_bytes();
     assert!(matches!(
         validate_response(&parsed_response(&bytes), &KEY, &HandshakeOptions::default()),
         Err(WebSocketError::AcceptMismatch { .. })
@@ -567,7 +566,7 @@ fn decode_rejects_fragmented_and_oversized_control_frames() {
         Err(WebSocketError::FragmentedControl)
     );
     let mut too_big = vec![0x89, 126, 0x00, 0x7e];
-    too_big.extend(std::iter::repeat(0u8).take(126));
+    too_big.extend(std::iter::repeat_n(0u8, 126));
     assert_eq!(
         decode_frame(&too_big, 1024),
         Err(WebSocketError::ControlPayloadTooLarge { len: 126 })
@@ -850,8 +849,10 @@ fn recv_rejects_stray_continuation_and_data_during_fragmentation() {
 fn recv_enforces_message_and_frame_caps() {
     let mut input = response_with("");
     input.extend(encode_server_frame(&Frame::text(b"12345")).unwrap());
-    let mut config = ClientConfig::default();
-    config.max_message_len = 4;
+    let config = ClientConfig {
+        max_message_len: 4,
+        ..Default::default()
+    };
     let mut ws = WebSocket::connect_with_config(
         Scripted::new(input),
         "ws://example.com/chat",
@@ -866,8 +867,10 @@ fn recv_enforces_message_and_frame_caps() {
 
     let mut input = response_with("");
     input.extend(encode_server_frame(&Frame::text(b"12345")).unwrap());
-    let mut config = ClientConfig::default();
-    config.max_frame_len = 4;
+    let config = ClientConfig {
+        max_frame_len: 4,
+        ..Default::default()
+    };
     let mut ws = WebSocket::connect_with_config(
         Scripted::new(input),
         "ws://example.com/chat",
@@ -883,8 +886,10 @@ fn recv_enforces_message_and_frame_caps() {
 
 #[test]
 fn send_enforces_message_cap() {
-    let mut config = ClientConfig::default();
-    config.max_message_len = 3;
+    let config = ClientConfig {
+        max_message_len: 3,
+        ..Default::default()
+    };
     let mut ws = WebSocket::connect_with_config(
         Scripted::new(response_with("")),
         "ws://example.com/chat",

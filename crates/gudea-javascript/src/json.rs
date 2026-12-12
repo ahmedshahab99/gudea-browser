@@ -354,10 +354,8 @@ pub fn stringify_with(
                 if matches!(o.borrow().kind, crate::value::ObjectKind::Array) =>
             {
                 let mut keys = HashSet::new();
-                for slot in &o.borrow().elements {
-                    if let Some(v) = slot {
-                        keys.insert(v.to_js_string().unwrap_or_default());
-                    }
+                for v in o.borrow().elements.iter().flatten() {
+                    keys.insert(v.to_js_string().unwrap_or_default());
                 }
                 Some(Replacer::Keys(keys))
             }

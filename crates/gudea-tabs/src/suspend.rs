@@ -218,9 +218,8 @@ pub fn transition(
         (Loading, Event::Close) | (Active, Event::Close) | (Suspended, Event::Close) => Closed,
     };
     tab.state = next;
-    match next {
-        Active => tab.last_active_at = now,
-        _ => {}
+    if next == Active {
+        tab.last_active_at = now;
     }
     Ok(next)
 }

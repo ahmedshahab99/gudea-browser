@@ -9,6 +9,8 @@
 //! shell in Phase 7 of
 //! the roadmap without changing the engine crates.
 
+#![forbid(unsafe_code)]
+
 use std::process::ExitCode;
 
 use gudea_browser::{parse_args, run};

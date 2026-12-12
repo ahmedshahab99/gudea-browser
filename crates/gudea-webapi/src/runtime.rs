@@ -117,6 +117,46 @@ struct TimerQueue {
     timers: Vec<Timer>,
 }
 
+/// One pending `requestAnimationFrame` callback. Frames are kept in
+/// registration order and are only ever invoked by a host pump (see
+/// [`Runtime::pump_animation_frame`] / [`Runtime::pump_timers`]).
+#[derive(Clone)]
+struct AnimationFrame {
+    id: u64,
+    callback: Value,
+}
+
+#[derive(Default)]
+struct AnimationFrameQueue {
+    /// Last handed-out id (ids start at 1 and are never reused).
+    next_id: u64,
+    frames: Vec<AnimationFrame>,
+}
+
+/// Hidden data property on a JS `AbortSignal` wrapper carrying the token that
+/// indexes [`Host::abort_signal_states`].
+const ABORT_SIGNAL_TOKEN_KEY: &str = "\u{0}gudea_abort_signal";
+
+/// Hidden data property on a JS `AbortController` wrapper carrying the token
+/// that indexes [`Host::abort_controller_states`].
+const ABORT_CONTROLLER_TOKEN_KEY: &str = "\u{0}gudea_abort_controller";
+
+/// Rust-side state behind one `AbortSignal` object.
+struct AbortSignalState {
+    aborted: Cell<bool>,
+    reason: RefCell<Value>,
+    listeners: RefCell<Vec<Value>>,
+    onabort: RefCell<Option<Value>>,
+}
+
+/// Rust-side state behind one `AbortController` object. The signal JS object
+/// is created once at construction and returned (reference-identically) by
+/// every `controller.signal` read.
+struct AbortControllerState {
+    signal: Value,
+    signal_state: Rc<AbortSignalState>,
+}
+
 /// Mutable state shared by an event object, every per-listener event snapshot
 /// and the dispatch that owns them. This is the bridge that lets a JS
 /// `preventDefault()` call (replayed after the arena borrow is released)
@@ -132,7 +172,7 @@ struct EventState {
     default_prevented: bool,
 }
 
-impl EventState {
+impl EventStateRef {
     fn new(event_type: String, bubbles: bool, cancelable: bool, detail: Value) -> EventStateRef {
         EventStateRef(
             Rc::new(RefCell::new(EventState {
@@ -223,6 +263,26 @@ pub(crate) struct Host {
     console: RefCell<Vec<String>>,
     timers: RefCell<TimerQueue>,
     now_ms: Cell<f64>,
+    /// Injected-time origin in the host pump-time domain: the value of
+    /// `now_ms` at host creation. `performance.now()` returns
+    /// `now_ms - time_origin_ms` and `performance.timeOrigin` reports this
+    /// origin. The injected clock has no epoch component, so the
+    /// origin is 0.0 — it is never a wall-clock reading.
+    time_origin_ms: Cell<f64>,
+    /// Pending `requestAnimationFrame` callbacks, in registration order.
+    animation_frames: RefCell<AnimationFrameQueue>,
+    /// rAF ids cancelled during the current animation pump. Checked before
+    /// each callback so a cancel from an earlier callback in the same pump
+    /// suppresses a later one (mirrors `cancelled` for timers).
+    cancelled_animation_frames: RefCell<HashSet<u64>>,
+    /// Ids in the animation batch currently being fired by a pump (empty
+    /// outside a pump). `cancelAnimationFrame` consults it because a
+    /// snapshotted batch member is no longer in the pending queue.
+    inflight_animation_frames: RefCell<HashSet<u64>>,
+    /// Hidden token → shared `AbortSignal` state.
+    abort_signal_states: RefCell<HashMap<u64, Rc<AbortSignalState>>>,
+    /// Hidden token → shared `AbortController` state.
+    abort_controller_states: RefCell<HashMap<u64, Rc<AbortControllerState>>>,
     events: RefCell<EventRegistry>,
     /// Document URL; its tuple origin scopes both storage areas.
     document_url: RefCell<String>,
@@ -282,6 +342,12 @@ impl Host {
             console: RefCell::new(Vec::new()),
             timers: RefCell::new(TimerQueue::default()),
             now_ms: Cell::new(0.0),
+            time_origin_ms: Cell::new(0.0),
+            animation_frames: RefCell::new(AnimationFrameQueue::default()),
+            cancelled_animation_frames: RefCell::new(HashSet::new()),
+            inflight_animation_frames: RefCell::new(HashSet::new()),
+            abort_signal_states: RefCell::new(HashMap::new()),
+            abort_controller_states: RefCell::new(HashMap::new()),
             events: RefCell::new(EventRegistry::new()),
             document_url: RefCell::new(document_url),
             storage,
@@ -406,6 +472,16 @@ pub(crate) fn arg_string(args: &[Value], index: usize, name: &str) -> Result<Str
         .to_js_string()
 }
 
+/// Like [`arg_string`] but a missing argument reads as the empty string,
+/// matching WebIDL dictionary-member coercion for the style methods
+/// (`getPropertyValue()` / `removeProperty()` with no argument read `""`).
+fn arg_string_or_empty(args: &[Value], index: usize) -> Result<String, JsError> {
+    match args.get(index) {
+        None | Some(Value::Undefined) | Some(Value::Null) => Ok(String::new()),
+        Some(v) => v.to_js_string(),
+    }
+}
+
 /// Read a property from a plain JS init object (own properties and prototype
 /// chain). Missing properties yield `undefined` rather than an error, which is
 /// what the `EventInit` / `CustomEventInit` dictionary defaults need.
@@ -489,6 +565,627 @@ fn validate_class_token(name: &str, method: &str) -> Result<(), JsError> {
     Ok(())
 }
 
+// --- inline style helpers (used by element.style) --------------------------
+
+/// One parsed declaration of an inline `style` attribute.
+///
+/// The attribute text in the arena document is the single source of truth:
+/// every `element.style` operation re-parses it, so declarations written via
+/// `setAttribute('style', …)` — or present in the source HTML — are visible
+/// through the style object exactly like declarations written through it.
+/// This parser is local to `gudea-webapi`: `gudea-css` exposes no
+/// declaration-list entry point, and no new dependency is wanted for this
+/// documented subset.
+#[derive(Debug, Clone, PartialEq)]
+struct StyleDeclaration {
+    /// Normalized kebab-case property name (custom properties keep case).
+    name: String,
+    /// Declaration value, whitespace-trimmed, `!important` stripped.
+    value: String,
+    important: bool,
+}
+
+/// The camelCase accessors exposed on the style object, mirroring the
+/// `classList` helper-object pattern (`element.classList` is a data property
+/// installed once per element).
+const STYLE_CAMEL_PROPERTIES: [(&str, &str); 11] = [
+    ("color", "color"),
+    ("backgroundColor", "background-color"),
+    ("display", "display"),
+    ("width", "width"),
+    ("height", "height"),
+    ("marginTop", "margin-top"),
+    ("paddingLeft", "padding-left"),
+    ("fontSize", "font-size"),
+    ("visibility", "visibility"),
+    ("opacity", "opacity"),
+    ("top", "top"),
+];
+
+const NAMED_COLORS: &[&str] = &[
+    "black",
+    "silver",
+    "gray",
+    "grey",
+    "white",
+    "maroon",
+    "red",
+    "purple",
+    "fuchsia",
+    "green",
+    "lime",
+    "olive",
+    "yellow",
+    "navy",
+    "blue",
+    "teal",
+    "aqua",
+    "orange",
+    "pink",
+    "brown",
+    "cyan",
+    "magenta",
+    "gold",
+    "violet",
+    "indigo",
+    "coral",
+    "salmon",
+    "khaki",
+    "beige",
+    "ivory",
+    "turquoise",
+    "tan",
+    "skyblue",
+    "steelblue",
+    "darkblue",
+    "darkgreen",
+    "darkred",
+    "lightblue",
+    "lightgreen",
+    "transparent",
+    "currentcolor",
+];
+
+const LENGTH_UNITS: &[&str] = &[
+    "px", "em", "rem", "%", "vw", "vh", "vmin", "vmax", "svw", "svh", "lvw", "lvh", "dvw", "dvh",
+    "pt", "pc", "cm", "mm", "in", "q", "ch", "ex", "cap", "ic", "lh", "rlh",
+];
+
+/// `backgroundColor` → `background-color`; a leading capital loses its dash
+/// (`Color` → `color`). A dash is inserted before an uppercase letter when
+/// the previous character is lowercase/digit, or when the next character is
+/// lowercase (so `URLValue` → `url-value`, and an all-caps run like `COLOR`
+/// stays one word instead of exploding into `c-o-l-o-r`).
+fn camel_to_kebab(name: &str) -> String {
+    let chars: Vec<char> = name.chars().collect();
+    let mut out = String::with_capacity(name.len() + 4);
+    for (i, &ch) in chars.iter().enumerate() {
+        if ch.is_ascii_uppercase() && i > 0 {
+            let prev = chars[i - 1];
+            let next_is_lower = chars.get(i + 1).is_some_and(|c| c.is_ascii_lowercase());
+            if prev.is_ascii_lowercase() || prev.is_ascii_digit() || next_is_lower {
+                out.push('-');
+            }
+        }
+        out.push(ch.to_ascii_lowercase());
+    }
+    out
+}
+
+/// Whether `name` is PascalCase-shaped: one or more words of a single
+/// uppercase letter followed by at least two lowercase letters
+/// (`BackgroundColor`, `FontSize`, `Color`). Used to tell real camelCase
+/// names apart from arbitrarily-cased spellings (`CoLoR`), which CSS
+/// treats as plain case-insensitive names (`color`).
+fn is_pascal_case(name: &str) -> bool {
+    let chars: Vec<char> = name.chars().collect();
+    let mut i = 0;
+    let mut words = 0;
+    while i < chars.len() {
+        if !chars[i].is_ascii_uppercase() {
+            return false;
+        }
+        let mut lowers = 0;
+        let mut j = i + 1;
+        while j < chars.len() && chars[j].is_ascii_lowercase() {
+            lowers += 1;
+            j += 1;
+        }
+        if lowers < 2 {
+            return false;
+        }
+        words += 1;
+        i = j;
+    }
+    words > 0
+}
+
+fn is_valid_property_ident(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    let start = usize::from(bytes.first() == Some(&b'-'));
+    if start >= bytes.len() {
+        return false;
+    }
+    let first = bytes[start];
+    if !first.is_ascii_alphabetic() && first != b'_' {
+        return false;
+    }
+    name[start..]
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+fn is_valid_custom_property_name(rest: &str) -> bool {
+    !rest.is_empty()
+        && rest
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// Normalize a JS-supplied property name to the kebab-case form used in the
+/// attribute. Kebab names are lower-cased; a name without a hyphen is also
+/// accepted in camelCase (`fontSize` → `font-size`) because scripts commonly
+/// mix the two forms. Custom properties (`--name`) keep their case, as in
+/// CSS. Returns `None` for names that are not CSS identifiers.
+fn normalize_property_name(name: &str) -> Option<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix("--") {
+        return is_valid_custom_property_name(rest).then(|| trimmed.to_string());
+    }
+    let kebab = if trimmed.contains('-') {
+        trimmed.to_ascii_lowercase()
+    } else if trimmed
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_lowercase())
+    {
+        // True camelCase (`fontSize`, `backgroundColor`).
+        camel_to_kebab(trimmed)
+    } else if is_pascal_case(trimmed) {
+        // PascalCase (`BackgroundColor`, `FontSize`).
+        camel_to_kebab(trimmed)
+    } else {
+        // All-caps (`COLOR`) and arbitrarily-cased (`CoLoR`) spellings are
+        // plain case-insensitive CSS names, not word boundaries.
+        trimmed.to_ascii_lowercase()
+    };
+    is_valid_property_ident(&kebab).then_some(kebab)
+}
+
+/// Split a declaration list on top-level `;` (semicolons inside parentheses,
+/// brackets or quotes do not separate declarations). Comments are dropped
+/// (replaced by one space so neighbouring tokens cannot glue together).
+fn split_declaration_chunks(css_text: &str) -> Vec<String> {
+    let mut chunks = Vec::new();
+    let mut current = String::new();
+    let mut chars = css_text.chars().peekable();
+    let mut depth: i32 = 0;
+    let mut quote: Option<char> = None;
+    while let Some(c) = chars.next() {
+        if let Some(q) = quote {
+            current.push(c);
+            if c == '\\' {
+                if let Some(escaped) = chars.next() {
+                    current.push(escaped);
+                }
+            } else if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '"' | '\'' => {
+                quote = Some(c);
+                current.push(c);
+            }
+            '/' if chars.peek() == Some(&'*') => {
+                chars.next();
+                current.push(' ');
+                while let Some(cc) = chars.next() {
+                    if cc == '*' && chars.peek() == Some(&'/') {
+                        chars.next();
+                        break;
+                    }
+                }
+            }
+            '(' | '[' => {
+                depth += 1;
+                current.push(c);
+            }
+            ')' | ']' => {
+                if depth > 0 {
+                    depth -= 1;
+                }
+                current.push(c);
+            }
+            ';' if depth == 0 => chunks.push(std::mem::take(&mut current)),
+            _ => current.push(c),
+        }
+    }
+    if !current.trim().is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
+/// Split a trailing `!important` (whitespace allowed around the `!`) off a
+/// value, returning the remaining trimmed value and the flag.
+///
+/// The `!important` suffix must be its own token: a value merely *ending* in
+/// the word `important` (`color: important`) is not an importance marker.
+fn split_important(value: &str) -> (String, bool) {
+    let trimmed = value.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.ends_with("important") {
+        let cut = trimmed.len() - "important".len();
+        if cut > 0 && trimmed[..cut].trim_end().ends_with('!') {
+            let stripped = trimmed[..cut].trim_end().strip_suffix('!').unwrap_or("");
+            return (stripped.trim_end().to_string(), true);
+        }
+    }
+    (trimmed.to_string(), false)
+}
+
+fn parse_single_declaration(chunk: &str) -> Option<StyleDeclaration> {
+    let colon = chunk.find(':')?;
+    let name = normalize_property_name(&chunk[..colon])?;
+    let (value, important) = split_important(&chunk[colon + 1..]);
+    if !value_is_valid(&name, &value) {
+        return None;
+    }
+    Some(StyleDeclaration {
+        name,
+        value,
+        important,
+    })
+}
+
+/// Parse an inline style text following CSS error recovery: declarations
+/// with an invalid name or value are dropped and the valid ones kept.
+/// Within one list a later declaration of the same property replaces the
+/// earlier one in place, as in a real declaration block.
+fn parse_style_declarations(css_text: &str) -> Vec<StyleDeclaration> {
+    let mut out: Vec<StyleDeclaration> = Vec::new();
+    for chunk in split_declaration_chunks(css_text) {
+        if let Some(decl) = parse_single_declaration(&chunk) {
+            match out.iter().position(|d| d.name == decl.name) {
+                Some(index) => out[index] = decl,
+                None => out.push(decl),
+            }
+        }
+    }
+    out
+}
+
+fn serialize_style_declarations(decls: &[StyleDeclaration]) -> String {
+    let mut out = String::new();
+    for decl in decls {
+        out.push_str(&decl.name);
+        out.push_str(": ");
+        out.push_str(&decl.value);
+        if decl.important {
+            out.push_str(" !important");
+        }
+        out.push(';');
+        out.push(' ');
+    }
+    // Drop the trailing separator space: `color: red; width: 10px;`.
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+fn style_declarations(doc: &Document, id: NodeId) -> Vec<StyleDeclaration> {
+    match doc.attribute(id, "style") {
+        Some(text) => parse_style_declarations(text),
+        None => Vec::new(),
+    }
+}
+
+fn store_style_declarations(
+    doc: &mut Document,
+    id: NodeId,
+    decls: &[StyleDeclaration],
+) -> Result<(), JsError> {
+    if decls.is_empty() {
+        doc.remove_attribute(id, "style").map_err(dom_error)?;
+    } else {
+        doc.set_attribute(id, "style", &serialize_style_declarations(decls))
+            .map_err(dom_error)?;
+    }
+    Ok(())
+}
+
+/// Set, replace or (for an empty value) remove one declaration. Invalid
+/// values are ignored and leave the attribute untouched, and an existing
+/// `!important` declaration is not displaced by a normal one — both mirror
+/// browser behaviour.
+fn set_style_property(
+    doc: &mut Document,
+    id: NodeId,
+    name: &str,
+    raw_value: &str,
+    important: bool,
+) -> Result<(), JsError> {
+    let (value, value_important) = split_important(raw_value);
+    let important = important || value_important;
+    let mut decls = style_declarations(doc, id);
+    if value.is_empty() {
+        if let Some(index) = decls.iter().position(|d| d.name == name) {
+            decls.remove(index);
+        }
+        return store_style_declarations(doc, id, &decls);
+    }
+    if !value_is_valid(name, &value) {
+        // Drop the invalid value but still normalize the attribute through
+        // the declaration round-trip (this matches how browsers serialize
+        // `cssText` after any `setProperty` call, valid or not).
+        return store_style_declarations(doc, id, &decls);
+    }
+    match decls.iter().position(|d| d.name == name) {
+        Some(index) => {
+            if !(decls[index].important && !important) {
+                decls[index] = StyleDeclaration {
+                    name: name.to_string(),
+                    value,
+                    important,
+                };
+            }
+        }
+        None => decls.push(StyleDeclaration {
+            name: name.to_string(),
+            value,
+            important,
+        }),
+    }
+    store_style_declarations(doc, id, &decls)
+}
+
+fn is_css_wide_keyword(lower: &str) -> bool {
+    matches!(
+        lower,
+        "inherit" | "initial" | "unset" | "revert" | "revert-layer"
+    )
+}
+
+fn is_function_value(lower: &str, prefixes: &[&str]) -> bool {
+    lower.ends_with(')') && prefixes.iter().any(|p| lower.starts_with(p))
+}
+
+fn is_keyword_value(value: &str, keywords: &[&str]) -> bool {
+    let lower = value.trim().to_ascii_lowercase();
+    is_css_wide_keyword(&lower) || keywords.contains(&lower.as_str())
+}
+
+fn is_color_value(value: &str) -> bool {
+    let lower = value.trim().to_ascii_lowercase();
+    if is_css_wide_keyword(&lower) || NAMED_COLORS.contains(&lower.as_str()) {
+        return true;
+    }
+    if let Some(hex) = lower.strip_prefix('#') {
+        return matches!(hex.len(), 3 | 4 | 6 | 8) && hex.chars().all(|c| c.is_ascii_hexdigit());
+    }
+    is_function_value(&lower, &["rgb(", "rgba(", "hsl(", "hsla(", "var("])
+}
+
+fn split_number_unit(value: &str) -> (&str, &str) {
+    let mut end = 0;
+    for (index, ch) in value.char_indices() {
+        if ch.is_ascii_digit() || matches!(ch, '.' | '-' | '+') {
+            end = index + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    (&value[..end], &value[end..])
+}
+
+fn is_length_value(value: &str, allow_negative: bool, allow_auto: bool, keywords: &[&str]) -> bool {
+    let lower = value.trim().to_ascii_lowercase();
+    if is_css_wide_keyword(&lower)
+        || (allow_auto && lower == "auto")
+        || keywords.contains(&lower.as_str())
+    {
+        return true;
+    }
+    if is_function_value(&lower, &["var(", "calc(", "min(", "max(", "clamp("]) {
+        return true;
+    }
+    let (number, unit) = split_number_unit(&lower);
+    let Ok(n) = number.parse::<f64>() else {
+        return false;
+    };
+    if !n.is_finite() {
+        return false;
+    }
+    if unit.is_empty() {
+        return n == 0.0;
+    }
+    if n < 0.0 && !allow_negative {
+        return false;
+    }
+    LENGTH_UNITS.contains(&unit)
+}
+
+fn is_opacity_value(value: &str) -> bool {
+    let lower = value.trim().to_ascii_lowercase();
+    if is_css_wide_keyword(&lower) {
+        return true;
+    }
+    if is_function_value(&lower, &["var(", "calc(", "min(", "max(", "clamp("]) {
+        return true;
+    }
+    if let Some(percent) = lower.strip_suffix('%') {
+        return percent.trim().parse::<f64>().is_ok_and(|n| n.is_finite());
+    }
+    // Out-of-range numbers are accepted here and clamped by consumers,
+    // as browsers clamp `opacity` at used-value time.
+    lower
+        .parse::<f64>()
+        .is_ok_and(|n| n.is_finite() && lower_has_css_number_shape(&lower))
+}
+
+/// Whether `s` has CSS `<number>` shape: `lower.parse::<f64>()` alone is
+/// not enough because Rust also accepts `inf`/`nan` spellings, exponent
+/// literals (`1e3` — which CSS reads as `1` followed by unit `e3`, an
+/// invalid unit), and digit separators (`1_000`).
+fn lower_has_css_number_shape(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    if bytes.first().is_some_and(|b| matches!(b, b'+' | b'-')) {
+        i += 1;
+    }
+    let mut digits = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+        digits += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+            digits += 1;
+        }
+    }
+    digits > 0 && i == bytes.len()
+}
+
+fn value_is_balanced(value: &str) -> bool {
+    let mut depth: i32 = 0;
+    let mut quote: Option<char> = None;
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        if let Some(q) = quote {
+            if c == '\\' {
+                chars.next();
+            } else if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '"' | '\'' => quote = Some(c),
+            '(' | '[' => depth += 1,
+            ')' | ']' => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    depth == 0 && quote.is_none()
+}
+
+/// Property-specific value validation for the documented subset. Properties
+/// not listed here accept any balanced, brace-free value (this crate does
+/// not validate the full CSS grammar); listed properties reject values
+/// outside their keyword/length/color/opacities shapes so an invalid write
+/// is dropped instead of corrupting the attribute.
+fn value_is_valid(name: &str, value: &str) -> bool {
+    if value.is_empty() {
+        return false;
+    }
+    if name.starts_with("--") {
+        return true;
+    }
+    if value.contains('{') || value.contains('}') || !value_is_balanced(value) {
+        return false;
+    }
+    match name {
+        "color"
+        | "background-color"
+        | "border-color"
+        | "border-top-color"
+        | "border-right-color"
+        | "border-bottom-color"
+        | "border-left-color"
+        | "outline-color"
+        | "text-decoration-color" => is_color_value(value),
+        "display" => is_keyword_value(
+            value,
+            &[
+                "none",
+                "block",
+                "inline",
+                "inline-block",
+                "flex",
+                "inline-flex",
+                "grid",
+                "inline-grid",
+                "table",
+                "inline-table",
+                "table-row",
+                "table-cell",
+                "table-column",
+                "list-item",
+                "contents",
+                "flow-root",
+                "run-in",
+            ],
+        ),
+        "visibility" => is_keyword_value(value, &["visible", "hidden", "collapse"]),
+        "position" => is_keyword_value(
+            value,
+            &["static", "relative", "absolute", "fixed", "sticky"],
+        ),
+        "float" => is_keyword_value(
+            value,
+            &["left", "right", "none", "inline-start", "inline-end"],
+        ),
+        "clear" => is_keyword_value(value, &["left", "right", "both", "none"]),
+        "opacity" => is_opacity_value(value),
+        "font-size" => is_length_value(
+            value,
+            false,
+            false,
+            &[
+                "xx-small",
+                "x-small",
+                "small",
+                "medium",
+                "large",
+                "x-large",
+                "xx-large",
+                "xxx-large",
+                "smaller",
+                "larger",
+            ],
+        ),
+        "width" | "height" | "min-width" | "min-height" => is_length_value(
+            value,
+            false,
+            true,
+            &["min-content", "max-content", "fit-content"],
+        ),
+        "max-width" | "max-height" => is_length_value(
+            value,
+            false,
+            true,
+            &["min-content", "max-content", "fit-content", "none"],
+        ),
+        "margin-top" | "margin-right" | "margin-bottom" | "margin-left" => {
+            is_length_value(value, true, true, &[])
+        }
+        "padding-top" | "padding-right" | "padding-bottom" | "padding-left" => {
+            is_length_value(value, false, false, &[])
+        }
+        "top" | "right" | "bottom" | "left" => is_length_value(value, true, true, &[]),
+        "border-width"
+        | "border-top-width"
+        | "border-right-width"
+        | "border-bottom-width"
+        | "border-left-width" => is_length_value(value, false, false, &["thin", "medium", "thick"]),
+        "gap" | "row-gap" | "column-gap" => is_length_value(value, false, false, &["normal"]),
+        _ => true,
+    }
+}
+
 // --- innerHTML helpers ------------------------------------------------------
 
 /// Serializes only the children of `id` (the DOM `innerHTML` getter).
@@ -497,11 +1194,14 @@ fn validate_class_token(name: &str, method: &str) -> Result<(), JsError> {
 /// parent tag, so text directly inside a RAWTEXT parent is emitted without
 /// escaping here.
 fn serialize_children(doc: &Document, id: NodeId) -> String {
+    // A template's children live in its contents fragment, so innerHTML must
+    // serialize the fragment's children instead of the element's (empty) own.
+    let container = doc.template_contents_of(id).unwrap_or(id);
     let raw_parent = doc
         .tag_name(id)
         .is_some_and(|tag| is_raw_text_tag(&tag.to_ascii_lowercase()));
     let mut out = String::new();
-    for &child in doc.children(id) {
+    for &child in doc.children(container) {
         if raw_parent {
             if let Some(NodeData::Text(text)) = doc.data(child) {
                 out.push_str(text);
@@ -555,10 +1255,29 @@ fn adopt_node(
             public_id,
             system_id,
         }) => dst.create_doctype(name, public_id, system_id),
+        // A template contents fragment is adopted through its template
+        // element (below), not as a standalone node.
+        Some(NodeData::DocumentFragment) => {
+            for &child in src.children(src_id) {
+                adopt_node(dst, src, child, parent)?;
+            }
+            return Ok(());
+        }
         // The document node itself has no place inside an element.
         Some(NodeData::Document) | None => return Ok(()),
     };
     dst.append_child(parent, new_id).map_err(dom_error)?;
+    // A template's children live in its contents fragment; adopt them into
+    // the copied template's contents so innerHTML keeps template content.
+    if src.tag_name(src_id) == Some("template") {
+        if let Some(src_contents) = src.template_contents_of(src_id) {
+            if let Some(dst_contents) = dst.template_contents(new_id) {
+                for &child in src.children(src_contents) {
+                    adopt_node(dst, src, child, dst_contents)?;
+                }
+            }
+        }
+    }
     let children: Vec<NodeId> = src.children(src_id).to_vec();
     for child in children {
         adopt_node(dst, src, child, new_id)?;
@@ -790,6 +1509,162 @@ fn make_class_list_value(host: &HostRef, token: f64) -> Value {
     Value::Object(obj)
 }
 
+/// Builds the `CSSStyleDeclaration`-subset object exposed as `element.style`.
+/// It carries the same hidden node token as the element (like `classList`),
+/// so every method and accessor resolves the arena node through
+/// [`this_token`] and reflects reads/writes against the element's inline
+/// `style` attribute.
+///
+/// Documented subset: `getPropertyValue` / `setProperty` / `removeProperty`
+/// (kebab-case names; camelCase names are normalized too, as browsers
+/// accept them on the generic methods), `cssText` (get/set), and direct
+/// camelCase accessors for the properties in [`STYLE_CAMEL_PROPERTIES`].
+/// There is no `length`/`item()`/`getPropertyPriority`, no shorthand
+/// expansion, and value validation is limited to the shapes documented on
+/// [`value_is_valid`].
+fn make_style_value(host: &HostRef, token: f64) -> Value {
+    let obj = JsObject::ordinary(None);
+    {
+        let mut guard = obj.borrow_mut();
+        set_data(&mut guard, NODE_TOKEN_KEY, Value::Number(token));
+    }
+
+    let get_host = host.clone();
+    let get_property_value = native("style.getPropertyValue", move |this, args| {
+        let id = this_token(this, &get_host)?;
+        let name = arg_string_or_empty(args, 0)?;
+        let Some(name) = normalize_property_name(&name) else {
+            return Ok(Value::str(""));
+        };
+        let doc = get_host.doc.borrow();
+        Ok(Value::str(
+            style_declarations(&doc, id)
+                .iter()
+                .find(|d| d.name == name)
+                .map(|d| d.value.clone())
+                .unwrap_or_default(),
+        ))
+    });
+
+    let set_host = host.clone();
+    let set_property = native("style.setProperty", move |this, args| {
+        let id = this_token(this, &set_host)?;
+        let raw_name = arg_string(args, 0, "style.setProperty")?;
+        let Some(name) = normalize_property_name(&raw_name) else {
+            // Invalid name: drop the write but still normalize the
+            // attribute through the declaration round-trip, like the
+            // invalid-value path in `set_style_property`.
+            let mut doc = set_host.doc.borrow_mut();
+            let decls = style_declarations(&doc, id);
+            store_style_declarations(&mut doc, id, &decls)?;
+            return Ok(Value::Undefined);
+        };
+        // `setProperty(name, undefined, …)` stringifies the value per
+        // WebIDL ("undefined"); only an omitted or `null` value reads as
+        // the empty (removing) value.
+        let value = match args.get(1) {
+            None | Some(Value::Null) => String::new(),
+            Some(Value::Undefined) => "undefined".to_string(),
+            Some(v) => v.to_js_string()?,
+        };
+        let important = args
+            .get(2)
+            .map(|v| v.to_js_string())
+            .transpose()?
+            .is_some_and(|p| p.trim().eq_ignore_ascii_case("important"));
+        let mut doc = set_host.doc.borrow_mut();
+        set_style_property(&mut doc, id, &name, &value, important)?;
+        Ok(Value::Undefined)
+    });
+
+    let remove_host = host.clone();
+    let remove_property = native("style.removeProperty", move |this, args| {
+        let id = this_token(this, &remove_host)?;
+        let raw_name = arg_string_or_empty(args, 0)?;
+        let Some(name) = normalize_property_name(&raw_name) else {
+            return Ok(Value::str(""));
+        };
+        let mut doc = remove_host.doc.borrow_mut();
+        let mut decls = style_declarations(&doc, id);
+        let old = match decls.iter().position(|d| d.name == name) {
+            Some(index) => decls.remove(index).value,
+            None => String::new(),
+        };
+        store_style_declarations(&mut doc, id, &decls)?;
+        Ok(Value::str(old))
+    });
+
+    let css_get_host = host.clone();
+    let css_text_get = native("get style.cssText", move |this, _| {
+        let id = this_token(this, &css_get_host)?;
+        let doc = css_get_host.doc.borrow();
+        Ok(Value::str(serialize_style_declarations(
+            &style_declarations(&doc, id),
+        )))
+    });
+    let css_set_host = host.clone();
+    let css_text_set = native("set style.cssText", move |this, args| {
+        let id = this_token(this, &css_set_host)?;
+        let text = args
+            .first()
+            .map(|v| v.to_js_string())
+            .transpose()?
+            .unwrap_or_default();
+        let decls = parse_style_declarations(&text);
+        let mut doc = css_set_host.doc.borrow_mut();
+        store_style_declarations(&mut doc, id, &decls)?;
+        Ok(Value::Undefined)
+    });
+
+    {
+        let mut guard = obj.borrow_mut();
+        set_data(&mut guard, "getPropertyValue", get_property_value);
+        set_data(&mut guard, "setProperty", set_property);
+        set_data(&mut guard, "removeProperty", remove_property);
+        set_accessor(
+            &mut guard,
+            "cssText",
+            Some(css_text_get),
+            Some(css_text_set),
+        );
+        for &(camel, kebab) in &STYLE_CAMEL_PROPERTIES {
+            let get_host = host.clone();
+            let kb_get = kebab.to_string();
+            let getter = native(&format!("get style.{camel}"), move |this, _| {
+                let id = this_token(this, &get_host)?;
+                let doc = get_host.doc.borrow();
+                Ok(Value::str(
+                    style_declarations(&doc, id)
+                        .iter()
+                        .find(|d| d.name == kb_get)
+                        .map(|d| d.value.clone())
+                        .unwrap_or_default(),
+                ))
+            });
+            let set_host = host.clone();
+            let kb_set = kebab.to_string();
+            let setter = native(&format!("set style.{camel}"), move |this, args| {
+                let id = this_token(this, &set_host)?;
+                let value = args
+                    .first()
+                    .map(|v| v.to_js_string())
+                    .transpose()?
+                    .unwrap_or_default();
+                let mut doc = set_host.doc.borrow_mut();
+                // A camelCase accessor assignment cannot set the priority
+                // (CSSOM §"set a CSS property": property setters parse the
+                // value with null priority), so a trailing `!important` in
+                // the assigned value keeps the declaration non-important.
+                let (value, _) = split_important(&value);
+                set_style_property(&mut doc, id, &kb_set, &value, false)?;
+                Ok(Value::Undefined)
+            });
+            set_accessor(&mut guard, camel, Some(getter), Some(setter));
+        }
+    }
+    Value::Object(obj)
+}
+
 fn install_element_members(value: &Value, host: &HostRef) {
     let getter_host = host.clone();
     let text_get = native("get textContent", move |this, _| {
@@ -895,7 +1770,7 @@ fn install_element_members(value: &Value, host: &HostRef) {
                 let active = host_for_closure.current_event_state.borrow().clone();
                 let state = match active {
                     Some(state) => state,
-                    None => host_for_closure.register_event_state(EventState::new(
+                    None => host_for_closure.register_event_state(EventStateRef::new(
                         ctx.event().event_type().to_string(),
                         ctx.event().bubbles(),
                         ctx.event().cancelable(),
@@ -1081,6 +1956,7 @@ fn install_element_members(value: &Value, host: &HostRef) {
         set_accessor(&mut guard, "parentElement", Some(parent_element_get), None);
         set_data(&mut guard, "dispatchEvent", dispatch_event);
         set_data(&mut guard, "classList", make_class_list_value(host, token));
+        set_data(&mut guard, "style", make_style_value(host, token));
     }
 }
 
@@ -1165,7 +2041,8 @@ fn install_event_members(value: &Value, state: &EventStateRef) {
 fn make_event_object(host: &HostRef, event_type: String, init: &Value, detail: Value) -> Value {
     let bubbles = get_prop(init, "bubbles").to_boolean();
     let cancelable = get_prop(init, "cancelable").to_boolean();
-    let state = host.register_event_state(EventState::new(event_type, bubbles, cancelable, detail));
+    let state =
+        host.register_event_state(EventStateRef::new(event_type, bubbles, cancelable, detail));
     let token = state.1;
     let obj = JsObject::ordinary(None);
     let value = Value::Object(obj.clone());
@@ -1408,14 +2285,420 @@ fn make_storage_value(host: &HostRef, area: StorageArea) -> Value {
 }
 
 // ---------------------------------------------------------------------------
+// performance / requestAnimationFrame / AbortController host bindings
+// ---------------------------------------------------------------------------
+//
+// All time here comes from the injected host clock (`Host::now_ms`), which
+// only moves when the embedder pumps (`pump_timers` / `pump_animation_frame`).
+// No wall-clock reading exists anywhere in this
+// slice: `performance.now()` is the injected now relative to the injected
+// origin recorded at host creation, and animation callbacks receive that
+// same value as their timestamp.
+
+/// Build the `performance` object. `now()` is the injected clock relative to
+/// the injected origin; `timeOrigin` is that origin value itself (0.0 in the
+/// pump-time domain — the injected clock has no epoch, so this is not a
+/// wall-clock milliseconds-since-epoch reading).
+fn make_performance_value(host: &HostRef) -> Value {
+    let now_host = host.clone();
+    let now = native("performance.now", move |_, _| {
+        Ok(Value::Number(
+            now_host.now_ms.get() - now_host.time_origin_ms.get(),
+        ))
+    });
+    let obj = JsObject::ordinary(None);
+    {
+        let mut guard = obj.borrow_mut();
+        set_data(&mut guard, "now", now);
+        set_data(
+            &mut guard,
+            "timeOrigin",
+            Value::Number(host.time_origin_ms.get()),
+        );
+    }
+    Value::Object(obj)
+}
+
+/// Remove a pending animation frame by id. Unknown/already-fired ids are a
+/// no-op. Cancelling an id that exists only in the currently-running pump's
+/// snapshot (already taken out of the pending queue) records it in
+/// `cancelled_animation_frames` so the pump skips it.
+fn cancel_animation_frame(host: &HostRef, id: u64) {
+    let existed = {
+        let mut queue = host.animation_frames.borrow_mut();
+        let existed = queue.frames.iter().any(|frame| frame.id == id);
+        queue.frames.retain(|frame| frame.id != id);
+        existed
+    };
+    let inflight = host.inflight_animation_frames.borrow().contains(&id);
+    if existed || inflight {
+        host.cancelled_animation_frames.borrow_mut().insert(id);
+    }
+}
+
+/// `requestAnimationFrame` / `cancelAnimationFrame` globals. Registration
+/// only queues the callback; it runs exclusively from a host pump.
+fn make_animation_globals(host: &HostRef) -> (Value, Value) {
+    let raf_host = host.clone();
+    let request_animation_frame = native("requestAnimationFrame", move |_, args| {
+        let callback = args
+            .first()
+            .ok_or_else(|| type_error("requestAnimationFrame requires a callback"))?;
+        if !callback.is_callable() {
+            return Err(type_error(
+                "requestAnimationFrame callback must be callable",
+            ));
+        }
+        let mut queue = raf_host.animation_frames.borrow_mut();
+        queue.next_id += 1;
+        let id = queue.next_id;
+        queue.frames.push(AnimationFrame {
+            id,
+            callback: callback.clone(),
+        });
+        Ok(Value::Number(id as f64))
+    });
+    let cancel_host = host.clone();
+    let cancel_animation_frame_value = native("cancelAnimationFrame", move |_, args| {
+        if let Some(id_value) = args.first() {
+            cancel_animation_frame(&cancel_host, id_value.to_number()? as u64);
+        }
+        Ok(Value::Undefined)
+    });
+    (request_animation_frame, cancel_animation_frame_value)
+}
+
+fn abort_signal_state_of(
+    host: &HostRef,
+    this: Option<&Value>,
+) -> Result<Rc<AbortSignalState>, JsError> {
+    let obj = match this {
+        Some(Value::Object(o)) => o,
+        _ => {
+            return Err(type_error(
+                "AbortSignal method called with a non-object this",
+            ))
+        }
+    };
+    let token = {
+        let guard = obj.borrow();
+        match guard.props.get(ABORT_SIGNAL_TOKEN_KEY) {
+            Some(Property::Data(Value::Number(n))) => *n as u64,
+            _ => {
+                return Err(type_error(
+                    "AbortSignal method called on an unexpected object",
+                ))
+            }
+        }
+    };
+    host.abort_signal_states
+        .borrow()
+        .get(&token)
+        .cloned()
+        .ok_or_else(|| type_error("AbortSignal state no longer exists"))
+}
+
+fn abort_controller_state_of(
+    host: &HostRef,
+    this: Option<&Value>,
+) -> Result<Rc<AbortControllerState>, JsError> {
+    let obj = match this {
+        Some(Value::Object(o)) => o,
+        _ => {
+            return Err(type_error(
+                "AbortController method called with a non-object this",
+            ))
+        }
+    };
+    let token = {
+        let guard = obj.borrow();
+        match guard.props.get(ABORT_CONTROLLER_TOKEN_KEY) {
+            Some(Property::Data(Value::Number(n))) => *n as u64,
+            _ => {
+                return Err(type_error(
+                    "AbortController method called on an unexpected object",
+                ))
+            }
+        }
+    };
+    host.abort_controller_states
+        .borrow()
+        .get(&token)
+        .cloned()
+        .ok_or_else(|| type_error("AbortController state no longer exists"))
+}
+
+/// Default abort reason when `abort()` is called without one: a plain error
+/// object named `AbortError`. This crate has no `DOMException`, so the
+/// default reason follows the crate's plain-object error style (own `name` /
+/// `message` data properties); an explicitly supplied reason is stored and
+/// thrown verbatim instead.
+fn default_abort_reason() -> Value {
+    let obj = JsObject::ordinary(None);
+    {
+        let mut guard = obj.borrow_mut();
+        set_data(&mut guard, "name", Value::str("AbortError"));
+        set_data(
+            &mut guard,
+            "message",
+            Value::str("The user aborted a request."),
+        );
+    }
+    Value::Object(obj)
+}
+
+/// Build the JS `AbortSignal` wrapper for a state registered under `token`.
+/// Only the `abort` listener type is retained; other event types passed to
+/// `addEventListener`/`removeEventListener` are ignored (documented subset).
+fn make_abort_signal_value(host: &HostRef, token: u64) -> Value {
+    let aborted_host = host.clone();
+    let aborted_get = native("get AbortSignal.aborted", move |this, _| {
+        let state = abort_signal_state_of(&aborted_host, this.as_ref())?;
+        Ok(Value::Bool(state.aborted.get()))
+    });
+    let reason_host = host.clone();
+    let reason_get = native("get AbortSignal.reason", move |this, _| {
+        let state = abort_signal_state_of(&reason_host, this.as_ref())?;
+        if !state.aborted.get() {
+            return Err(type_error(
+                "AbortSignal.reason: signal has not been aborted",
+            ));
+        }
+        let reason = state.reason.borrow().clone();
+        Ok(reason)
+    });
+    let onabort_get_host = host.clone();
+    let onabort_get = native("get AbortSignal.onabort", move |this, _| {
+        let state = abort_signal_state_of(&onabort_get_host, this.as_ref())?;
+        let handler = state.onabort.borrow().clone().unwrap_or(Value::Null);
+        Ok(handler)
+    });
+    let onabort_set_host = host.clone();
+    let onabort_set = native("set AbortSignal.onabort", move |this, args| {
+        let state = abort_signal_state_of(&onabort_set_host, this.as_ref())?;
+        let value = args.first().cloned().unwrap_or(Value::Undefined);
+        if value.is_null() || value.is_undefined() {
+            *state.onabort.borrow_mut() = None;
+        } else if value.is_callable() {
+            *state.onabort.borrow_mut() = Some(value);
+        } else {
+            return Err(type_error("AbortSignal.onabort must be callable or null"));
+        }
+        Ok(Value::Undefined)
+    });
+    let throw_host = host.clone();
+    let throw_if_aborted = native("AbortSignal.throwIfAborted", move |this, _| {
+        let state = abort_signal_state_of(&throw_host, this.as_ref())?;
+        if state.aborted.get() {
+            return Err(JsError::thrown(
+                state.reason.borrow().clone(),
+                Span::default(),
+            ));
+        }
+        Ok(Value::Undefined)
+    });
+    let add_host = host.clone();
+    let add_listener = native("AbortSignal.addEventListener", move |this, args| {
+        let state = abort_signal_state_of(&add_host, this.as_ref())?;
+        let event_type = arg_string(args, 0, "AbortSignal.addEventListener")?;
+        let callback = args
+            .get(1)
+            .ok_or_else(|| type_error("AbortSignal.addEventListener requires a callback"))?
+            .clone();
+        if !callback.is_callable() {
+            return Err(type_error(
+                "AbortSignal.addEventListener callback must be callable",
+            ));
+        }
+        if event_type == "abort" {
+            let mut listeners = state.listeners.borrow_mut();
+            // EventTarget de-duplicates an identical (type, callback) pair.
+            if !listeners.iter().any(|c| c.strict_equals(&callback)) {
+                listeners.push(callback);
+            }
+        }
+        Ok(Value::Undefined)
+    });
+    let remove_host = host.clone();
+    let remove_listener = native("AbortSignal.removeEventListener", move |this, args| {
+        let state = abort_signal_state_of(&remove_host, this.as_ref())?;
+        let event_type = arg_string(args, 0, "AbortSignal.removeEventListener")?;
+        let callback = args
+            .get(1)
+            .ok_or_else(|| type_error("AbortSignal.removeEventListener requires a callback"))?;
+        if event_type == "abort" {
+            state
+                .listeners
+                .borrow_mut()
+                .retain(|c| !c.strict_equals(callback));
+        }
+        Ok(Value::Undefined)
+    });
+
+    let obj = JsObject::ordinary(None);
+    {
+        let mut guard = obj.borrow_mut();
+        set_data(
+            &mut guard,
+            ABORT_SIGNAL_TOKEN_KEY,
+            Value::Number(token as f64),
+        );
+        set_accessor(&mut guard, "aborted", Some(aborted_get), None);
+        set_accessor(&mut guard, "reason", Some(reason_get), None);
+        set_accessor(&mut guard, "onabort", Some(onabort_get), Some(onabort_set));
+        set_data(&mut guard, "throwIfAborted", throw_if_aborted);
+        set_data(&mut guard, "addEventListener", add_listener);
+        set_data(&mut guard, "removeEventListener", remove_listener);
+    }
+    Value::Object(obj)
+}
+
+/// Install the `AbortController` members on the fresh `this` object a `new`
+/// call created (so its prototype is the constructor's `prototype`), for a
+/// state registered under `token`. `abort()` dispatches synchronously (see
+/// [`make_abort_globals`]).
+fn make_abort_controller_value(host: &HostRef, token: u64, value: &Value) {
+    let signal_host = host.clone();
+    let signal_get = native("get AbortController.signal", move |this, _| {
+        let state = abort_controller_state_of(&signal_host, this.as_ref())?;
+        Ok(state.signal.clone())
+    });
+    let abort_host = host.clone();
+    let abort = native("AbortController.abort", move |this, args| {
+        let state = abort_controller_state_of(&abort_host, this.as_ref())?;
+        let signal_state = &state.signal_state;
+        // Idempotent: a repeat `abort()` changes nothing and fires nothing.
+        if signal_state.aborted.get() {
+            return Ok(Value::Undefined);
+        }
+        let reason = match args.first() {
+            Some(value) if !value.is_undefined() => value.clone(),
+            _ => default_abort_reason(),
+        };
+        signal_state.aborted.set(true);
+        *signal_state.reason.borrow_mut() = reason;
+        // Snapshot before invoking: a listener may add/remove listeners or
+        // call `abort()` again re-entrantly without borrowing across calls.
+        let listeners = signal_state.listeners.borrow().clone();
+        let onabort = signal_state.onabort.borrow().clone();
+        let event = make_event_object(
+            &abort_host,
+            "abort".to_string(),
+            &Value::Undefined,
+            Value::Null,
+        );
+        if let Value::Object(o) = &event {
+            set_data(&mut o.borrow_mut(), "target", state.signal.clone());
+        }
+        for callback in listeners {
+            // Listener exceptions are reported-and-swallowed, as in the DOM:
+            // they neither stop the remaining listeners nor propagate out of
+            // `abort()`. (Documented divergence from `dispatchEvent` replay,
+            // which propagates.)
+            let _ = call_raw(&callback, state.signal.clone(), vec![event.clone()]);
+        }
+        if let Some(callback) = onabort {
+            let _ = call_raw(&callback, state.signal.clone(), vec![event]);
+        }
+        Ok(Value::Undefined)
+    });
+
+    if let Value::Object(o) = value {
+        let mut guard = o.borrow_mut();
+        set_data(
+            &mut guard,
+            ABORT_CONTROLLER_TOKEN_KEY,
+            Value::Number(token as f64),
+        );
+        set_accessor(&mut guard, "signal", Some(signal_get), None);
+        set_data(&mut guard, "abort", abort);
+    }
+}
+
+/// `AbortController` / `AbortSignal` constructors.
+///
+/// `AbortController` requires `new`. The engine's `NativeFn` signature
+/// receives no `new.target`, so the constructor recognises the fresh `this`
+/// that `construct()` creates for a `new` call — an object with no controller
+/// token whose prototype is this constructor's `prototype` object (installed
+/// below) — and rejects every other call with a `TypeError`. A hand-forged
+/// `this` carrying that prototype could pass; closing that hole needs
+/// `new.target` in the native signature (a `gudea-javascript` follow-up).
+/// Subclassing via `extends` is likewise not recognised.
+///
+/// `AbortSignal` cannot be constructed directly (as in the browser); signals
+/// come from `new AbortController().signal`. `AbortSignal.timeout()` is not
+/// provided: it would need a wall clock, which this runtime never reads.
+fn make_abort_globals(host: &HostRef) -> (Value, Value) {
+    let proto = JsObject::ordinary(None);
+    let expected_proto = proto.clone();
+    let ctor_host = host.clone();
+    let abort_controller = native("AbortController", move |this, _| {
+        let is_new_call = match &this {
+            Some(Value::Object(o)) => {
+                let guard = o.borrow();
+                !guard.props.contains_key(ABORT_CONTROLLER_TOKEN_KEY)
+                    && guard
+                        .proto
+                        .as_ref()
+                        .is_some_and(|p| Rc::ptr_eq(p, &expected_proto))
+            }
+            _ => false,
+        };
+        if !is_new_call {
+            return Err(type_error("AbortController constructor requires 'new'"));
+        }
+        // Populate the fresh `this` from the `new` call rather than minting a
+        // different object; its prototype is already this constructor's.
+        let controller_value = this.clone().unwrap_or(Value::Undefined);
+        let signal_token = ctor_host.next_platform_token();
+        let signal_state = Rc::new(AbortSignalState {
+            aborted: Cell::new(false),
+            reason: RefCell::new(Value::Undefined),
+            listeners: RefCell::new(Vec::new()),
+            onabort: RefCell::new(None),
+        });
+        ctor_host
+            .abort_signal_states
+            .borrow_mut()
+            .insert(signal_token, signal_state.clone());
+        let signal_value = make_abort_signal_value(&ctor_host, signal_token);
+        let controller_token = ctor_host.next_platform_token();
+        ctor_host.abort_controller_states.borrow_mut().insert(
+            controller_token,
+            Rc::new(AbortControllerState {
+                signal: signal_value,
+                signal_state,
+            }),
+        );
+        make_abort_controller_value(&ctor_host, controller_token, &controller_value);
+        Ok(controller_value)
+    });
+    if let Value::Object(o) = &abort_controller {
+        set_data(&mut o.borrow_mut(), "prototype", Value::Object(proto));
+    }
+    let abort_signal = native("AbortSignal", move |_, _| {
+        Err(type_error("Illegal constructor: use new AbortController()"))
+    });
+    (abort_controller, abort_signal)
+}
+
+// ---------------------------------------------------------------------------
 // document / console / timer / window globals
 // ---------------------------------------------------------------------------
 
 /// (document, console, setTimeout, clearTimeout, setInterval, clearInterval,
 ///  Event, CustomEvent, dispatchEvent, window, fetchText, fetchStatus,
 ///  encodeURIComponent, decodeURIComponent, localStorage, sessionStorage,
-///  URL, URLSearchParams, TextEncoder, TextDecoder, Blob, structuredClone)
+///  URL, URLSearchParams, TextEncoder, TextDecoder, Blob, structuredClone,
+///  performance, requestAnimationFrame, cancelAnimationFrame, AbortController,
+///  AbortSignal)
 type HostGlobals = (
+    Value,
+    Value,
+    Value,
+    Value,
+    Value,
     Value,
     Value,
     Value,
@@ -1581,7 +2864,7 @@ fn document_value(host: &HostRef) -> HostGlobals {
     let set_timeout_host = host.clone();
     let set_timeout = native("setTimeout", move |_, args| {
         let callback = args
-            .get(0)
+            .first()
             .ok_or_else(|| type_error("setTimeout requires a callback"))?;
         if !callback.is_callable() {
             return Err(type_error("setTimeout callback must be callable"));
@@ -1639,7 +2922,7 @@ fn document_value(host: &HostRef) -> HostGlobals {
     let set_interval_host = host.clone();
     let set_interval = native("setInterval", move |_, args| {
         let callback = args
-            .get(0)
+            .first()
             .ok_or_else(|| type_error("setInterval requires a callback"))?;
         if !callback.is_callable() {
             return Err(type_error("setInterval callback must be callable"));
@@ -1735,7 +3018,7 @@ fn document_value(host: &HostRef) -> HostGlobals {
         }
         let event_type = arg_string(args, 1, "dispatchEvent")?;
         let bubbles = args.get(2).map(|v| v.to_boolean()).unwrap_or(false);
-        let state = EventState::new(event_type.clone(), bubbles, true, Value::Null);
+        let state = EventStateRef::new(event_type.clone(), bubbles, true, Value::Null);
         dispatch_impl(&dispatch_host, target, &event_type, bubbles, &state)
             .map_err(|e| type_error(e.to_string()))?;
         let prevented = state.0.borrow().default_prevented;
@@ -1748,6 +3031,9 @@ fn document_value(host: &HostRef) -> HostGlobals {
     let session_storage = make_storage_value(host, StorageArea::Session);
     let (url_ctor, params_ctor, text_encoder_ctor, text_decoder_ctor, blob_ctor, structured_clone) =
         crate::platform::platform_globals(host);
+    let performance = make_performance_value(host);
+    let (request_animation_frame, cancel_animation_frame) = make_animation_globals(host);
+    let (abort_controller_ctor, abort_signal_ctor) = make_abort_globals(host);
 
     let window = JsObject::ordinary(None);
     {
@@ -1782,6 +3068,19 @@ fn document_value(host: &HostRef) -> HostGlobals {
         set_data(&mut guard, "TextDecoder", text_decoder_ctor.clone());
         set_data(&mut guard, "Blob", blob_ctor.clone());
         set_data(&mut guard, "structuredClone", structured_clone.clone());
+        set_data(&mut guard, "performance", performance.clone());
+        set_data(
+            &mut guard,
+            "requestAnimationFrame",
+            request_animation_frame.clone(),
+        );
+        set_data(
+            &mut guard,
+            "cancelAnimationFrame",
+            cancel_animation_frame.clone(),
+        );
+        set_data(&mut guard, "AbortController", abort_controller_ctor.clone());
+        set_data(&mut guard, "AbortSignal", abort_signal_ctor.clone());
         set_data(&mut guard, "window", Value::Object(window.clone()));
     }
     // The fresh `window` object is returned to the caller (see the tuple
@@ -1824,6 +3123,11 @@ fn document_value(host: &HostRef) -> HostGlobals {
         text_decoder_ctor,
         blob_ctor,
         structured_clone,
+        performance,
+        request_animation_frame,
+        cancel_animation_frame,
+        abort_controller_ctor,
+        abort_signal_ctor,
     )
 }
 
@@ -1994,6 +3298,11 @@ impl Runtime {
             text_decoder_ctor,
             blob_ctor,
             structured_clone,
+            performance,
+            request_animation_frame,
+            cancel_animation_frame,
+            abort_controller_ctor,
+            abort_signal_ctor,
         ) = document_value(&host);
         // This runtime's own freshly built `window` object. Kept on the
         // `Runtime` itself (not in shared host state) so isolated runtimes
@@ -2022,6 +3331,11 @@ impl Runtime {
             ("TextDecoder".to_string(), text_decoder_ctor),
             ("Blob".to_string(), blob_ctor),
             ("structuredClone".to_string(), structured_clone),
+            ("performance".to_string(), performance),
+            ("requestAnimationFrame".to_string(), request_animation_frame),
+            ("cancelAnimationFrame".to_string(), cancel_animation_frame),
+            ("AbortController".to_string(), abort_controller_ctor),
+            ("AbortSignal".to_string(), abort_signal_ctor),
         ];
         let interp = Interp::new_with_hosts("", hosts);
         Runtime {
@@ -2118,11 +3432,78 @@ impl Runtime {
         self.host.timers.borrow().timers.len()
     }
 
-    /// Fire every non-cancelled timer whose due time is `<= now_ms`, in
-    /// (due time, insertion order) order, and return how many fired.
+    /// Number of `requestAnimationFrame` callbacks still pending (cancelled
+    /// and fired callbacks are gone).
+    pub fn pending_animation_frames(&self) -> usize {
+        self.host.animation_frames.borrow().frames.len()
+    }
+
+    /// Advance the injected clock to `now_ms` and fire one animation frame:
+    /// every callback pending at the start of the call, in registration
+    /// order, each receiving `now_ms - time_origin` (the same value
+    /// `performance.now()` reports at that moment) as its
+    /// `DOMHighResTimeStamp` argument. Timers are **not** fired by this pump.
     ///
-    /// This is the **only** way timers make progress: nothing is driven by a
-    /// background thread or wall clock.
+    /// A callback registered *during* a callback waits for the next pump
+    /// (the pending queue is taken as a snapshot first); cancelling a later
+    /// callback in the same batch from an earlier one suppresses it. Callback
+    /// errors are swallowed (as for timers) and the callback still counts as
+    /// fired. Returns how many animation callbacks fired.
+    ///
+    /// This is the only way animation callbacks make progress: nothing is
+    /// driven by a background thread or wall clock.
+    pub fn pump_animation_frame(&mut self, now_ms: impl Into<f64>) -> usize {
+        let now_ms = now_ms.into();
+        self.host.now_ms.set(now_ms);
+        self.fire_animation_frame()
+    }
+
+    /// Fire the currently pending animation batch (snapshot semantics; see
+    /// [`Runtime::pump_animation_frame`]). The injected clock must already
+    /// have been set by the caller.
+    fn fire_animation_frame(&mut self) -> usize {
+        let frames = std::mem::take(&mut self.host.animation_frames.borrow_mut().frames);
+        *self.host.inflight_animation_frames.borrow_mut() =
+            frames.iter().map(|frame| frame.id).collect();
+        let timestamp = self.host.now_ms.get() - self.host.time_origin_ms.get();
+        let mut count = 0;
+        for frame in frames {
+            // A cancel from an earlier callback in this batch suppresses any
+            // later callback that was already snapshotted above.
+            if self
+                .host
+                .cancelled_animation_frames
+                .borrow()
+                .contains(&frame.id)
+            {
+                continue;
+            }
+            // A callback error must not abort the remaining callbacks (same
+            // policy as timer callbacks in `pump_timers`).
+            let _ = call_raw(
+                &frame.callback,
+                self.window_value.clone(),
+                vec![Value::Number(timestamp)],
+            );
+            count += 1;
+        }
+        self.host.cancelled_animation_frames.borrow_mut().clear();
+        self.host.inflight_animation_frames.borrow_mut().clear();
+        count
+    }
+
+    /// Fire every non-cancelled timer whose due time is `<= now_ms`, in
+    /// (due time, insertion order) order, then fire one animation-frame batch
+    /// (see [`Runtime::pump_animation_frame`]), and return how many callbacks
+    /// fired in total (timers + animation callbacks).
+    ///
+    /// The animation batch is snapshotted after the timers run, so a
+    /// `requestAnimationFrame` registered by a timer callback in this pump
+    /// fires in this same pump, while one registered by an animation
+    /// callback waits for the next pump.
+    ///
+    /// This is the **only** way timers (and, via this pump, animation frames)
+    /// make progress: nothing is driven by a background thread or wall clock.
     pub fn pump_timers(&mut self, now_ms: impl Into<f64>) -> usize {
         let now_ms = now_ms.into();
         self.host.now_ms.set(now_ms);
@@ -2178,7 +3559,7 @@ impl Runtime {
             count += 1;
         }
         self.host.cancelled.borrow_mut().clear();
-        count
+        count + self.fire_animation_frame()
     }
 
     /// Dispatch a DOM event at `target` over the arena tree, then invoke every
@@ -2190,7 +3571,7 @@ impl Runtime {
         event_type: &str,
         bubbles: bool,
     ) -> Result<usize, WebApiError> {
-        let state = EventState::new(event_type.to_string(), bubbles, true, Value::Null);
+        let state = EventStateRef::new(event_type.to_string(), bubbles, true, Value::Null);
         dispatch_impl(&self.host, target, event_type, bubbles, &state)
     }
 

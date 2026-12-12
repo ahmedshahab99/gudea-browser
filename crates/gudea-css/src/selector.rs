@@ -564,7 +564,7 @@ impl PseudoClass {
 }
 
 impl PseudoElement {
-    fn to_css(&self) -> &'static str {
+    fn to_css(self) -> &'static str {
         match self {
             PseudoElement::Before => "before",
             PseudoElement::After => "after",
@@ -591,17 +591,17 @@ impl<'a> SelectorParser<'a> {
 
     /// True when the current token can start a compound selector.
     fn at_compound_start(&self) -> bool {
-        match self.peek() {
+        matches!(
+            self.peek(),
             Some(Token::Ident(_))
-            | Some(Token::Hash { .. })
-            | Some(Token::LBracket)
-            | Some(Token::Colon)
-            | Some(Token::Delim('*'))
-            | Some(Token::Delim('.'))
-            | Some(Token::Delim('&'))
-            | Some(Token::Delim('|')) => true,
-            _ => false,
-        }
+                | Some(Token::Hash { .. })
+                | Some(Token::LBracket)
+                | Some(Token::Colon)
+                | Some(Token::Delim('*'))
+                | Some(Token::Delim('.'))
+                | Some(Token::Delim('&'))
+                | Some(Token::Delim('|'))
+        )
     }
 
     fn skip_ws(&mut self) {
@@ -677,11 +677,7 @@ impl<'a> SelectorParser<'a> {
     fn parse_compound(&mut self) -> Result<CompoundSelector, ParseError> {
         let mut simples: Vec<SimpleSelector> = Vec::new();
         let mut type_seen = false;
-        loop {
-            let tok = match self.peek() {
-                Some(t) => t.clone(),
-                None => break,
-            };
+        while let Some(tok) = self.peek().cloned() {
             match tok {
                 Token::Delim('*') | Token::Delim('|') | Token::Ident(_) => {
                     if type_seen {

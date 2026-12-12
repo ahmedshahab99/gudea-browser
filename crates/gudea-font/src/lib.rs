@@ -12,7 +12,11 @@
 //!    [`FontBook::select`] picks a used face from a [`TextStyle`]-like
 //!    `(family, size, weight, italic)` request.
 //! 2. [`FontBook::shape`] uses `rustybuzz` to produce glyph ids, offsets and
-//!    advances (GPOS kerning is included in the advance).
+//!    advances (GPOS kerning is included in the advance). [`segment_runs`]
+//!    splits mixed-script text into per-font runs by first-covering-font
+//!    priority over an injected [`CoverageProvider`]; characters no font
+//!    covers become explicit missing segments. [`measure_with_faces`] sums
+//!    per-run shaped advances over real faces (opt-in measuring aid).
 //! 3. [`FontBook::glyph_mask`] scales glyph outlines with `skrifa`, flattens
 //!    curves, and fills them into an 8-bit coverage mask with 4×4 supersampling.
 //!    Masks are cached in a bounded LRU keyed by `(face, size, glyph id)`.
@@ -33,7 +37,9 @@
 
 mod book;
 mod cache;
+mod coverage;
 mod mask;
+mod measure;
 mod shape;
 mod style;
 
@@ -41,7 +47,12 @@ pub use book::{
     generic_preferences, system_font_directories, FaceInfo, FontBook, FontError, UsedFace,
 };
 pub use cache::{CacheKey, GlyphCache};
+pub use coverage::{
+    face_covers, segment_runs, segment_runs_with_faces, CoverageProvider, FontCandidate, Segment,
+    SegmentFont,
+};
 pub use mask::{CoverageMask, SUPERSAMPLE};
+pub use measure::{measure_segments_with, measure_text_segmented, measure_with_faces};
 pub use shape::ShapedGlyph;
 pub use style::TextStyle;
 

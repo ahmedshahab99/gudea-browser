@@ -851,7 +851,7 @@ fn count_stmt(stmt: &Stmt) -> u64 {
             ..
         } => {
             1 + count_statements(block)
-                + handler.as_ref().map(|h| count_catch(h)).unwrap_or(0)
+                + handler.as_ref().map(count_catch).unwrap_or(0)
                 + finalizer.as_ref().map(|f| count_statements(f)).unwrap_or(0)
         }
         Stmt::FunctionDecl(fun) => 1 + count_statements(&fun.body),

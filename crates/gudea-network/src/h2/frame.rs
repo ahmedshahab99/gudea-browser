@@ -438,11 +438,11 @@ pub fn decode_frame(buf: &[u8], max_frame_size: u32) -> Result<(Frame, usize), H
                 Frame::SettingsAck
             } else {
                 reject_flags(kind, flags, flags != 0)?;
-                if payload.len() % 6 != 0 {
+                if !payload.len().is_multiple_of(6) {
                     return Err(H2Error::InvalidSettingsLength(payload.len()));
                 }
                 let mut entries = Vec::with_capacity(payload.len() / 6);
-                for chunk in payload.chunks_exact(6) {
+                for chunk in payload.as_chunks::<6>().0 {
                     entries.push(Setting::decode(chunk)?);
                 }
                 Frame::Settings { entries }

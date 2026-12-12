@@ -378,7 +378,7 @@ pub fn parse_line(line: &str, id: u32, line_no: usize) -> Result<Option<Rule>, R
         rest = &rest[2..];
     }
 
-    let (pattern, options_src) = parse_network_rule(rest).map_err(|e| err(e))?;
+    let (pattern, options_src) = parse_network_rule(rest).map_err(err)?;
     if pattern.host.is_none() && pattern.segments.is_empty() {
         return Err(err("rule has an empty pattern".to_string()));
     }

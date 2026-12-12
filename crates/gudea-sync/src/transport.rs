@@ -191,7 +191,7 @@ mod tests {
         let inner = crate::ManualTransport::new();
         let mut transport = wrapped(inner.clone());
         let r = record(5, "bookmarks", b"value");
-        transport.push(&[r.clone()]).unwrap();
+        transport.push(std::slice::from_ref(&r)).unwrap();
         let stored = inner.stored();
         assert_eq!(stored[0].id, r.id);
         assert_eq!(stored[0].collection, r.collection);
@@ -321,7 +321,7 @@ mod tests {
         let inner = crate::ManualTransport::new();
         let mut transport = wrapped(inner);
         let r = record(1, "prefs", b"dark");
-        transport.push(&[r.clone()]).unwrap();
+        transport.push(std::slice::from_ref(&r)).unwrap();
         assert_eq!(
             transport.push(&[r]),
             Err(TransportError::Crypto(EncryptError::NonceReused))
@@ -380,7 +380,7 @@ mod tests {
         let mut transport = wrapped(inner.clone());
         let r = record(1, "prefs", b"dark");
         assert_eq!(
-            transport.push(&[r.clone()]),
+            transport.push(std::slice::from_ref(&r)),
             Err(TransportError::Push("rejected".to_string()))
         );
         assert_eq!(transport.sent_nonce_count(), 0);

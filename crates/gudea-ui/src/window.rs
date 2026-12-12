@@ -194,16 +194,16 @@ pub fn run(options: UiOptions) -> Result<(), String> {
     );
 
     let window_id = window.id();
-    let mut app = App::new(
-        Arc::clone(&window),
+    let mut app = App::new(AppInit {
+        window: Arc::clone(&window),
         source,
-        &initial_html,
+        source_html: initial_html,
         viewport,
         profile,
         app_settings,
-        options.process_backed,
-        options.download_dir.clone(),
-    )?;
+        process_backed: options.process_backed,
+        download_dir: options.download_dir.clone(),
+    })?;
 
     event_loop
         .run(move |event, target| {
@@ -339,17 +339,31 @@ struct App {
     cursor: Option<(f64, f64)>,
 }
 
+/// Owned inputs to [`App::new`]: the remaining five parameters are
+/// grouped here so the constructor stays under clippy's arity limit.
+struct AppInit {
+    window: Arc<Window>,
+    source: PageSource,
+    source_html: String,
+    viewport: Viewport,
+    profile: std::path::PathBuf,
+    app_settings: Settings,
+    process_backed: bool,
+    download_dir: Option<std::path::PathBuf>,
+}
+
 impl App {
-    fn new(
-        window: Arc<Window>,
-        source: PageSource,
-        source_html: &str,
-        viewport: Viewport,
-        profile: std::path::PathBuf,
-        app_settings: Settings,
-        process_backed: bool,
-        download_dir: Option<std::path::PathBuf>,
-    ) -> Result<Self, String> {
+    fn new(init: AppInit) -> Result<Self, String> {
+        let AppInit {
+            window,
+            source,
+            source_html,
+            viewport,
+            profile,
+            app_settings,
+            process_backed,
+            download_dir,
+        } = init;
         let viewport_width = viewport.width.max(1.0) as u32;
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::PRIMARY,
@@ -529,7 +543,7 @@ impl App {
             last_draw: None,
             cursor: None,
         };
-        app.store_source(0, source_html)?;
+        app.store_source(0, &source_html)?;
         app.sync_chrome();
         Ok(app)
     }
@@ -1285,9 +1299,10 @@ impl App {
         // The event loop polls for redraws; cap presentation to ~60 Hz so an
         // idle window does not burn a full core.
         let now = std::time::Instant::now();
-        if self.last_draw.map_or(false, |last| {
-            now.duration_since(last) < std::time::Duration::from_millis(16)
-        }) {
+        if self
+            .last_draw
+            .is_some_and(|last| now.duration_since(last) < std::time::Duration::from_millis(16))
+        {
             return;
         }
         self.last_draw = Some(now);

@@ -390,7 +390,7 @@ mod tests {
         let plan = SandboxPlan::for_platform(Platform::MacOS);
         assert_eq!(plan.primitives().len(), 1);
         assert_eq!(plan.primitives()[0].kind(), "macos-sandbox-profile");
-        assert_eq!(plan.primitives()[0].detail().contains("profile"), true);
+        assert!(plan.primitives()[0].detail().contains("profile"));
     }
 
     #[test]
@@ -399,7 +399,7 @@ mod tests {
             let plan = SandboxPlan::for_platform(platform);
             assert_eq!(plan.enforcement(), EnforcementStatus::PlannedNotApplied);
             assert!(!plan.is_enforced());
-            assert_eq!(plan.to_json().contains("planned-not-applied"), true);
+            assert!(plan.to_json().contains("planned-not-applied"));
         }
     }
 

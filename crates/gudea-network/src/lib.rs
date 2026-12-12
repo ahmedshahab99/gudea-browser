@@ -28,6 +28,12 @@
 //! * [`https_first`] — HTTPS-first mode (Disabled/Optional/Always) and a
 //!   pure upgrade/fallback decision table with a loopback exemption.
 //!   **Status: Implemented and tested** (decision logic only).
+//! * [`hsts`] — RFC 6797 Strict Transport Security subset: header parsing,
+//!   an in-memory per-host store with `max-age` expiry (injected clock),
+//!   `includeSubDomains` matching and `max-age=0` deletion, wired into
+//!   [`fetch::FetchSession`] (HSTS upgrades win over HTTPS-first Disabled).
+//!   **Status: Implemented and tested** (no preload list; `preload` is
+//!   parsed as data only).
 //! * [`fetch`] — `fetch_url`: URL parsing/normalization, GET with
 //!   `Host`/`User-Agent`/`Connection`, followed relative redirects (limit 10),
 //!   HTTP over TCP and HTTPS via rustls + webpki-roots, reusing the HTTP
@@ -86,8 +92,11 @@
 //!   check, persistent vs session, expiry, name+domain+path replacement),
 //!   request cookie-string generation (§5.4: domain-match §5.1.3, path-match
 //!   §5.1.4, longer-path-first then earlier-creation-time ordering),
-//!   creation-time expiry where `Max-Age` beats `Expires`, and `__Host-` /
-//!   `__Secure-` name prefix rules (RFC 6265bis §5.6).
+//!   creation-time expiry where `Max-Age` beats `Expires`, `__Host-` /
+//!   `__Secure-` name prefix rules (RFC 6265bis §5.6), `SameSite`
+//!   enforcement (Strict/Lax/None subset; absent or invalid values behave
+//!   as Lax; `SameSite=None` requires `Secure`), and contextful retrieval
+//!   via `cookie_header_in_context`.
 //! * Connection layer over `std::net::TcpStream` with connect timeout and
 //!   `set_read_timeout`-based read timeouts, tested deterministically
 //!   against a `std::net::TcpListener` on `127.0.0.1:0` (loopback only, no
@@ -170,12 +179,12 @@
 //!   and optional versioned cache persistence are implemented — see [`cache`].
 //! * **WebSocket TLS/extension integration**. The RFC 6455 client subset in
 //!   [`websocket`] is implemented — see the partially implemented section.
-//! * **HSTS** and CORS/policy enforcement (belongs to `gudea-webapi`/policy
-//!   layers). Cache freshness/304 revalidation and cookie-jar wiring are
-//!   implemented by [`fetch::FetchSession`].
-//! * Cookie jar persistence to disk, `SameSite` *enforcement* (the attribute
-//!   is parsed and stored; enforcement is a browser-policy concern), and
-//!   `HttpOnly` enforcement against script access (a `gudea-webapi` concern).
+//! * CORS/policy enforcement (belongs to `gudea-webapi`/policy layers).
+//!   Cache freshness/304 revalidation and cookie-jar wiring are implemented
+//!   by [`fetch::FetchSession`]; HSTS state lives in [`hsts`] (no preload
+//!   list, no Public Suffix List).
+//! * Cookie jar persistence to disk and `HttpOnly` enforcement against
+//!   script access (a `gudea-webapi` concern).
 //!
 //! See the module docs for per-module coverage sections.
 
@@ -187,6 +196,7 @@ pub mod cookies;
 pub mod dns;
 pub mod fetch;
 pub mod h2;
+pub mod hsts;
 pub mod http;
 pub mod http3;
 pub mod https_first;

@@ -2,6 +2,8 @@
 //! live on the machine that runs it. No benchmark numbers are stored in
 //! the source, docs or this binary.
 
+#![forbid(unsafe_code)]
+
 use std::process::ExitCode;
 
 use gudea_benchmarks::cli::{parse_args, usage, Args};

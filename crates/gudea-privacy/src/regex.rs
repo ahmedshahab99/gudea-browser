@@ -449,7 +449,7 @@ fn pred_matches(pred: &Pred, c: char, ignore_case: bool) -> bool {
 
 fn chars_equal(a: char, b: char, ignore_case: bool) -> bool {
     if ignore_case {
-        a.to_ascii_lowercase() == b.to_ascii_lowercase()
+        a.eq_ignore_ascii_case(&b)
     } else {
         a == b
     }

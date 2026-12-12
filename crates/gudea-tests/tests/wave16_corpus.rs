@@ -106,30 +106,33 @@ fn wave16_counts_are_honest() {
         pending += r.pending.len();
         checks += r.checks;
     }
+    // No skipped sections in these files: every scenario is verified or
+    // explicitly pending.
     assert_eq!(
-        verified + pending + {
-            // No skipped sections in these files; keep the arithmetic explicit.
-            0usize
-        },
+        verified + pending,
         seen,
         "every scenario must be verified or explicitly pending"
     );
-    assert_eq!(verified, 10, "expected 10 verified, got {verified}");
-    assert_eq!(pending, 9, "expected 9 pending, got {pending}");
+    assert_eq!(verified, 19, "expected 19 verified, got {verified}");
+    assert_eq!(pending, 0, "expected 0 pending, got {pending}");
     assert!(checks >= 40, "expected real engine checks, got {checks}");
 }
 
 // ---- per-file conformance -------------------------------------------------
 
 #[test]
-fn c103_microtasks_verified_async_pending() {
+fn c103_microtasks_and_async_are_machine_verified() {
     let r = run("c103-async-microtask-ordering.md");
     assert_clean(&r, "c103");
-    assert_eq!(r.verified, 1, "c103 host microtask section must verify");
-    assert_eq!(r.pending.len(), 2, "c103 async sections must be pending");
-    for (_, _, reason) in &r.pending {
-        assert!(!reason.trim().is_empty(), "pending needs a reason");
-    }
+    assert_eq!(
+        r.verified, 3,
+        "c103 host microtask, await-continuation, and timer-vs-job sections must verify"
+    );
+    assert!(
+        r.pending.is_empty(),
+        "c103 must have no pending sections: {:?}",
+        r.pending
+    );
 }
 
 #[test]
@@ -157,35 +160,39 @@ fn c106_gpu_translation_is_machine_verified() {
 }
 
 #[test]
-fn c107_messageport_is_pending_not_verified() {
+fn c107_messageport_is_machine_verified() {
     let r = run("c107-messageport-scheduling.md");
-    assert!(r.failures.is_empty());
-    assert_eq!(r.verified, 0);
-    assert_eq!(r.pending.len(), 2);
+    assert_clean(&r, "c107");
+    assert_eq!(r.verified, 2, "both c107 sections must verify");
+    assert!(
+        r.pending.is_empty(),
+        "c107 must have no pending sections: {:?}",
+        r.pending
+    );
 }
 
 #[test]
-fn c108_pagination_is_pending_not_verified() {
+fn c108_pagination_is_machine_verified() {
     let r = run("c108-pagination-geometry.md");
-    assert!(r.failures.is_empty());
-    assert_eq!(r.verified, 0);
-    assert_eq!(r.pending.len(), 1);
+    assert_clean(&r, "c108");
+    assert_eq!(r.verified, 1, "c108 pagination section must verify");
+    assert!(r.pending.is_empty(), "c108 must have no pending sections");
 }
 
 #[test]
-fn c109_foreign_tree_is_pending_not_verified() {
+fn c109_foreign_tree_is_machine_verified() {
     let r = run("c109-svg-mathml-tree-shape.md");
-    assert!(r.failures.is_empty());
-    assert_eq!(r.verified, 0);
-    assert_eq!(r.pending.len(), 2);
+    assert_clean(&r, "c109");
+    assert_eq!(r.verified, 2, "both c109 sections must verify");
+    assert!(r.pending.is_empty(), "c109 must have no pending sections");
 }
 
 #[test]
-fn c110_a11y_roles_are_pending_not_verified() {
+fn c110_a11y_roles_are_machine_verified() {
     let r = run("c110-accessibility-roles.md");
-    assert!(r.failures.is_empty());
-    assert_eq!(r.verified, 0);
-    assert_eq!(r.pending.len(), 2);
+    assert_clean(&r, "c110");
+    assert_eq!(r.verified, 2, "both c110 sections must verify");
+    assert!(r.pending.is_empty(), "c110 must have no pending sections");
 }
 
 // ---- focused positive oracles --------------------------------------------

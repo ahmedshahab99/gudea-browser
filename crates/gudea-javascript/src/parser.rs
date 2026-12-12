@@ -558,7 +558,7 @@ impl<'a> Parser<'a> {
             let init = if self.eat_punct(LexGoal::RegExp, Punct::Eq)? {
                 Some(self.parse_assignment()?)
             } else {
-                if matches!(pat, Pattern::Ident(_)) == false && kind != VarKind::Var {
+                if !matches!(pat, Pattern::Ident(_)) && kind != VarKind::Var {
                     // destructuring declarations require initializers
                     let t = self.peek(LexGoal::Div)?;
                     return Err(self.error(
@@ -767,7 +767,7 @@ impl<'a> Parser<'a> {
         let t2 = self.peek(LexGoal::Div)?;
         if t2.is_ident_named("of") {
             self.advance(LexGoal::Div)?;
-            let target = self.to_target_pattern(cover, true)?;
+            let target = self.target_pattern(cover, true)?;
             let object = self.parse_expression()?;
             self.expect_punct(LexGoal::Div, Punct::RParen)?;
             self.loop_depth += 1;
@@ -783,7 +783,7 @@ impl<'a> Parser<'a> {
             });
         }
         if self.eat_kw(LexGoal::Div, Keyword::In)? {
-            let target = self.to_target_pattern(cover, true)?;
+            let target = self.target_pattern(cover, true)?;
             let object = self.parse_expression()?;
             self.expect_punct(LexGoal::Div, Punct::RParen)?;
             self.loop_depth += 1;
@@ -1630,7 +1630,7 @@ impl<'a> Parser<'a> {
 
     /// Convert `e` to a destructuring target pattern (assignments,
     /// `for-in`/`for-of` heads) and forgive cover errors in converted spans.
-    fn to_target_pattern(&mut self, e: Expr, allow_member: bool) -> Result<Pattern, SyntaxError> {
+    fn target_pattern(&mut self, e: Expr, allow_member: bool) -> Result<Pattern, SyntaxError> {
         let mut forgiven = Vec::new();
         let pat = expr_to_pattern_inner(e, allow_member, true, &mut forgiven)?;
         if self.strict {
@@ -2218,6 +2218,15 @@ impl<'a> Parser<'a> {
                     let t2 = self.peek(LexGoal::Div)?;
                     if t2.is_ident_named("meta") {
                         self.advance(LexGoal::Div)?;
+                        // `import.meta` is only allowed in modules
+                        // (ECMA-262, Module goal early error).
+                        if !self.in_module {
+                            return Err(self.error(
+                                SyntaxErrorKind::UnexpectedToken,
+                                t2.span,
+                                "`import.meta` is only allowed in modules",
+                            ));
+                        }
                         return Ok(Expr::ImportMeta {
                             span: t.span.merge(t2.span),
                         });
@@ -3584,10 +3593,10 @@ fn contains_shorthand_default(e: &Expr) -> bool {
                             return true;
                         }
                     }
-                    ObjectProp::Spread { spread } => {
-                        if contains_shorthand_default(&spread.argument) {
-                            return true;
-                        }
+                    ObjectProp::Spread { spread }
+                        if contains_shorthand_default(&spread.argument) =>
+                    {
+                        return true;
                     }
                     _ => {}
                 }

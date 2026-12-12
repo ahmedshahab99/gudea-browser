@@ -204,7 +204,7 @@ fn attr_match(op: AttrOp, value: &str, want: &str, flag: Option<CaseFlag>) -> bo
     match op {
         AttrOp::Equals => v == w,
         AttrOp::Includes => !w.is_empty() && v.split_whitespace().any(|part| part == w),
-        AttrOp::Dash => v == w || v.strip_prefix(w).map_or(false, |r| r.starts_with('-')),
+        AttrOp::Dash => v == w || v.strip_prefix(w).is_some_and(|r| r.starts_with('-')),
         AttrOp::Prefix => !w.is_empty() && v.starts_with(w),
         AttrOp::Suffix => !w.is_empty() && v.ends_with(w),
         AttrOp::Substring => !w.is_empty() && v.contains(w),
@@ -217,7 +217,7 @@ fn attr_match_ci(op: AttrOp, value: &str, want: &str) -> bool {
     match op {
         AttrOp::Equals => v == w,
         AttrOp::Includes => !w.is_empty() && v.split_whitespace().any(|part| part == w),
-        AttrOp::Dash => v == w || v.strip_prefix(&w).map_or(false, |r| r.starts_with('-')),
+        AttrOp::Dash => v == w || v.strip_prefix(&w).is_some_and(|r| r.starts_with('-')),
         AttrOp::Prefix => !w.is_empty() && v.starts_with(&w),
         AttrOp::Suffix => !w.is_empty() && v.ends_with(&w),
         AttrOp::Substring => !w.is_empty() && v.contains(&w),

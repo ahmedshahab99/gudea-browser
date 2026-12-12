@@ -49,15 +49,19 @@
 //!   **Implemented and tested**. All four are non-inherited; unsupported
 //!   keywords are invalid declarations (never faked).
 //! - Flexbox: `flex-direction` (`row`, `row-reverse`, `column`,
-//!   `column-reverse`), `flex-wrap` (`nowrap`, `wrap`), `justify-content`
-//!   (`flex-start`, `center`, `flex-end`, `space-between`, `space-around`),
+//!   `column-reverse`), `flex-wrap` (`nowrap`, `wrap`, `wrap-reverse`),
+//!   `justify-content`
+//!   (`flex-start`, `center`, `flex-end`, `space-between`, `space-around`,
+//!   `space-evenly`), `order` (any `<integer>`, initial `0`),
 //!   `align-items`/`align-self` (`stretch`, `center`, `flex-start`,
 //!   `flex-end`, plus `auto` for `align-self`), `flex-grow`/`flex-shrink`
 //!   (non-negative numbers), `flex-basis` (`auto`, `content`, lengths and
 //!   percentages), `row-gap`/`column-gap` and the `gap` shorthand (1–2
 //!   values) — **Implemented and tested**.
 //! - Grid: `grid-template-columns`/`grid-template-rows` track breadths
-//!   (`px`, `%`, `fr`, `repeat(n, …)`), `grid-column-gap`/`grid-row-gap`
+//!   (`px`, `%`, `fr`, `minmax(<inflexible>, <breadth>)` — an `fr` minimum is
+//!   invalid and bounds must be plain, non-math values — `repeat(n, …)`),
+//!   `grid-column-gap`/`grid-row-gap`
 //!   (aliases of `column-gap`/`row-gap`), and
 //!   `grid-{column,row}-{start,end}` (`auto`, integer line, `span N`) —
 //!   **Implemented and tested** using [`gudea_css::grid`]. Track lists are
@@ -91,7 +95,7 @@
 //! - `position: sticky` (the frozen [`PositionMode`] enum cannot represent
 //!   it) — **Planned**.
 //! - `overflow: clip` — **Planned**.
-//! - Flexbox keywords `wrap-reverse`, `space-evenly`, `baseline`/
+//! - Flexbox keywords `baseline`/
 //!   `first baseline`/`last baseline`, `stretch` for `justify-content`,
 //!   `safe`/`unsafe` and `normal` variants (the frozen enums cannot
 //!   represent them) — **Planned**; such declarations are invalid and fall
@@ -110,7 +114,7 @@
 //!   that still cannot be parsed (e.g. an unresolvable `var()`) is invalid
 //!   and falls through the cascade, as documented there.
 
-use gudea_css::{GridLine, Token, Tokenizer, TrackBreadth, TrackList};
+use gudea_css::{GridLine, Token, Tokenizer, TrackBound, TrackBreadth, TrackList};
 
 use crate::animation::{
     AnimationList, AnimationSpec, CssName, NameList, TimeList, TimingFunction, TimingList,
@@ -193,7 +197,9 @@ pub(crate) enum Property {
     // --- Transition / animation data model (additive, non-inherited) ---
     /// The `transition` shorthand (resolved directly; see module docs).
     Transition,
-    TransitionProperty,
+    /// `transition-property` (named `TransitionProp` so the variant does not
+    /// end with the enum's own name).
+    TransitionProp,
     TransitionDuration,
     TransitionTimingFunction,
     TransitionDelay,
@@ -203,11 +209,15 @@ pub(crate) enum Property {
     AnimationDuration,
     AnimationTimingFunction,
     AnimationDelay,
+    // --- Flexbox item ordering (additive, non-inherited) ---
+    /// `order` (initial `0`). Appended so existing property indices stay
+    /// stable (Wave 19).
+    Order,
 }
 
 impl Property {
     /// Number of longhand properties (for array indexing).
-    pub(crate) const COUNT: usize = 69;
+    pub(crate) const COUNT: usize = 70;
 
     /// Index of this property in cascade candidate arrays.
     pub(crate) fn index(self) -> usize {
@@ -319,6 +329,7 @@ pub(crate) fn target_for(name: &str) -> Option<Target> {
         "flex-grow" => Long(FlexGrow),
         "flex-shrink" => Long(FlexShrink),
         "flex-basis" => Long(FlexBasis),
+        "order" => Long(Order),
         "row-gap" | "grid-row-gap" => Long(RowGap),
         "column-gap" | "grid-column-gap" => Long(ColumnGap),
         "gap" | "grid-gap" => ShGap,
@@ -331,7 +342,7 @@ pub(crate) fn target_for(name: &str) -> Option<Target> {
         // `transition` / `animation` are stored as whole structured lists;
         // longhands feed per-component lists that compute() zips into layers.
         "transition" => Long(Transition),
-        "transition-property" => Long(TransitionProperty),
+        "transition-property" => Long(TransitionProp),
         "transition-duration" => Long(TransitionDuration),
         "transition-timing-function" => Long(TransitionTimingFunction),
         "transition-delay" => Long(TransitionDelay),
@@ -353,6 +364,11 @@ pub(crate) enum GlobalKeyword {
 }
 
 /// A parsed `<length>`-ish specified value for box sizes.
+///
+/// `#[allow(clippy::large_enum_variant)]`: boxing `Math` would drop the
+/// `Copy` fixed-capacity contract these specified-value enums are built on
+/// (see [`crate::math`]); the 388-byte math payload is deliberate.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum SizeSpec {
     Auto,
@@ -365,11 +381,25 @@ pub(crate) enum SizeSpec {
     Math(MathExpr),
 }
 
-/// One grid track breadth prior to basis resolution: a plain breadth or a
-/// math expression to evaluate against the container axis at compute time.
+/// One grid track breadth prior to basis resolution: a plain breadth, a
+/// `minmax(min, max)` with plain bounds, or a math expression to evaluate
+/// against the container axis at compute time.
+///
+/// `#[allow(clippy::large_enum_variant)]`: same `Copy` contract as
+/// [`SizeSpec`]; the math payload is deliberate.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum SpecTrack {
     Breadth(TrackBreadth),
+    /// `minmax(min, max)` with plain (non-math) bounds; kept distinct so a
+    /// list mixing `calc()` breadths and `minmax()` breadths resolves each
+    /// track on its own path (see `compute::resolve_tracks`).
+    MinMax {
+        /// The minimum bound (inflexible: never `Fr` from the parser).
+        min: TrackBound,
+        /// The maximum bound.
+        max: TrackBound,
+    },
     Math(MathExpr),
 }
 
@@ -459,6 +489,11 @@ pub(crate) enum ColorSpec {
 }
 
 /// A parsed specified value of one longhand property.
+///
+/// `#[allow(clippy::large_enum_variant)]`: same `Copy` contract as
+/// [`SizeSpec`]; `SpecTracks` holds a fixed-capacity [`SpecTrackList`] by
+/// design so candidates stay `Copy` end-to-end.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum SpecValue {
     Global(GlobalKeyword),
@@ -491,6 +526,8 @@ pub(crate) enum SpecValue {
     AlignSelf(AlignSelf),
     /// `flex-grow` / `flex-shrink`: a non-negative number.
     Number(f32),
+    /// `order`: any integer (negative allowed).
+    Integer(i32),
     /// `grid-template-columns` / `grid-template-rows`: expanded track list.
     Tracks(TrackList),
     /// Track list whose breadths may contain math expressions.
@@ -909,7 +946,7 @@ fn parse_flex_wrap(toks: &[Token]) -> Option<SpecValue> {
         Some(SpecValue::FlexWrap(match n {
             "nowrap" => FlexWrap::NoWrap,
             "wrap" => FlexWrap::Wrap,
-            // `wrap-reverse` is not modeled — invalid, never faked.
+            "wrap-reverse" => FlexWrap::WrapReverse,
             _ => return None,
         }))
     })
@@ -923,7 +960,7 @@ fn parse_justify_content(toks: &[Token]) -> Option<SpecValue> {
             "flex-end" => JustifyContent::FlexEnd,
             "space-between" => JustifyContent::SpaceBetween,
             "space-around" => JustifyContent::SpaceAround,
-            // `space-evenly` and content-distribution keywords are Planned.
+            "space-evenly" => JustifyContent::SpaceEvenly,
             _ => return None,
         }))
     })
@@ -966,6 +1003,26 @@ fn parse_flex_factor(toks: &[Token]) -> Option<SpecValue> {
     }
 }
 
+/// `order`: a single `<integer>` (negatives allowed; out-of-range values
+/// saturate to `i32` bounds).
+fn parse_order(toks: &[Token]) -> Option<SpecValue> {
+    if toks.len() != 1 {
+        return None;
+    }
+    match &toks[0] {
+        Token::Number { value, integer, .. } if *integer => {
+            let v = *value;
+            if !v.is_finite() {
+                return None;
+            }
+            Some(SpecValue::Integer(
+                v.clamp(i32::MIN as f64, i32::MAX as f64) as i32,
+            ))
+        }
+        _ => None,
+    }
+}
+
 /// `flex-basis`: `auto`, `content` (treated as `auto` — intrinsic sizing is
 /// approximated by layout), or a non-negative `<length>`/`<percentage>`.
 fn parse_flex_basis(toks: &[Token]) -> Option<SpecValue> {
@@ -1003,6 +1060,27 @@ fn parse_tracks(toks: &[Token]) -> Option<SpecValue> {
     }
 }
 
+/// Parses one plain `minmax()` bound from the front of `toks` on the math
+/// path, mirroring `gudea_css::grid`'s bound grammar (single `px`/`%`/`fr`
+/// dimension, percentage, unitless `0`, or `auto`; math functions and nested
+/// `minmax()` are not bounds). Returns the bound and tokens consumed.
+fn parse_track_bound(toks: &[Token]) -> Option<(TrackBound, usize)> {
+    match toks.first()? {
+        Token::Dimension { value, unit, .. } => match unit.to_ascii_lowercase().as_str() {
+            "px" if *value >= 0.0 => Some((TrackBound::Px(*value as f32), 1)),
+            "fr" if *value > 0.0 => Some((TrackBound::Fr(*value as f32), 1)),
+            _ => None,
+        },
+        Token::Percentage { value, .. } if *value >= 0.0 => {
+            Some((TrackBound::Percent(*value as f32), 1))
+        }
+        // Unitless zero is a valid length; `0fr` is explicitly not.
+        Token::Number { value, .. } if *value == 0.0 => Some((TrackBound::Px(0.0), 1)),
+        Token::Ident(name) if name.eq_ignore_ascii_case("auto") => Some((TrackBound::Auto, 1)),
+        _ => None,
+    }
+}
+
 fn parse_one_track(toks: &[Token]) -> Option<(SpecTrack, usize)> {
     match toks.first()? {
         Token::Dimension { value, unit, .. } => match unit.to_ascii_lowercase().as_str() {
@@ -1026,11 +1104,33 @@ fn parse_one_track(toks: &[Token]) -> Option<(SpecTrack, usize)> {
             let (expr, used) = MathExpr::parse_tokens(toks).ok()?;
             Some((SpecTrack::Math(expr), used))
         }
+        // minmax(<inflexible>, <breadth>) with plain bounds, so a list mixing
+        // `calc()` tracks and `minmax()` tracks parses on this path. An `fr`
+        // minimum is invalid (same validation as `gudea-css`); math inside
+        // the bounds is not supported here.
+        Token::Function(name) if name.eq_ignore_ascii_case("minmax") => {
+            let (min, min_used) = parse_track_bound(toks.get(1..)?)?;
+            if matches!(min, TrackBound::Fr(_)) {
+                return None;
+            }
+            let comma_at = 1 + min_used;
+            if !matches!(toks.get(comma_at), Some(Token::Comma)) {
+                return None;
+            }
+            let (max, max_used) = parse_track_bound(toks.get(comma_at + 1..)?)?;
+            let rparen_at = comma_at + 1 + max_used;
+            if !matches!(toks.get(rparen_at), Some(Token::RParen)) {
+                return None;
+            }
+            Some((SpecTrack::MinMax { min, max }, rparen_at + 1))
+        }
         _ => None,
     }
 }
 
-/// Track list with per-breadth math, including `repeat(n, <breadth>)`.
+/// Track list with per-breadth math, including `repeat(n, <breadth>)` where
+/// the repeated breadth may be plain, math, or `minmax()` (via
+/// `parse_one_track`).
 fn parse_spec_tracks(toks: &[Token]) -> Option<SpecValue> {
     if toks.is_empty() {
         return None;
@@ -1088,7 +1188,7 @@ fn parse_grid_line_value(toks: &[Token]) -> Option<SpecValue> {
 /// Splits a token slice on top-level commas. Function parentheses (including
 /// the `(` of a `Function` token) are tracked so commas nested inside
 /// `min()`/`cubic-bezier()` do not split layers.
-fn split_commas<'a>(toks: &'a [Token]) -> Option<Vec<&'a [Token]>> {
+fn split_commas(toks: &[Token]) -> Option<Vec<&[Token]>> {
     let mut out = Vec::new();
     let mut depth = 0i32;
     let mut start = 0usize;
@@ -1357,12 +1457,13 @@ fn parse_value_inner(prop: Property, toks: &[Token]) -> Option<SpecValue> {
         AlignItems => parse_align_items(toks),
         AlignSelf => parse_align_self(toks),
         FlexGrow | FlexShrink => parse_flex_factor(toks),
+        Order => parse_order(toks),
         FlexBasis => parse_flex_basis(toks),
         RowGap | ColumnGap => parse_gap(toks),
         GridTemplateColumns | GridTemplateRows => parse_tracks(toks),
         GridColumnStart | GridColumnEnd | GridRowStart | GridRowEnd => parse_grid_line_value(toks),
         Transition => parse_transition_shorthand(toks),
-        TransitionProperty => parse_name_list(toks),
+        TransitionProp => parse_name_list(toks),
         TransitionDuration => parse_time_list(toks, false),
         TransitionTimingFunction => parse_timing_list(toks),
         TransitionDelay => parse_time_list(toks, true),
@@ -1829,10 +1930,7 @@ fn border_components<'a>(comps: &[&'a str]) -> Option<(&'a str, &'a str)> {
 /// Expands a declaration into the longhand (property, raw value) pairs it
 /// contributes to the cascade. Returns `None` when the shorthand value is
 /// invalid (the declaration then does not participate at all).
-pub(crate) fn expand_shorthand<'a>(
-    target: Target,
-    raw: &'a str,
-) -> Option<Vec<(Property, &'a str)>> {
+pub(crate) fn expand_shorthand(target: Target, raw: &str) -> Option<Vec<(Property, &str)>> {
     use Property::*;
     let comps = split_components(raw)?;
     // A CSS-wide keyword is only valid as the entire shorthand value.
@@ -2005,7 +2103,7 @@ impl Property {
             57 => TableLayout,
             58 => VerticalAlign,
             59 => Transition,
-            60 => TransitionProperty,
+            60 => TransitionProp,
             61 => TransitionDuration,
             62 => TransitionTimingFunction,
             63 => TransitionDelay,
@@ -2014,6 +2112,7 @@ impl Property {
             66 => AnimationDuration,
             67 => AnimationTimingFunction,
             68 => AnimationDelay,
+            69 => Order,
             _ => panic!("property index out of range"),
         }
     }

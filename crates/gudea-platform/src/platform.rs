@@ -84,6 +84,16 @@ pub enum PlatformFamily {
     UnixLike,
 }
 
+impl PlatformFamily {
+    /// Stable lowercase identifier.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Windows => "windows",
+            Self::UnixLike => "unix-like",
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -160,15 +170,5 @@ mod tests {
         assert_eq!(Platform::Linux.family(), PlatformFamily::UnixLike);
         assert_eq!(Platform::MacOS.family(), PlatformFamily::UnixLike);
         assert_eq!(PlatformFamily::UnixLike.as_str(), "unix-like");
-    }
-}
-
-impl PlatformFamily {
-    /// Stable lowercase identifier.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Windows => "windows",
-            Self::UnixLike => "unix-like",
-        }
     }
 }

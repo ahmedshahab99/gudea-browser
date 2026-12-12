@@ -356,13 +356,13 @@ impl Policy {
             | SourceExpression::Nonce(_)
             | SourceExpression::Hash(..) => false,
             SourceExpression::SelfSource => {
-                origin.as_ref().map_or(false, |o| same_origin(document, o))
+                origin.as_ref().is_some_and(|o| same_origin(document, o))
             }
             SourceExpression::Wildcard => origin.is_some(),
-            SourceExpression::Scheme(s) => origin.as_ref().map_or(false, |o| &o.scheme() == s),
+            SourceExpression::Scheme(s) => origin.as_ref().is_some_and(|o| o.scheme() == s),
             SourceExpression::Host(h) => origin
                 .as_ref()
-                .map_or(false, |o| host_source_allows(h, o, document)),
+                .is_some_and(|o| host_source_allows(h, o, document)),
         });
         match matched {
             Some(source) => Decision::Allow {
@@ -579,7 +579,7 @@ fn parse_source(token: &str) -> Result<SourceExpression, SourceParseError> {
             && scheme
                 .chars()
                 .next()
-                .map_or(false, |c| c.is_ascii_alphabetic())
+                .is_some_and(|c| c.is_ascii_alphabetic())
             && scheme
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
@@ -596,7 +596,7 @@ fn parse_host_source(token: &str) -> Result<SourceExpression, SourceParseError> 
         None => (None, token),
     };
     if let Some(s) = scheme.as_deref() {
-        if s.is_empty() || !s.chars().next().map_or(false, |c| c.is_ascii_alphabetic()) {
+        if s.is_empty() || !s.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
             return Err(SourceParseError::Invalid);
         }
     }
@@ -713,7 +713,7 @@ fn source_allows_url(expr: &SourceExpression, resource: &Origin, document: &Orig
         | SourceExpression::Hash(..) => false,
         SourceExpression::SelfSource => same_origin(document, resource),
         SourceExpression::Wildcard => true,
-        SourceExpression::Scheme(scheme) => &resource.scheme() == scheme,
+        SourceExpression::Scheme(scheme) => resource.scheme() == scheme,
         SourceExpression::Host(host) => host_source_allows(host, resource, document),
     }
 }
@@ -733,7 +733,7 @@ fn host_source_allows(host: &HostSource, resource: &Origin, document: &Origin) -
                 _ => None,
             };
             if resource.scheme() != document.scheme()
-                && !upgraded.map_or(false, |s| s == resource.scheme())
+                && !upgraded.is_some_and(|s| s == resource.scheme())
             {
                 return false;
             }

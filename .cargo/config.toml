@@ -1,0 +1,7 @@
+# Keep test scratch files out of %TEMP%: point TEMP/TMP at the git-ignored
+# workspace target/ directory (relative paths resolve from the workspace
+# root). Test binaries under target/ cannot reliably write to %TEMP% on
+# this machine (Access denied), and the project rule is to keep Temp clean.
+[env]
+TEMP = { value = "target", relative = true, force = true }
+TMP = { value = "target", relative = true, force = true }

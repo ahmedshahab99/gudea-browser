@@ -23,8 +23,9 @@ no-default-features = false
 [advisories]
 version = 2
 yanked = "deny"
-# Two *unmaintained* (not vulnerable) advisories arrive transitively from
-# the approved winit/wgpu infrastructure. Both are documented exceptions,
+# Three *unmaintained* (not vulnerable) advisories arrive transitively
+# (winit/wgpu infrastructure and the approved font stack). All are documented
+# exceptions,
 # re-reviewed at every dependency upgrade:
 #   * RUSTSEC-2024-0436 paste — pulled by wgpu-hal's macOS `metal` backend
 #     (compile-only on other platforms; no safe upgrade in wgpu 0.19).

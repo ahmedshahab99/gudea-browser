@@ -3,7 +3,7 @@
 //! outside the documented subset.
 
 use gudea_css::{
-    parse_grid_line, parse_stylesheet, parse_track_list, GridLine, Rule, TrackBreadth,
+    parse_grid_line, parse_stylesheet, parse_track_list, GridLine, Rule, TrackBound, TrackBreadth,
 };
 
 fn assert_fixed_point(css: &str) {
@@ -61,6 +61,9 @@ fn grid_declarations_serialize_verbatim() {
 #[test]
 fn grid_declarations_are_serialization_fixed_points() {
     assert_fixed_point(".g { display: grid; grid-template-columns: repeat(2, 50%) }");
+    // Authored `minmax()` declarations serialize verbatim and fixed-point.
+    assert_fixed_point(".g { display: grid; grid-template-columns: minmax(100px, 1fr) 200px }");
+    assert_fixed_point(".g { grid-template-rows: repeat(2, minmax(0, 1fr)) }");
     assert_fixed_point(".g { display: inline-grid; grid-template-rows: 1fr 2fr 3fr }");
     assert_fixed_point(".g { grid-column-start: -1; grid-column-end: span 3 }");
     assert_fixed_point("@media (min-width: 100px) { .g { grid-row-gap: 5%; grid-column: 2 / 4 } }");
@@ -77,6 +80,18 @@ fn structured_grid_values_match_declaration_text() {
             TrackBreadth::Px(40.0)
         ]
     );
+    let mm = parse_track_list("minmax(100px, 1fr) 200px").expect("valid minmax list");
+    assert_eq!(
+        mm.as_slice(),
+        &[
+            TrackBreadth::MinMax {
+                min: TrackBound::Px(100.0),
+                max: TrackBound::Fr(1.0),
+            },
+            TrackBreadth::Px(200.0),
+        ]
+    );
+    assert_eq!(parse_track_list("minmax(1fr, 2fr)"), None); // `fr` minimum invalid
     assert_eq!(parse_grid_line("span 2"), Some(GridLine::Span(2)));
     assert_eq!(parse_grid_line("-1"), Some(GridLine::Line(-1)));
 }
@@ -84,7 +99,6 @@ fn structured_grid_values_match_declaration_text() {
 #[test]
 fn unsupported_grid_values_are_not_structured() {
     assert_eq!(parse_track_list("auto-fit"), None);
-    assert_eq!(parse_track_list("minmax(10px, 1fr)"), None);
     assert_eq!(parse_grid_line("foo"), None);
     // ...but their declaration text still round-trips (never faked).
     assert_fixed_point(".g { grid-template-columns: repeat(auto-fit, 10px) }");

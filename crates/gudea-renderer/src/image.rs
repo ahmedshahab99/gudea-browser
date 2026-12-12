@@ -192,7 +192,7 @@ pub fn encode_ppm(canvas: &Canvas) -> Vec<u8> {
         canvas.height()
     )
     .unwrap();
-    for px in canvas.pixels().chunks_exact(4) {
+    for px in canvas.pixels().as_chunks::<4>().0 {
         out.push(px[0]);
         out.push(px[1]);
         out.push(px[2]);

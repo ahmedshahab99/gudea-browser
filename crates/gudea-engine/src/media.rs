@@ -164,10 +164,10 @@ pub fn matches_feature(feature: &MediaFeature, vp: Viewport) -> bool {
     };
     let name = feature.name.to_ascii_lowercase();
     match name.as_str() {
-        "min-width" => px(value).map_or(false, |n| vp.width >= n),
-        "max-width" => px(value).map_or(false, |n| vp.width <= n),
-        "min-height" => px(value).map_or(false, |n| vp.height >= n),
-        "max-height" => px(value).map_or(false, |n| vp.height <= n),
+        "min-width" => px(value).is_some_and(|n| vp.width >= n),
+        "max-width" => px(value).is_some_and(|n| vp.width <= n),
+        "min-height" => px(value).is_some_and(|n| vp.height >= n),
+        "max-height" => px(value).is_some_and(|n| vp.height <= n),
         "orientation" => match value {
             MediaValue::Ident(ident) if ident.eq_ignore_ascii_case("portrait") => {
                 vp.height >= vp.width
@@ -177,8 +177,8 @@ pub fn matches_feature(feature: &MediaFeature, vp: Viewport) -> bool {
             }
             _ => false,
         },
-        "min-resolution" => resolution(value).map_or(false, |r| vp.device_pixel_ratio >= r),
-        "max-resolution" => resolution(value).map_or(false, |r| vp.device_pixel_ratio <= r),
+        "min-resolution" => resolution(value).is_some_and(|r| vp.device_pixel_ratio >= r),
+        "max-resolution" => resolution(value).is_some_and(|r| vp.device_pixel_ratio <= r),
         // Any other feature (including boolean ones) is unsupported.
         _ => false,
     }

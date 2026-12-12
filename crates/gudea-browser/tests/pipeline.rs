@@ -122,7 +122,9 @@ fn render_sample_html_to_ppm_has_non_white_pixels() {
     // Simplest real check that content was painted: at least one pixel
     // differs from the opaque white background.
     let non_white = pixels
-        .chunks_exact(3)
+        .as_chunks::<3>()
+        .0
+        .iter()
         .filter(|px| px[0] != 255 || px[1] != 255 || px[2] != 255)
         .count();
     assert!(

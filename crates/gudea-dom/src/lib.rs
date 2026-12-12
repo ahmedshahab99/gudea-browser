@@ -27,6 +27,8 @@
 //! existing code that reads only the tag name and attributes is unaffected.
 //! Foreign elements with no children serialize with a self-closing solidus.
 
+#![forbid(unsafe_code)]
+
 mod collections;
 mod document;
 mod element;

@@ -146,8 +146,9 @@
 //!   itself still uses the element immediately below the formatting element
 //!   as its common ancestor.
 //! * Table sub-elements placed by the table-family modes follow the standard
-//!   implied `tbody`/`tr` rules; template and frameset are still outside this
-//!   builder's subset.
+//!   implied `tbody`/`tr` rules; frameset is still outside this builder's
+//!   subset (template is implemented, with its contents in a separate
+//!   document fragment).
 //! * Foreign content is a documented subset (see below), not the full
 //!   insertion-mode machinery: there are no SVG `script`/`style` elements, no
 //!   full MathML token/operator dictionary, and no CSS or
@@ -286,14 +287,25 @@
 //!   namespace rather than being faked.
 //! * **Full foster-parenting coverage** — **Partially implemented**. Text,
 //!   comments (at the current node, as specified) and misplaced start/end tags
-//!   are handled by the table-family modes; the template-specific foster
-//!   target and the fragment-only "insert into the element below the table"
-//!   fallback are out of scope.
+//!   are handled by the table-family modes; the template foster target (a
+//!   template opened below the innermost table receives the node) is
+//!   implemented, while the fragment-only "insert into the element below the
+//!   table" fallback is out of scope.
 //! * **Frameset** — **Planned**. `<frameset>`/`<frame>` are ordinary
 //!   elements; the frameset insertion modes are not implemented.
-//! * **Template element** — **Planned**. `<template>` is an ordinary element;
-//!   template contents are not placed in a separate document fragment and the
-//!   template insertion mode is not implemented.
+//! * **Template element** — **Implemented but not fully tested** (documented
+//!   subset, Wave 18). A `<template>` start tag inserts the element, pushes
+//!   the "in template" insertion mode and an active-formatting marker; its
+//!   children are placed in a separate template contents document fragment
+//!   (the `HTMLTemplateElement.content` equivalent, stored by `gudea-dom` on
+//!   the template node and serialized as the element's content).
+//!   `</template>` pops through the template, clears formatting to its marker
+//!   and restores the table-mode stack; EOF inside a template closes it with
+//!   a parse error. Table-family start tags inside a template switch its
+//!   insertion mode exactly as the standard describes, and foster parenting
+//!   prefers a template opened below the innermost table. Foreign
+//!   (SVG/MathML) `template` elements are ordinary foreign elements with no
+//!   template contents.
 //! * **`form="id"` association** — **Planned**. The form element pointer and
 //!   nested-form handling are implemented; the `form` attribute override is
 //!   not. Controls associate with their nearest ancestor `form`.
@@ -303,12 +315,13 @@
 //!   without creating implied `html`/`head`/`body` elements: a hidden
 //!   scaffold stack seeds the context's insertion mode(s) (for example
 //!   "in table" for a `table` context, so a bare `<tr>` implies a `tbody`;
-//!   RCDATA for `title`/`textarea`; RAWTEXT for `script`/`style`; "in
-//!   select" for `select`) and is spliced out of the finished tree. Because
-//!   `gudea-dom` has no DocumentFragment type, the returned `Document`'s
-//!   document node is the detached fragment container: its children are the
-//!   fragment's top-level nodes. Unsupported contexts (including
-//!   `template`, which stays out of scope) fall back to the generic in-body
+//!   RCDATA for `title`/`;extarea`; RAWTEXT for `script`/`style`; "in
+//!   select" for `select`, "in template" for `template`) and is spliced out
+//!   of the finished tree. The returned `Document`'s document node is the
+//!   detached fragment container: its children are the fragment's top-level
+//!   nodes (`gudea-dom` has a `DocumentFragment` node type, used for template
+//!   contents, but fragment parsing keeps returning a whole `Document` for
+//!   the container). Unsupported contexts fall back to the generic in-body
 //!   context. `html`/`head`/`body` start tags and doctypes inside a fragment
 //!   are ignored with a parse error. One representation limit: a top-level
 //!   text node produced by a RAWTEXT context has no raw-text parent in the
@@ -403,14 +416,15 @@ pub fn parse_traced(html: &str) -> ParseTrace {
 /// The context element for fragment parsing: the element whose children the
 /// fragment source is parsed as if it were the content of.
 ///
-/// Only the contexts listed here are modelled. [`FragmentContext::from_tag_name`]
-/// maps any other tag name (including `template`, which is out of scope) to
+/// Only the contexts listedto [`FragmentContext::Generic`]; see the variant
+///, which is out of scope) to
 /// [`FragmentContext::Generic`]; see the variant docs for the exact rules.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum FragmentContext {
     /// Generic in-body context: content parsed as if inside a `div`/`body`
     /// (or any other ordinary element). This is also the documented fallback
     /// for every unsupported context element name.
+    #[default]
     Generic,
     /// Context element `table` ("in table" insertion mode). A bare `<tr>` or
     /// cell in the fragment gets an implied `tbody` (and row), exactly as in
@@ -442,12 +456,12 @@ pub enum FragmentContext {
     Script,
     /// Context element `style` (RAWTEXT), like [`FragmentContext::Script`].
     Style,
-}
-
-impl Default for FragmentContext {
-    fn default() -> Self {
-        FragmentContext::Generic
-    }
+    /// Context element `template`: content is parsed as template contents
+    /// with the "in template" insertion mode, as if it were the children of a
+    /// `<template>` element. Template content fragments are returned as
+    /// ordinary fragment children (the returned document's node is the
+    /// fragment container).
+    Template,
 }
 
 impl FragmentContext {
@@ -455,8 +469,8 @@ impl FragmentContext {
     ///
     /// The name is ASCII-lowercased and trimmed. Recognised names are
     /// `table`, `tbody`/`thead`/`tfoot`, `tr`, `td`/`th`, `select`, `title`,
-    /// `textarea`, `script` and `style`. Every other name — including
-    /// `html`, `head`, `body`, `template`, unknown names and the empty
+    /// `textarea`, `script`, `style` and `template`. Every other name —
+    /// including `html`, `head`, `body`, unknown names and the empty
     /// string — falls back to [`FragmentContext::Generic`].
     pub fn from_tag_name(name: &str) -> Self {
         match name.trim().to_ascii_lowercase().as_str() {
@@ -469,6 +483,7 @@ impl FragmentContext {
             "textarea" => FragmentContext::Textarea,
             "script" => FragmentContext::Script,
             "style" => FragmentContext::Style,
+            "template" => FragmentContext::Template,
             _ => FragmentContext::Generic,
         }
     }
@@ -489,18 +504,18 @@ impl FragmentContext {
             FragmentContext::Textarea => "textarea",
             FragmentContext::Script => "script",
             FragmentContext::Style => "style",
+            FragmentContext::Template => "template",
         }
     }
 }
 
 /// The result of parsing an HTML fragment.
 ///
-/// `gudea-dom` has no DocumentFragment node type, so the fragment is
-/// represented by the returned [`Document`] itself: the document node is a
-/// detached container whose children are the fragment's top-level nodes, in
-/// order, with no implied `html`/`head`/`body` wrappers and no context
-/// element. `root` is always `document.root()`; serializing it with
-/// [`Document::serialize`] yields the fragment serialization (the
+/// The fragment is represented by the returned [`Document`] itself: the
+/// document node is a detached container whose children are the fragment's
+/// top-level nodes, in order, with no implied `html`/`head`/`body` wrappers
+/// and no context element. `root` is always `document.root()`; serializing it
+/// with [`Document::serialize`] yields the fragment serialization (the
 /// `innerHTML` equivalent). Node ids are only meaningful in this document's
 /// arena.
 pub struct FragmentParseResult {
@@ -707,19 +722,36 @@ fn reconstructs_on_start(name: &str) -> bool {
 /// The WHATWG table-family insertion modes.
 ///
 /// The modes form a stack because a table can be nested inside a cell of an
-/// outer table. Each `<table>` pushes `InTable`; a table section pushes
-/// `InTableBody`, a row pushes `InRow`, and a cell pushes `InCell`. Closing the
-/// corresponding element pops back to the enclosing mode. `InTableText` is a
-/// transient state used while character tokens in `InTable` are collected.
+/// outer table. Each `<table>` pushes `Table`; a table section pushes
+/// `TableBody`, a row pushes `Row`, and a cell pushes `Cell`. Closing the
+/// corresponding element pops back to the enclosing mode. `TableText` is a
+/// transient state used while character tokens in `Table` are collected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TableMode {
-    InTable,
-    InTableText,
-    InCaption,
-    InColumnGroup,
-    InTableBody,
-    InRow,
-    InCell,
+    Table,
+    TableText,
+    Caption,
+    ColumnGroup,
+    TableBody,
+    Row,
+    Cell,
+    /// The WHATWG "in template" insertion mode. Pushed onto the separate
+    /// template-mode stack by a `<template>` start tag.
+    Template,
+}
+
+/// One entry of the WHATWG "stack of template insertion modes".
+///
+/// The standard stores the current template insertion mode; this builder
+/// instead keeps the real insertion mode on the table-family stack (pushing
+/// [`TableMode::Template`] when a template opens and the appropriate table
+/// mode when the template contents open one), so an entry only needs to
+/// remember how deep the table-mode stack was when the template opened.
+/// `</template>` then restores exactly the modes from before the template.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TemplateEntry {
+    /// `self.table_modes.len()` when the template was opened.
+    table_depth: usize,
 }
 
 /// Elements that end a table-context when a structural token is reprocessed.
@@ -1192,6 +1224,11 @@ struct TreeBuilder {
     /// Scaffold elements created to seed a fragment parse's insertion mode,
     /// in stack order (shallowest first). Empty for document parses.
     scaffolds: Vec<NodeId>,
+    /// The WHATWG "stack of template insertion modes". A `<template>` start
+    /// tag pushes [`TableMode::Template`]; `</template>` pops to the mode
+    /// below, and EOF pops remaining template modes with a parse error. Its
+    /// depth also marks the "template" entries in the active formatting list.
+    template_modes: Vec<TemplateEntry>,
 }
 
 impl TreeBuilder {
@@ -1214,6 +1251,7 @@ impl TreeBuilder {
             textarea_leading_lf: false,
             fragment: false,
             scaffolds: Vec::new(),
+            template_modes: Vec::new(),
         }
     }
 
@@ -1248,6 +1286,7 @@ impl TreeBuilder {
             FragmentContext::Textarea => &["textarea"],
             FragmentContext::Script => &["script"],
             FragmentContext::Style => &["style"],
+            FragmentContext::Template => &["template"],
         };
         for &tag in chain {
             let token = Token::StartTag {
@@ -1274,6 +1313,18 @@ impl TreeBuilder {
     fn finish_fragment(mut self) -> FragmentParseResult {
         let root = self.document.root();
         while let Some(scaffold) = self.scaffolds.pop() {
+            // A template scaffold's children live in its template contents
+            // fragment (detached, not linked into the tree): promote those
+            // children to the scaffold's parent before splicing it out.
+            if let Some(contents) = self.document.template_contents_of(scaffold) {
+                let children = self.document.children(contents).to_vec();
+                let parent = self.document.parent(scaffold).unwrap_or(root);
+                for child in children {
+                    if let Err(e) = self.document.insert_before(parent, child, Some(scaffold)) {
+                        self.error(format!("fragment scaffold splice failed: {e}"));
+                    }
+                }
+            }
             match self.document.parent(scaffold) {
                 Some(parent) => {
                     let children = self.document.children(scaffold).to_vec();
@@ -1333,7 +1384,7 @@ impl TreeBuilder {
                     && self
                         .document
                         .attribute(id, "encoding")
-                        .map_or(false, |value| {
+                        .is_some_and(|value| {
                             value.eq_ignore_ascii_case("text/html")
                                 || value.eq_ignore_ascii_case("application/xhtml+xml")
                         })
@@ -1347,7 +1398,7 @@ impl TreeBuilder {
     /// current node instead of going through the HTML formatting rules.
     fn is_mathml_text_integration_point(&self, id: NodeId) -> bool {
         self.document.namespace(id) == Namespace::MathMl
-            && self.document.tag_name(id).map_or(false, |tag| {
+            && self.document.tag_name(id).is_some_and(|tag| {
                 MATHML_TEXT_INTEGRATION_ELEMENTS
                     .iter()
                     .any(|name| tag.eq_ignore_ascii_case(name))
@@ -1453,7 +1504,7 @@ impl TreeBuilder {
                 && self
                     .document
                     .tag_name(id)
-                    .map_or(false, |tag| tag.eq_ignore_ascii_case(name))
+                    .is_some_and(|tag| tag.eq_ignore_ascii_case(name))
         }) {
             self.open.truncate(pos);
         } else {
@@ -1486,7 +1537,15 @@ impl TreeBuilder {
             Token::EndTag { name } => self.handle_end_tag(name, tokenizer),
             Token::Comment(data) => self.insert_comment(data),
             Token::Character(text) => self.insert_text(text),
-            Token::EndOfFile => {}
+            Token::EndOfFile => {
+                // WHATWG "in template" EOF rule: with a template still open,
+                // close it with a parse error and reprocess EOF (the loop
+                // ends when no template remains).
+                while self.in_template_scope() {
+                    self.error("EOF inside <template>: template closed (parse error)");
+                    self.close_template();
+                }
+            }
         }
     }
 
@@ -1565,6 +1624,14 @@ impl TreeBuilder {
                 "self-closing syntax on non-void element <{name}/> treated as a plain start tag"
             ));
         }
+        // A `<template>` start tag is handled by the "in head"/"in body"
+        // template rule in every HTML insertion mode (including "in select"
+        // and the table modes). Foreign content is dispatched above, so a
+        // `<template>` inside SVG/MathML stays an ordinary foreign element.
+        if name == "template" {
+            self.handle_template_start(attributes, tokenizer);
+            return;
+        }
         // The "in select" insertion mode has its own start-tag rules. In
         // particular every tag that is not option/optgroup/select is ignored
         // with a parse error, so formatting elements never open inside a
@@ -1576,7 +1643,7 @@ impl TreeBuilder {
         // Table-family insertion modes dispatch here. They return `true` when
         // the token was fully handled, `false` when it should fall through to
         // the legacy "in body" rules (used by "in caption"/"in cell" for
-        // ordinary flow content).
+        // ordinary flow content, and by "in template" to reprocess in body).
         if let Some(mode) = self.table_mode() {
             if self.handle_start_in_table_mode(mode, &name, attributes, tokenizer) {
                 return;
@@ -1625,6 +1692,85 @@ impl TreeBuilder {
         }
     }
 
+    /// The WHATWG "in head" template start-tag rule: insert the `template`
+    /// element, push the "in template" insertion mode and an
+    /// active-formatting marker, and route subsequent content into the
+    /// template contents.
+    ///
+    /// The element is inserted at the current node (into an enclosing
+    /// template's contents when nested). In a document with no body yet and
+    /// no open template it attaches to `head`, as the "in head" rules do.
+    fn handle_template_start(&mut self, attributes: &[Attribute], tokenizer: &mut Tokenizer) {
+        let parent =
+            if !self.fragment && self.body.is_none() && self.last_template_on_stack().is_none() {
+                self.ensure_html();
+                self.ensure_head()
+            } else {
+                self.current_node()
+            };
+        // In the table modes the "in head" template rule still uses the
+        // appropriate-place algorithm, which foster-parents when the
+        // insertion location is inside a table: the template element becomes
+        // a sibling *before* the table while staying on the open stack.
+        let foster = self.table_mode().is_some()
+            && matches!(
+                self.current_tag(),
+                Some("table" | "tbody" | "tfoot" | "thead" | "tr")
+            );
+        self.foster_parenting = foster;
+        let el = self.insert_element(parent, "template", attributes, tokenizer);
+        self.foster_parenting = false;
+        self.open_template(el);
+    }
+
+    /// The WHATWG "in template" start-tag rules. Returns `true` when the
+    /// token was consumed; `false` means "switch to in body and reprocess".
+    fn handle_in_template(
+        &mut self,
+        name: &str,
+        attributes: &[Attribute],
+        self_closing: bool,
+        tokenizer: &mut Tokenizer,
+    ) -> bool {
+        match name {
+            // "Process the token using the rules for the in head insertion
+            // mode": insert at the current node (the template contents, via
+            // the insertion-parent adjustment), with special-text handling
+            // for script/style/title. The body is never forced open here.
+            "base" | "basefont" | "bgsound" | "link" | "meta" | "noframes" | "script" | "style"
+            | "title" => {
+                let parent = self.current_node();
+                self.insert_element(parent, name, attributes, tokenizer);
+                true
+            }
+            "caption" | "colgroup" | "tbody" | "tfoot" | "thead" => {
+                self.set_template_mode(TableMode::Table);
+                self.handle_start_tag(name, attributes, self_closing, tokenizer);
+                true
+            }
+            "col" => {
+                self.set_template_mode(TableMode::ColumnGroup);
+                self.handle_start_tag(name, attributes, self_closing, tokenizer);
+                true
+            }
+            "tr" => {
+                self.set_template_mode(TableMode::TableBody);
+                self.handle_start_tag(name, attributes, self_closing, tokenizer);
+                true
+            }
+            "td" | "th" => {
+                self.set_template_mode(TableMode::Row);
+                self.handle_start_tag(name, attributes, self_closing, tokenizer);
+                true
+            }
+            _ => {
+                // Any other start tag: switch to "in body" and reprocess.
+                self.set_template_mode_to_body();
+                false
+            }
+        }
+    }
+
     /// The legacy "in body" start-tag insertion. Extracted so the table modes
     /// can reuse it with foster parenting enabled, and so "in caption"/"in
     /// cell" flow content follows exactly the same rules as outside tables.
@@ -1637,11 +1783,7 @@ impl TreeBuilder {
         // A nested `<form>` start tag is a parse error and is ignored while a
         // form is still on the open-element stack. The form element pointer
         // also guards against a form popped by some other insertion rule.
-        if name == "form"
-            && self
-                .form_element
-                .map_or(false, |id| self.open.contains(&id))
-        {
+        if name == "form" && self.form_element.is_some_and(|id| self.open.contains(&id)) {
             self.error("nested <form> start tag ignored (parse error)");
             return;
         }
@@ -1702,7 +1844,7 @@ impl TreeBuilder {
         }
         // Enter the table-family insertion modes as soon as a table opens.
         if name == "table" {
-            self.push_table_mode(TableMode::InTable);
+            self.push_table_mode(TableMode::Table);
         }
     }
 
@@ -1769,6 +1911,8 @@ impl TreeBuilder {
     /// End-tag rules for the "in select" insertion mode.
     fn handle_end_in_select(&mut self, name: &str) {
         match name {
+            // The template rules apply in every mode, including select.
+            "template" => self.close_template(),
             "option" => {
                 if self.current_tag() == Some("option") {
                     self.open.pop();
@@ -1904,6 +2048,14 @@ impl TreeBuilder {
 
     fn handle_end_tag(&mut self, raw_name: &str, tokenizer: &mut Tokenizer) {
         let name = raw_name.to_ascii_lowercase();
+        // A `</template>` end tag is handled by the "in head"/"in body"
+        // template rule in any insertion mode: pop through the template,
+        // clear formatting to its marker, restore the table-mode stack and
+        // pop the template insertion mode.
+        if name == "template" {
+            self.close_template();
+            return;
+        }
         // Foreign end tags (including </svg> / </math>) close the nearest
         // matching foreign element. HTML integration points are excluded by
         // foreign_content_namespace(), so their end tags use the HTML rules.
@@ -1919,7 +2071,7 @@ impl TreeBuilder {
             return;
         }
         // Table-family end-tag rules take precedence over the legacy stack
-        // rule. `InCell`/`InCaption` return `false` for ordinary end tags so
+        // rule. `Cell`/`Caption` return `false` for ordinary end tags so
         // they fall through to the normal in-body/adoption-agency handling.
         if let Some(mode) = self.table_mode() {
             if self.handle_end_in_table_mode(mode, &name, tokenizer) {
@@ -2021,7 +2173,7 @@ impl TreeBuilder {
                 if let Some(pos) = self.open.iter().rposition(|&id| {
                     self.document
                         .tag_name(id)
-                        .map_or(false, |t| t.eq_ignore_ascii_case(&name))
+                        .is_some_and(|t| t.eq_ignore_ascii_case(&name))
                 }) {
                     self.open.truncate(pos);
                     if matches!(
@@ -2055,7 +2207,7 @@ impl TreeBuilder {
         // Table-family modes shape character data before the generic in-body
         // rules get to see it.
         match self.table_mode() {
-            Some(TableMode::InTable)
+            Some(TableMode::Table)
                 if matches!(
                     self.current_tag(),
                     Some("table" | "tbody" | "tfoot" | "thead" | "tr")
@@ -2063,21 +2215,21 @@ impl TreeBuilder {
             {
                 // Enter the transient "in table text" state; the buffered run
                 // is flushed by the next non-character token (or at EOF).
-                self.set_table_mode(TableMode::InTableText);
+                self.set_table_mode(TableMode::TableText);
                 self.pending_table_text.push_str(text);
                 return;
             }
-            Some(TableMode::InTable) => {
+            Some(TableMode::Table) => {
                 // The current node was foster-parented out of the table (e.g.
                 // a `<b>`); text inside it follows the ordinary in-body rules.
                 self.insert_text_in_body(text);
                 return;
             }
-            Some(TableMode::InTableText) => {
+            Some(TableMode::TableText) => {
                 self.pending_table_text.push_str(text);
                 return;
             }
-            Some(TableMode::InColumnGroup) => {
+            Some(TableMode::ColumnGroup) => {
                 if text.chars().all(is_html_whitespace) {
                     let parent = self.current_node();
                     self.append_text(parent, text);
@@ -2089,7 +2241,7 @@ impl TreeBuilder {
                 }
                 return;
             }
-            Some(TableMode::InTableBody) | Some(TableMode::InRow) => {
+            Some(TableMode::TableBody) | Some(TableMode::Row) => {
                 if text.chars().all(is_html_whitespace) {
                     let parent = self.current_node();
                     self.append_text(parent, text);
@@ -2100,7 +2252,8 @@ impl TreeBuilder {
                 }
                 return;
             }
-            Some(TableMode::InCaption) | Some(TableMode::InCell) | None => {}
+            Some(TableMode::Caption) | Some(TableMode::Cell) | Some(TableMode::Template) | None => {
+            }
         }
         self.insert_text_in_body(text);
     }
@@ -2201,8 +2354,8 @@ impl TreeBuilder {
     /// mode. Whitespace-only runs stay in the table; anything else is moved
     /// before the table (foster parenting).
     fn flush_table_text(&mut self) {
-        if self.table_mode() == Some(TableMode::InTableText) {
-            self.set_table_mode(TableMode::InTable);
+        if self.table_mode() == Some(TableMode::TableText) {
+            self.set_table_mode(TableMode::Table);
         }
         let text = std::mem::take(&mut self.pending_table_text);
         if text.is_empty() {
@@ -2228,9 +2381,14 @@ impl TreeBuilder {
     }
 
     /// The "appropriate place for inserting a node" with foster parenting
-    /// enabled: before the innermost table in its parent, or (when the table
-    /// has no parent) inside the element just below it on the open stack.
+    /// enabled: the template contents of the innermost open `template` when it
+    /// was opened after the last table, otherwise before the innermost table
+    /// in its parent, or (when the table has no parent) inside the element
+    /// just below it on the open stack.
     fn foster_target(&self) -> Option<(NodeId, Option<NodeId>)> {
+        if let Some(template) = self.innermost_template_after_last_table() {
+            return Some((template, None));
+        }
         let table_pos = self
             .open
             .iter()
@@ -2258,13 +2416,19 @@ impl TreeBuilder {
     }
 
     /// Pops everything above the nearest table/row/section context.
+    ///
+    /// An open `template` is a boundary as in the standard, but it is left on
+    /// the stack (the standard's own algorithm pops it; this builder keeps it
+    /// open so the template contents stay the insertion target).
     fn clear_back_to_table_context(&mut self) {
         loop {
             let stop = self
                 .open
                 .last()
                 .and_then(|&id| self.document.tag_name(id))
-                .map_or(true, |t| TABLE_CONTEXT_ELEMENTS.contains(&t) || t == "html");
+                .is_none_or(|t| {
+                    TABLE_CONTEXT_ELEMENTS.contains(&t) || t == "html" || t == "template"
+                });
             if stop {
                 break;
             }
@@ -2278,8 +2442,11 @@ impl TreeBuilder {
                 .open
                 .last()
                 .and_then(|&id| self.document.tag_name(id))
-                .map_or(true, |t| {
-                    matches!(t, "tbody" | "thead" | "tfoot" | "table" | "html")
+                .is_none_or(|t| {
+                    matches!(
+                        t,
+                        "tbody" | "thead" | "tfoot" | "table" | "html" | "template"
+                    )
                 });
             if stop {
                 break;
@@ -2294,7 +2461,7 @@ impl TreeBuilder {
                 .open
                 .last()
                 .and_then(|&id| self.document.tag_name(id))
-                .map_or(true, |t| matches!(t, "tr" | "table" | "html"));
+                .is_none_or(|t| matches!(t, "tr" | "table" | "html" | "template"));
             if stop {
                 break;
             }
@@ -2304,7 +2471,12 @@ impl TreeBuilder {
 
     fn close_colgroup(&mut self) {
         while let Some(&id) = self.open.last() {
-            let is_colgroup = self.document.tag_name(id) == Some("colgroup");
+            let tag = self.document.tag_name(id);
+            if tag == Some("template") {
+                // Never pop an open template while closing a colgroup.
+                break;
+            }
+            let is_colgroup = tag == Some("colgroup");
             self.open.pop();
             if is_colgroup {
                 break;
@@ -2363,13 +2535,13 @@ impl TreeBuilder {
     fn insert_implied_tbody(&mut self, tokenizer: &mut Tokenizer) {
         self.clear_back_to_table_context();
         self.insert_table_element("tbody", &[], tokenizer);
-        self.push_table_mode(TableMode::InTableBody);
+        self.push_table_mode(TableMode::TableBody);
     }
 
     fn insert_implied_tr(&mut self, tokenizer: &mut Tokenizer) {
         self.clear_back_to_table_body_context();
         self.insert_table_element("tr", &[], tokenizer);
-        self.push_table_mode(TableMode::InRow);
+        self.push_table_mode(TableMode::Row);
     }
 
     fn process_start_with_foster(
@@ -2404,29 +2576,30 @@ impl TreeBuilder {
         tokenizer: &mut Tokenizer,
     ) -> bool {
         match mode {
-            TableMode::InTable => match name {
+            TableMode::Template => self.handle_in_template(name, attributes, false, tokenizer),
+            TableMode::Table => match name {
                 "caption" => {
                     self.clear_back_to_table_context();
                     self.insert_table_element(name, attributes, tokenizer);
-                    self.push_table_mode(TableMode::InCaption);
+                    self.push_table_mode(TableMode::Caption);
                     true
                 }
                 "colgroup" => {
                     self.clear_back_to_table_context();
                     self.insert_table_element(name, attributes, tokenizer);
-                    self.push_table_mode(TableMode::InColumnGroup);
+                    self.push_table_mode(TableMode::ColumnGroup);
                     true
                 }
                 "tbody" | "tfoot" | "thead" => {
                     self.clear_back_to_table_context();
                     self.insert_table_element(name, attributes, tokenizer);
-                    self.push_table_mode(TableMode::InTableBody);
+                    self.push_table_mode(TableMode::TableBody);
                     true
                 }
                 "tr" | "td" | "th" => {
                     self.insert_implied_tbody(tokenizer);
                     self.handle_start_in_table_mode(
-                        TableMode::InTableBody,
+                        TableMode::TableBody,
                         name,
                         attributes,
                         tokenizer,
@@ -2446,7 +2619,7 @@ impl TreeBuilder {
                     }
                     while let Some(m) = self.table_mode() {
                         self.pop_table_mode();
-                        if m == TableMode::InTable {
+                        if m == TableMode::Table {
                             break;
                         }
                     }
@@ -2466,12 +2639,12 @@ impl TreeBuilder {
                     true
                 }
             },
-            TableMode::InTableText => {
+            TableMode::TableText => {
                 // Non-character tokens flush the pending text before reaching
                 // this dispatch; treat anything else as "in table".
-                self.handle_start_in_table_mode(TableMode::InTable, name, attributes, tokenizer)
+                self.handle_start_in_table_mode(TableMode::Table, name, attributes, tokenizer)
             }
-            TableMode::InCaption => {
+            TableMode::Caption => {
                 if matches!(
                     name,
                     "caption"
@@ -2491,7 +2664,7 @@ impl TreeBuilder {
                     false
                 }
             }
-            TableMode::InColumnGroup => {
+            TableMode::ColumnGroup => {
                 if name == "col" {
                     let parent = self.current_node();
                     self.insert_element(parent, name, attributes, tokenizer);
@@ -2502,16 +2675,16 @@ impl TreeBuilder {
                     true
                 }
             }
-            TableMode::InTableBody => match name {
+            TableMode::TableBody => match name {
                 "tr" => {
                     self.clear_back_to_table_body_context();
                     self.insert_table_element(name, attributes, tokenizer);
-                    self.push_table_mode(TableMode::InRow);
+                    self.push_table_mode(TableMode::Row);
                     true
                 }
                 "td" | "th" => {
                     self.insert_implied_tr(tokenizer);
-                    self.handle_start_in_table_mode(TableMode::InRow, name, attributes, tokenizer);
+                    self.handle_start_in_table_mode(TableMode::Row, name, attributes, tokenizer);
                     true
                 }
                 "tbody" | "tfoot" | "thead" => {
@@ -2538,15 +2711,13 @@ impl TreeBuilder {
                     self.handle_start_tag(name, attributes, false, tokenizer);
                     true
                 }
-                _ => {
-                    self.handle_start_in_table_mode(TableMode::InTable, name, attributes, tokenizer)
-                }
+                _ => self.handle_start_in_table_mode(TableMode::Table, name, attributes, tokenizer),
             },
-            TableMode::InRow => match name {
+            TableMode::Row => match name {
                 "td" | "th" => {
                     self.clear_back_to_row_context();
                     self.insert_table_element(name, attributes, tokenizer);
-                    self.push_table_mode(TableMode::InCell);
+                    self.push_table_mode(TableMode::Cell);
                     true
                 }
                 "caption" | "col" | "colgroup" | "tbody" | "tfoot" | "thead" | "tr" => {
@@ -2558,11 +2729,9 @@ impl TreeBuilder {
                     }
                     true
                 }
-                _ => {
-                    self.handle_start_in_table_mode(TableMode::InTable, name, attributes, tokenizer)
-                }
+                _ => self.handle_start_in_table_mode(TableMode::Table, name, attributes, tokenizer),
             },
-            TableMode::InCell => {
+            TableMode::Cell => {
                 if matches!(
                     name,
                     "caption"
@@ -2595,7 +2764,19 @@ impl TreeBuilder {
         tokenizer: &mut Tokenizer,
     ) -> bool {
         match mode {
-            TableMode::InTable | TableMode::InTableText => match name {
+            TableMode::Template => match name {
+                // </template> is handled before this dispatch (it works in
+                // every insertion mode), so reaching it here means the tag
+                // was consumed already; keep the arm total.
+                "template" => true,
+                _ => {
+                    // Any other end tag: switch the template contents to
+                    // "in body" and reprocess the token there.
+                    self.set_template_mode_to_body();
+                    false
+                }
+            },
+            TableMode::Table | TableMode::TableText => match name {
                 "table" => {
                     if self.in_table_scope("table") {
                         if let Some(pos) = self
@@ -2620,7 +2801,7 @@ impl TreeBuilder {
                     true
                 }
             },
-            TableMode::InCaption => match name {
+            TableMode::Caption => match name {
                 "caption" => {
                     if self.in_table_scope("caption") {
                         self.close_caption();
@@ -2640,7 +2821,7 @@ impl TreeBuilder {
                 }
                 _ => false,
             },
-            TableMode::InColumnGroup => match name {
+            TableMode::ColumnGroup => match name {
                 "colgroup" => {
                     if self.current_tag() == Some("colgroup") {
                         self.close_colgroup();
@@ -2659,7 +2840,7 @@ impl TreeBuilder {
                     true
                 }
             },
-            TableMode::InTableBody => match name {
+            TableMode::TableBody => match name {
                 "tbody" | "tfoot" | "thead" => {
                     let section_open = self.in_table_scope("tbody")
                         || self.in_table_scope("thead")
@@ -2680,9 +2861,9 @@ impl TreeBuilder {
                     self.error(format!("stray </{name}> end tag ignored in table body"));
                     true
                 }
-                _ => self.handle_end_in_table_mode(TableMode::InTable, name, tokenizer),
+                _ => self.handle_end_in_table_mode(TableMode::Table, name, tokenizer),
             },
-            TableMode::InRow => match name {
+            TableMode::Row => match name {
                 "tr" => {
                     if self.in_table_scope("tr") {
                         self.close_row();
@@ -2712,9 +2893,9 @@ impl TreeBuilder {
                     self.error(format!("stray </{name}> end tag ignored in row"));
                     true
                 }
-                _ => self.handle_end_in_table_mode(TableMode::InTable, name, tokenizer),
+                _ => self.handle_end_in_table_mode(TableMode::Table, name, tokenizer),
             },
-            TableMode::InCell => match name {
+            TableMode::Cell => match name {
                 "td" | "th" => {
                     let cell_open = self.in_table_scope("td") || self.in_table_scope("th");
                     if self.in_table_scope(name) && cell_open {
@@ -2759,6 +2940,132 @@ impl TreeBuilder {
         self.open
             .get(index)
             .and_then(|&id| self.document.tag_name(id))
+    }
+
+    /// The "appropriate place for inserting a node" adjustment for templates:
+    /// when the target is a `template` element, nodes go into its template
+    /// contents (the content document fragment) instead of the element.
+    fn adjusted_insertion_parent(&mut self, target: NodeId) -> NodeId {
+        if self.document.tag_name(target) == Some("template") {
+            if let Some(contents) = self.document.template_contents(target) {
+                return contents;
+            }
+        }
+        target
+    }
+
+    /// Index on the open-element stack of the innermost open `template`.
+    fn last_template_on_stack(&self) -> Option<usize> {
+        self.open
+            .iter()
+            .rposition(|&id| self.document.tag_name(id) == Some("template"))
+    }
+
+    /// Foster-parenting rule for templates: the innermost open `template`
+    /// element, if it appears on the stack *after* the last `table`.
+    fn innermost_template_after_last_table(&self) -> Option<NodeId> {
+        let template_pos = self.last_template_on_stack()?;
+        let table_pos = self
+            .open
+            .iter()
+            .rposition(|&id| self.document.tag_name(id) == Some("table"));
+        match table_pos {
+            Some(table) if table > template_pos => None,
+            _ => Some(self.open[template_pos]),
+        }
+    }
+
+    /// Enters a `<template>` element: pushes the "in template" insertion mode
+    /// and switches insertion into the template's contents fragment.
+    fn open_template(&mut self, el: NodeId) {
+        let depth = self.table_modes.len();
+        self.template_modes
+            .push(TemplateEntry { table_depth: depth });
+        self.push_table_mode(TableMode::Template);
+        // Materialize the contents fragment now: subsequent insertion at the
+        // template (via `adjusted_insertion_parent`) goes into it.
+        let _ = self.document.template_contents(el);
+        // A template start tag also pushes an active-formatting marker.
+        self.afe.push(FormattingEntry::Marker);
+    }
+
+    /// Closes the innermost open `template` element: pops elements through it,
+    /// clears formatting to its marker, restores the table-mode stack to the
+    /// depth recorded when the template opened and pops its template mode.
+    fn close_template(&mut self) {
+        if !self.in_template_scope() {
+            self.error("stray </template> end tag ignored (parse error)");
+            return;
+        }
+        self.generate_implied_end_tags_template();
+        let template = self
+            .last_template_on_stack()
+            .map(|i| self.open[i])
+            .expect("in template scope guarantees a template");
+        self.pop_through(template);
+        self.clear_afe_to_marker();
+        if let Some(entry) = self.template_modes.pop() {
+            self.table_modes.truncate(entry.table_depth);
+        }
+    }
+
+    /// The "in scope" check for `</template>`: a template element on the
+    /// stack (the standard's generic scope includes `template` as a
+    /// boundary, so the search is simply for an open template).
+    fn in_template_scope(&self) -> bool {
+        self.last_template_on_stack().is_some()
+    }
+
+    /// "Generate implied end tags" for a template close: pops the
+    /// template-implied elements above the template.
+    fn generate_implied_end_tags_template(&mut self) {
+        while let Some(tag) = self.current_tag() {
+            if matches!(
+                tag,
+                "dd" | "dt" | "li" | "optgroup" | "option" | "p" | "rb" | "rp" | "rt" | "rtc"
+            ) {
+                self.open.pop();
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// The current template insertion mode, if any template is open.
+    ///
+    /// Mirrors the WHATWG "current template insertion mode": the top of the
+    /// table-mode stack while it belongs to a template. Returns `None` when no
+    /// template is open or when the stack top is a table mode opened inside
+    /// the template's contents (those are ordinary table modes).
+    #[allow(dead_code)] // documents the mode model; dispatch reads the table stack directly
+    fn current_template_mode(&self) -> Option<TableMode> {
+        if self.template_modes.is_empty() {
+            return None;
+        }
+        self.table_mode()
+    }
+
+    /// Switches the current template insertion mode to `mode`, replacing the
+    /// template's `Template` entry at the top of the table-mode stack.
+    fn set_template_mode(&mut self, mode: TableMode) {
+        if self.template_modes.is_empty() {
+            return;
+        }
+        if self.table_mode() == Some(TableMode::Template) {
+            self.set_table_mode(mode);
+        } else {
+            self.push_table_mode(mode);
+        }
+    }
+
+    /// Switches the current template insertion mode to "in body".
+    fn set_template_mode_to_body(&mut self) {
+        if self.template_modes.is_empty() {
+            return;
+        }
+        if self.table_mode() == Some(TableMode::Template) {
+            self.pop_table_mode();
+        }
     }
 
     /// Whether the "in select" insertion mode is active. The `select`
@@ -2811,6 +3118,12 @@ impl TreeBuilder {
             // the fragment checks keyed on it keep their in-body meaning.
             return self.current_node();
         }
+        if self.last_template_on_stack().is_some() {
+            // Content inside a template is inserted into the template
+            // contents; it must not force the document body open (the
+            // standard inserts at the current node, which is the template).
+            return self.current_node();
+        }
         if let Some(id) = self.body {
             if !self.open.contains(&id) {
                 self.open.push(id);
@@ -2851,7 +3164,7 @@ impl TreeBuilder {
         if let Some(pos) = self.open.iter().rposition(|&id| {
             self.document
                 .tag_name(id)
-                .map_or(false, |t| names.contains(&t))
+                .is_some_and(|t| names.contains(&t))
         }) {
             self.open.truncate(pos);
         }
@@ -2865,7 +3178,7 @@ impl TreeBuilder {
         let lower_bound = match self
             .open
             .iter()
-            .rposition(|&id| self.document.tag_name(id).map_or(false, |t| t == "table"))
+            .rposition(|&id| self.document.tag_name(id) == Some("table"))
         {
             Some(pos) => pos + 1,
             None => 0,
@@ -2873,7 +3186,7 @@ impl TreeBuilder {
         if let Some(pos) = (lower_bound..self.open.len()).rev().find(|&i| {
             self.document
                 .tag_name(self.open[i])
-                .map_or(false, |t| names.contains(&t))
+                .is_some_and(|t| names.contains(&t))
         }) {
             // Closing a cell or caption clears the active formatting elements
             // up to (and including) its marker, so formatting does not leak
@@ -3023,7 +3336,7 @@ impl TreeBuilder {
     }
 
     fn is_special(&self, id: NodeId) -> bool {
-        self.document.tag_name(id).map_or(false, is_special_name)
+        self.document.tag_name(id).is_some_and(is_special_name)
     }
 
     fn in_scope_named(&self, name: &str) -> bool {
@@ -3060,7 +3373,7 @@ impl TreeBuilder {
         if let Some(pos) = self.open.iter().rposition(|&id| {
             self.document
                 .tag_name(id)
-                .map_or(false, |t| t.eq_ignore_ascii_case(&name))
+                .is_some_and(|t| t.eq_ignore_ascii_case(name))
         }) {
             self.open.truncate(pos);
         } else {
@@ -3258,9 +3571,19 @@ impl TreeBuilder {
     }
 
     fn append(&mut self, parent: NodeId, child: NodeId) {
+        let parent = self.adjusted_insertion_parent(parent);
         let result = if self.foster_parenting {
             match self.foster_target() {
-                Some((target, reference)) => self.document.insert_before(target, child, reference),
+                Some((target, reference)) => {
+                    // The foster target is where the node goes: a template's
+                    // contents fragment when one applies, else a table
+                    // context node. Adjust for template contents uniformly.
+                    let target = self.adjusted_insertion_parent(target);
+                    match reference {
+                        Some(table) => self.document.insert_before(target, child, Some(table)),
+                        None => self.document.append_child(target, child),
+                    }
+                }
                 None => self.document.append_child(parent, child),
             }
         } else {
@@ -3275,6 +3598,7 @@ impl TreeBuilder {
         if text.is_empty() {
             return;
         }
+        let parent = self.adjusted_insertion_parent(parent);
         if self.foster_parenting {
             if let Some((target, reference)) = self.foster_target() {
                 // Merge with an adjacent text node before the table when one
@@ -3298,7 +3622,17 @@ impl TreeBuilder {
                     }
                 }
                 let node = self.document.create_text(text);
-                if let Err(e) = self.document.insert_before(target, node, reference) {
+                let result = match reference {
+                    Some(table) => {
+                        let target = self.adjusted_insertion_parent(target);
+                        self.document.insert_before(target, node, Some(table))
+                    }
+                    None => {
+                        let target = self.adjusted_insertion_parent(target);
+                        self.document.append_child(target, node)
+                    }
+                };
+                if let Err(e) = result {
                     self.error(format!("DOM text insertion failed: {e}"));
                 }
                 return;
