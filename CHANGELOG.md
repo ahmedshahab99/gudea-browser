@@ -35,7 +35,14 @@ for how measurements are produced.
   `documentation/status.md`.
 
 Verification: touched suites 887 passed / 0 failed; fmt + clippy `-D
-warnings` clean on touched crates. Full-suite re-run pending push/CI.
+warnings` clean on touched crates. **First fully-green GitHub CI run:
+48988878661 on `3b29c66` — Build ✅ Test ✅ Clippy ✅ Fmt ✅** (Ubuntu,
+Rust 1.88). Getting there took three fixes: Linux windowing dev libraries
+in the workflow, `ab_glyph` 0.2.33 (0.2.32 broke against the de-yanked
+`owned_ttf_parser` 0.25.3), and two MSRV-clippy-only lints fixed at the
+source (`const_is_empty` in benchmarks tests, `useless_conversion` in
+engine tests) plus three purely-stylistic 1.88-only lints allowed in CI
+(`uninlined_format_args`, `manual_flatten`, `nonminimal_bool`).
 
 ## Wave 19
 

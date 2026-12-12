@@ -62,8 +62,11 @@ CI pinned to MSRV Rust 1.88, and the first completed dependency audits —
 `cargo audit` exit 0 (0 vulnerabilities; 7 allowed warnings: 3 documented
 unmaintained + yanked-version notices allowed by the audit config).
 Note: the first GitHub CI run on `b17a370` failed at the Test step on
-Ubuntu; the two fixes above address the proven-by-inspection causes, but
-a green CI run still needs to be observed (logs require auth to fetch).
+Ubuntu. **CI is now green: run 48988878661 on `3b29c66` — Build ✅ Test ✅
+Clippy ✅ Fmt ✅** (Ubuntu / Rust 1.88), after the two Linux test fixes
+above, Linux windowing dev libraries in the workflow, an `ab_glyph`
+0.2.32→0.2.33 lockfile bump (0.2.32 broke against the de-yanked
+`owned_ttf_parser` 0.25.3), and two MSRV-clippy fixes at the source.
 
 Wave 19 additionally lands: dynamic `import()` + `import.meta.url` in
 `gudea-javascript` (16 tests), flexbox `wrap-reverse` geometry +
