@@ -62,6 +62,16 @@
 //!   metadata as data and a CNAME chain from a supplied table. **Status:
 //!   Implemented and tested** for the facade (no DNS wire protocol — see the
 //!   module for explicit non-goals).
+//! * [`quic`] — QUIC (RFC 9000) **packet and frame data layer** plus minimal
+//!   HTTP/3 request framing over an injected transport: long/short header
+//!   codecs, truncated packet numbers, the `STREAM`/flow-control/`PADDING`/
+//!   `PING`/`CONNECTION_CLOSE`/connection-ID frames, out-of-order
+//!   `StreamAssembler` reassembly with caps, a synchronous `QuicTransport`
+//!   seam with an in-memory loopback fake, and a deliberately
+//!   non-interoperable QPACK-literal HTTP/3 client. **Status: Phase 1 data
+//!   layer implemented and tested** — no UDP sockets, no TLS/ALPN, no
+//!   cryptography and no congestion control (see [`quic`] for the exact
+//!   non-claims; real transport is Phase 2).
 //!
 //! ## Coverage
 //!
@@ -164,10 +174,18 @@
 //!   tested over in-memory streams. TLS wrapping (supply a rustls stream
 //!   externally), `permessage-deflate`/extensions and the server role remain
 //!   **Planned** and are documented in the module.
+//! * **QUIC data layer** ([`quic`]): packet headers, packet numbers, frames,
+//!   stream reassembly, the transport seam + loopback fake and a minimal
+//!   HTTP/3 request client are implemented and tested. A real UDP transport,
+//!   TLS 1.3/ALPN handshake, packet encryption, loss recovery and congestion
+//!   control remain **Planned** (Phase 2) and are documented in the module.
 //!
 //! ### Planned (not implemented — never faked)
 //!
-//! * **HTTP/3 (QUIC)**.
+//! * **HTTP/3 transport (QUIC over UDP with TLS 1.3)**: the Phase 1 packet/
+//!   frame data layer in [`quic`] is implemented and tested, but no socket is
+//!   opened, nothing is encrypted and no congestion controller exists. The
+//!   data layer's HTTP/3 client is explicitly non-interoperable.
 //! * **DNS wire protocols** (DNS-over-UDP/TCP, DNS-over-TLS/HTTPS, EDNS(0),
 //!   DNSSEC, real CNAME lookup). The [`dns`] facade is implemented and tested:
 //!   it parses hosts files, caches answers and delegates the final lookup to
@@ -200,6 +218,7 @@ pub mod hsts;
 pub mod http;
 pub mod http3;
 pub mod https_first;
+pub mod quic;
 pub mod websocket;
 
 pub use http3::{
@@ -209,4 +228,13 @@ pub use http3::{
     SelectionPolicy, FRAME_TYPE_CANCEL_PUSH, FRAME_TYPE_DATA, FRAME_TYPE_DUPLICATE_PUSH,
     FRAME_TYPE_GOAWAY, FRAME_TYPE_HEADERS, FRAME_TYPE_MAX_PUSH_ID, FRAME_TYPE_PUSH_PROMISE,
     FRAME_TYPE_SETTINGS, MAX_VARINT_VALUE,
+};
+
+pub use quic::{
+    decode_frame, decode_header_block, decode_http3_frames, decode_packet_number, decode_settings,
+    encode_frame, encode_header_block, encode_http3_frame, encode_packet_number,
+    encode_prefix_integer, encode_settings_frame, encode_truncated_packet_number,
+    packet_number_len, Frame, Http3Client, Http3Response, LongHeader, LoopbackConnection,
+    LoopbackQuic, PacketType, QuicConnection, QuicError, QuicTransport, ShortHeader,
+    StreamAssembler, QUIC_VERSION_1,
 };
