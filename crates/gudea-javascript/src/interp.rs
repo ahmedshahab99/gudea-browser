@@ -99,7 +99,7 @@ use crate::ast::{
     ArrowBody, Class, ClassMember, Expr, ForInit, Function, MethodDef, MethodKind, ObjectPatProp,
     ObjectProp, Pattern, Program, PropKey, Stmt, TemplateExpr, VarDecl, VarKind,
 };
-use crate::env::{BindingKind, Env, EnvRef};
+use crate::env::{Binding, BindingKind, Env, EnvRef};
 use crate::error::{JsError, JsErrorKind, SuspendKind, SuspendSignal};
 use crate::gc::{GcArena, GcRoots, GcStats};
 use crate::regexp::RegExpData;
@@ -170,11 +170,52 @@ impl Default for Ctx {
 // (which it is for this single-threaded evaluator: conditions and callees are
 // themselves memoized steps). It is deliberately *not* a native stackful
 // coroutine, and no such claim is made.
+//
+// Step results are not the only state a replay needs. Most mutable state lives
+// in environments that stay alive across the suspension (`AsyncState::env`,
+// `GeneratorState::env` and their outer chains), so replay simply continues
+// from the last live value. A `for (let ...)` loop is the exception: the
+// interpreter creates a **fresh per-iteration environment** for every
+// iteration ([`Interp::exec_for`]) and drops it when the suspension unwinds, so
+// a replay would re-derive the loop variable from the initializer instead of
+// continuing from the iteration that suspended. The trace therefore also
+// records, keyed by the loop statement's step id:
+//
+// - the cursor position just after the head initializer ran, so a replay can
+//   jump over the initializer (its step ids are positional and must line up,
+//   but its effects are already live — or re-supplied by the snapshot below);
+// - the iteration index and the iteration environment's bindings at each
+//   suspension ([`LoopSnapshot`]), restored when the replay reaches that
+//   iteration;
+// - the bindings of every block environment the suspension unwound out of
+//   ([`Trace::env_snapshots`]), restored into the freshly created block
+//   environment on replay (this is what keeps a loop body's own `let`
+//   declarations — and any nested block scope — usable after resumption).
+//
+// Only the latest suspension of each loop is kept (an earlier one can no
+// longer be reached by a replay) and every record is dropped when its
+// construct completes, so memory stays bounded by the nesting depth of
+// suspending loops/blocks and the size of their scopes. Scopes the interpreter
+// creates outside a `Stmt::Block` (a `catch` clause's scope, a `switch` body)
+// are not snapshotted: a local declared there and read after a resumption stays
+// in its temporal dead zone (documented remaining limitation).
 
 #[derive(Clone, Debug)]
 enum StepResult {
     Value(Value),
     Flow(Flow),
+}
+
+/// Replay state of one lexical `for` loop that a coroutine suspended inside.
+#[derive(Clone)]
+struct LoopSnapshot {
+    /// 0-based index of the iteration that was executing when the suspension
+    /// unwound out of the loop.
+    iter: usize,
+    /// Bindings of the per-iteration environment at the suspension. Only
+    /// lexical (`let`/`const`) heads need this: a `var` head writes to the live
+    /// chain, which survives the suspension.
+    bindings: Vec<(String, Binding)>,
 }
 
 /// State of one active `yield*` delegation (keyed by the yielding node id).
@@ -215,6 +256,14 @@ pub(crate) struct Trace {
     inject: Option<Inject>,
     /// Active `yield*` delegations.
     delegates: HashMap<usize, DelegateState>,
+    /// Replay state of loops a suspension unwound out of, keyed by loop step id.
+    loops: HashMap<usize, LoopSnapshot>,
+    /// Cursor position just after each loop's head initializer ran, keyed by
+    /// loop step id. Lets a replay skip the initializer's steps as a unit.
+    loop_init_end: HashMap<usize, usize>,
+    /// Bindings of block environments a suspension unwound out of, keyed by
+    /// block-statement step id (each visit of a block has its own id).
+    env_snapshots: HashMap<usize, Vec<(String, Binding)>>,
 }
 
 impl Trace {
@@ -227,12 +276,20 @@ impl Trace {
             target: 0,
             inject: None,
             delegates: HashMap::new(),
+            loops: HashMap::new(),
+            loop_init_end: HashMap::new(),
+            env_snapshots: HashMap::new(),
         }
     }
 
     /// Peek at the next step id without consuming it.
     fn begin(&self) -> (usize, bool) {
         (self.cursor, self.cursor < self.next_id)
+    }
+
+    /// True while this trace is re-running already recorded steps.
+    fn replaying(&self) -> bool {
+        self.cursor < self.next_id
     }
 
     /// We are about to really execute step `id`.
@@ -269,6 +326,29 @@ impl Trace {
     fn set_inject(&mut self, inject: Inject) {
         self.inject = Some(inject);
         self.cursor = 0;
+    }
+
+    /// Note that a suspension unwound through the loop with step id `id`
+    /// while iteration `iter` was executing (see [`LoopSnapshot`]).
+    fn note_loop_suspend(&mut self, id: usize, iter: usize, env: &EnvRef) {
+        self.loops.insert(
+            id,
+            LoopSnapshot {
+                iter,
+                bindings: Env::snapshot_bindings(env),
+            },
+        );
+    }
+
+    /// Position of the first step after the loop's head initializer.
+    fn loop_init_end(&self, id: usize) -> Option<usize> {
+        self.loop_init_end.get(&id).copied()
+    }
+
+    /// Note that a suspension unwound out of the block whose statement step is
+    /// `id`, whose environment would otherwise be lost.
+    fn note_env_suspend(&mut self, id: usize, env: &EnvRef) {
+        self.env_snapshots.insert(id, Env::snapshot_bindings(env));
     }
 }
 
@@ -367,6 +447,101 @@ fn trace_set_delegate(id: usize, state: DelegateState) {
     ACTIVE_TRACE.with(|t| {
         if let Some(tr) = t.borrow_mut().as_mut() {
             tr.delegates.insert(id, state);
+        }
+    });
+}
+
+/// True while the active trace is replaying recorded steps (never during the
+/// first execution of a coroutine body, and never outside a coroutine).
+fn trace_replaying() -> bool {
+    ACTIVE_TRACE.with(|t| t.borrow().as_ref().is_some_and(|tr| tr.replaying()))
+}
+
+/// Replay state recorded for the loop whose statement step is `id`, if any.
+fn trace_loop_snapshot(id: usize) -> Option<LoopSnapshot> {
+    ACTIVE_TRACE.with(|t| {
+        t.borrow()
+            .as_ref()
+            .and_then(|tr| tr.loops.get(&id).cloned())
+    })
+}
+
+/// Cursor position just after the loop's head initializer, if it already ran.
+fn trace_loop_init_end(id: usize) -> Option<usize> {
+    ACTIVE_TRACE.with(|t| t.borrow().as_ref().and_then(|tr| tr.loop_init_end(id)))
+}
+
+/// Record where a loop's head initializer ends (`cursor` now).
+fn trace_set_loop_init_end(id: usize) {
+    ACTIVE_TRACE.with(|t| {
+        if let Some(tr) = t.borrow_mut().as_mut() {
+            let cursor = tr.cursor;
+            tr.loop_init_end.insert(id, cursor);
+        }
+    });
+}
+
+/// Move the replay cursor forward to `new_cursor`, skipping recorded steps
+/// whose effects are already reflected in the live environment.
+fn trace_jump_to(new_cursor: usize) {
+    ACTIVE_TRACE.with(|t| {
+        if let Some(tr) = t.borrow_mut().as_mut() {
+            if new_cursor > tr.cursor {
+                tr.cursor = new_cursor;
+            }
+        }
+    });
+}
+
+/// Record loop replay state when a suspension unwinds through a loop.
+fn note_loop_suspend(err: &JsError, id: usize, iter: usize, env: &EnvRef) {
+    if matches!(err.kind, JsErrorKind::Suspend(_)) {
+        ACTIVE_TRACE.with(|t| {
+            if let Some(tr) = t.borrow_mut().as_mut() {
+                tr.note_loop_suspend(id, iter, env);
+            }
+        });
+    }
+}
+
+/// Drop the replay state of a loop that finished (it can no longer be
+/// reached by a replay from the top, and keeping it would grow memory in
+/// long-running coroutines).
+fn trace_clear_loop(id: usize) {
+    ACTIVE_TRACE.with(|t| {
+        if let Some(tr) = t.borrow_mut().as_mut() {
+            tr.loops.remove(&id);
+            tr.loop_init_end.remove(&id);
+        }
+    });
+}
+
+/// Environment bindings recorded for the block whose statement step is `id`,
+/// if a suspension unwound out of it.
+fn trace_env_snapshot(id: usize) -> Option<Vec<(String, Binding)>> {
+    ACTIVE_TRACE.with(|t| {
+        t.borrow()
+            .as_ref()
+            .and_then(|tr| tr.env_snapshots.get(&id).cloned())
+    })
+}
+
+/// Record a block environment's bindings when a suspension unwinds out of it.
+fn note_env_suspend(err: &JsError, id: usize, env: &EnvRef) {
+    if matches!(err.kind, JsErrorKind::Suspend(_)) {
+        ACTIVE_TRACE.with(|t| {
+            if let Some(tr) = t.borrow_mut().as_mut() {
+                tr.note_env_suspend(id, env);
+            }
+        });
+    }
+}
+
+/// Drop the recorded bindings of a block that completed.
+fn trace_clear_env(id: usize) {
+    ACTIVE_TRACE.with(|t| {
+        if let Some(tr) = t.borrow_mut().as_mut() {
+            tr.env_snapshots.remove(&id);
         }
     });
 }
@@ -1162,7 +1337,25 @@ impl Interp {
             }
             Stmt::Block { body, .. } => {
                 let block_env = Env::child(env);
-                self.exec_stmt_list(body, &block_env, ctx)
+                // A suspension that unwound out of this block destroyed its
+                // environment. Replay recreates the block scope, so put the
+                // recorded bindings back before the body runs (see the
+                // coroutine trace docs at the top of this file).
+                let block_id = trace_current();
+                if let Some(saved) = trace_env_snapshot(block_id) {
+                    Env::restore_bindings(&block_env, &saved);
+                }
+                let flow = self.exec_stmt_list(body, &block_env, ctx);
+                match flow {
+                    Ok(f) => {
+                        trace_clear_env(block_id);
+                        Ok(f)
+                    }
+                    Err(e) => {
+                        note_env_suspend(&e, block_id, &block_env);
+                        Err(e)
+                    }
+                }
             }
             Stmt::Empty { .. } => Ok(Flow::Normal(None)),
             Stmt::VarDecl { decl, .. } => {
@@ -1399,6 +1592,19 @@ impl Interp {
     /// capture: each iteration's lexical bindings live in a fresh
     /// environment, copied *before* the update runs (so closures created in
     /// iteration k observe iteration k's final binding value).
+    ///
+    /// Coroutine replay: a `for (let ...)` iteration environment is created by
+    /// this method and dropped while a suspension unwinds, so the trace cannot
+    /// recover it from the live environment chain. The trace records it (see
+    /// [`LoopSnapshot`]) and replay restores the recorded iteration instead of
+    /// re-deriving the loop variable from the initializer.
+    ///
+    /// Replay also jumps over the head initializer's recorded steps (their ids
+    /// must stay aligned with the rest of the trace, but re-running the
+    /// initializer would re-assign the loop variable to its start value) and
+    /// stops doing so only when the initializer itself was the thing that
+    /// suspended, in which case it has to be re-entered to receive the
+    /// injected value.
     fn exec_for(
         &mut self,
         init: &Option<ForInit>,
@@ -1408,79 +1614,144 @@ impl Interp {
         ctx: &mut Ctx,
         loop_env: LoopEnv<'_>,
     ) -> Result<Flow, JsError> {
-        let LoopEnv { env, labels } = loop_env;
-        let mut last: Option<Value> = None;
-        let lexical = matches!(
-            init,
-            Some(ForInit::Var(vd)) if vd.kind != VarKind::Var
-        );
-        if lexical {
-            let vd = match init {
-                Some(ForInit::Var(vd)) => vd,
-                _ => unreachable!(),
+        // Step id of the `for` statement itself: the key this loop's replay
+        // state is recorded under.
+        let loop_id = trace_current();
+        let result = 'run: {
+            let LoopEnv { env, labels } = loop_env;
+            let mut last: Option<Value> = None;
+            let recorded = trace_loop_snapshot(loop_id);
+            // A recorded initializer end means it already ran to completion:
+            // skip its steps instead of running it again. When it is absent the
+            // initializer is either running for the first time or was the
+            // suspension point, and either way has to execute.
+            let init_end = if trace_replaying() {
+                trace_loop_init_end(loop_id)
+            } else {
+                None
             };
-            let mut iter_env = Env::child(env);
-            self.exec_var_decl(vd, &iter_env, ctx)?;
-            loop {
-                if let Some(t) = test {
-                    if !self.eval_expr(t, &iter_env, ctx)?.to_boolean() {
-                        break;
+            if let Some(end) = init_end {
+                trace_jump_to(end);
+            }
+            let skip_init = init_end.is_some();
+            let lexical = matches!(
+                init,
+                Some(ForInit::Var(vd)) if vd.kind != VarKind::Var
+            );
+            if lexical {
+                let vd = match init {
+                    Some(ForInit::Var(vd)) => vd,
+                    _ => unreachable!(),
+                };
+                let mut iter_env = Env::child(env);
+                if !skip_init {
+                    if let Err(e) = self.exec_var_decl(vd, &iter_env, ctx) {
+                        break 'run Err(e);
                     }
+                    trace_set_loop_init_end(loop_id);
                 }
-                let body_env = Env::child(&iter_env);
-                match self.exec_stmt(body, &body_env, ctx)? {
-                    Flow::Normal(v) => {
-                        if v.is_some() {
-                            last = v;
+                let mut iter = 0usize;
+                loop {
+                    // The iteration environment is recreated from scratch on
+                    // replay; put the recorded bindings back before the test
+                    // and body run, so the loop continues in the iteration it
+                    // suspended in (and with that iteration's values).
+                    if let Some(r) = &recorded {
+                        if r.iter == iter {
+                            Env::restore_bindings(&iter_env, &r.bindings);
                         }
                     }
-                    Flow::Break(None) => break,
-                    Flow::Continue(None) => {}
-                    Flow::Break(Some(l)) if labels.contains(&l) => break,
-                    Flow::Continue(Some(l)) if labels.contains(&l) => {}
-                    other => return Ok(other),
-                }
-                // Fresh per-iteration environment; copy bindings, then run
-                // the update in the copy (see method docs).
-                let next_env = Env::child(env);
-                Env::copy_lexical(&iter_env, &next_env);
-                iter_env = next_env;
-                if let Some(u) = update {
-                    self.eval_expr(u, &iter_env, ctx)?;
-                }
-            }
-        } else {
-            match init {
-                Some(ForInit::Var(vd)) => self.exec_var_decl(vd, env, ctx)?,
-                Some(ForInit::Expr(e)) => {
-                    self.eval_expr(e, env, ctx)?;
-                }
-                None => {}
-            }
-            loop {
-                if let Some(t) = test {
-                    if !self.eval_expr(t, env, ctx)?.to_boolean() {
-                        break;
-                    }
-                }
-                match self.exec_stmt(body, env, ctx)? {
-                    Flow::Normal(v) => {
-                        if v.is_some() {
-                            last = v;
+                    if let Some(t) = test {
+                        let value = match self.eval_expr(t, &iter_env, ctx) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                note_loop_suspend(&e, loop_id, iter, &iter_env);
+                                break 'run Err(e);
+                            }
+                        };
+                        if !value.to_boolean() {
+                            break;
                         }
                     }
-                    Flow::Break(None) => break,
-                    Flow::Continue(None) => {}
-                    Flow::Break(Some(l)) if labels.contains(&l) => break,
-                    Flow::Continue(Some(l)) if labels.contains(&l) => {}
-                    other => return Ok(other),
+                    let body_env = Env::child(&iter_env);
+                    match self.exec_stmt(body, &body_env, ctx) {
+                        Ok(Flow::Normal(v)) => {
+                            if v.is_some() {
+                                last = v;
+                            }
+                        }
+                        Ok(Flow::Break(None)) => break,
+                        Ok(Flow::Continue(None)) => {}
+                        Ok(Flow::Break(Some(l))) if labels.contains(&l) => break,
+                        Ok(Flow::Continue(Some(l))) if labels.contains(&l) => {}
+                        Ok(other) => break 'run Ok(other),
+                        Err(e) => {
+                            note_loop_suspend(&e, loop_id, iter, &iter_env);
+                            break 'run Err(e);
+                        }
+                    }
+                    // Fresh per-iteration environment; copy bindings, then run
+                    // the update in the copy (see method docs).
+                    let next_env = Env::child(env);
+                    Env::copy_lexical(&iter_env, &next_env);
+                    iter_env = next_env;
+                    if let Some(u) = update {
+                        if let Err(e) = self.eval_expr(u, &iter_env, ctx) {
+                            // `iter_env` here is a copy of this iteration's
+                            // bindings made just before the update, so a
+                            // suspension in the update belongs to `iter`.
+                            note_loop_suspend(&e, loop_id, iter, &iter_env);
+                            break 'run Err(e);
+                        }
+                    }
+                    iter += 1;
                 }
-                if let Some(u) = update {
-                    self.eval_expr(u, env, ctx)?;
+            } else {
+                // A head without per-iteration bindings writes to the live
+                // environment chain, which a suspension keeps alive, so replay
+                // resumes from the live value and needs no snapshot.
+                if !skip_init {
+                    let init_result = match init {
+                        Some(ForInit::Var(vd)) => self.exec_var_decl(vd, env, ctx),
+                        Some(ForInit::Expr(e)) => self.eval_expr(e, env, ctx).map(|_| ()),
+                        None => Ok(()),
+                    };
+                    if let Err(e) = init_result {
+                        break 'run Err(e);
+                    }
+                    trace_set_loop_init_end(loop_id);
+                }
+                loop {
+                    if let Some(t) = test {
+                        if !self.eval_expr(t, env, ctx)?.to_boolean() {
+                            break;
+                        }
+                    }
+                    match self.exec_stmt(body, env, ctx)? {
+                        Flow::Normal(v) => {
+                            if v.is_some() {
+                                last = v;
+                            }
+                        }
+                        Flow::Break(None) => break,
+                        Flow::Continue(None) => {}
+                        Flow::Break(Some(l)) if labels.contains(&l) => break,
+                        Flow::Continue(Some(l)) if labels.contains(&l) => {}
+                        other => break 'run Ok(other),
+                    }
+                    if let Some(u) = update {
+                        self.eval_expr(u, env, ctx)?;
+                    }
                 }
             }
+            Ok(Flow::Normal(last))
+        };
+        if result.is_ok() {
+            // The loop finished (normally or with a break/return): its record
+            // is unreachable from a later replay.
+            trace_clear_loop(loop_id);
         }
-        Ok(Flow::Normal(last))
+        result
     }
 
     /// Bind one iteration target of for-in/for-of. `var` names are hoisted

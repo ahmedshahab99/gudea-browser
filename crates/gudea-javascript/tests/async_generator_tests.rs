@@ -255,11 +255,21 @@ fn await_in_array_literal() {
 }
 
 #[test]
-#[ignore = "documented limitation: memoized update expressions do not re-run across replay in loops"]
 fn await_in_loop() {
     assert_eq!(
         run("async function f(){ let sum = 0; for (let i=0;i<3;i++){ sum += await i; } return sum; } f().then(v=>record(v));"),
         vec!["3"]
+    );
+}
+
+/// The loop counter is mutated *and read* on both sides of an `await`, twice:
+/// replay must restore iteration `i`'s environment instead of re-deriving `i`
+/// from the `let` initializer (which is skipped by the trace).
+#[test]
+fn await_in_loop_with_mutated_counter() {
+    assert_eq!(
+        run("async function f(){ let s=''; for (let i=0;i<3;i++){ i = i + 1; s += await i; s += '-' + i; } return s; } f().then(v=>record(v));"),
+        vec!["\"1-13-3\""]
     );
 }
 
@@ -380,11 +390,21 @@ fn generator_throw_method_is_catchable_inside_generator() {
 }
 
 #[test]
-#[ignore = "documented limitation: side-effecting loop updates are skipped across trace replay"]
 fn generator_with_loop() {
     assert_eq!(
         run("function* g(){ for (let i=0;i<3;i++){ yield i; } } var it=g(); record(it.next().value); record(it.next().value); record(it.next().value); record(it.next().done);"),
         vec!["0", "1", "2", "true"]
+    );
+}
+
+/// The `for` update calls back into JS, so its side effect is observable: it
+/// must run exactly once per iteration — never again on replay (the memoized
+/// update step is skipped) and never skipped.
+#[test]
+fn generator_with_side_effecting_loop_update() {
+    assert_eq!(
+        run("var log = ''; function bump(i){ log += 'b' + i; return i + 1; } function* g(){ for (let i = 0; i < 3; i = bump(i)) { yield i; } } var it = g(); record(it.next().value); record(it.next().value); record(it.next().value); record(log);"),
+        vec!["0", "1", "2", "\"b0b1\""]
     );
 }
 
@@ -405,11 +425,29 @@ fn destructuring_for_of_over_generator() {
 }
 
 #[test]
-#[ignore = "documented limitation: side-effecting loop updates are skipped across trace replay"]
 fn generator_closure_state() {
     assert_eq!(
-        run("function make(n){ return function*(){ while(n>0){ yield n--; } }; } var it=make(2); record(it.next().value); record(it.next().value);"),
+        run("function make(n){ return function*(){ while(n>0){ yield n--; } }; } var it=make(2)(); record(it.next().value); record(it.next().value);"),
         vec!["2", "1"]
+    );
+}
+
+/// Values sent into a generator inside a loop, with a per-iteration `let` that
+/// is read after the suspension: the suspended iteration's block scope must be
+/// restored, not left in its temporal dead zone.
+#[test]
+fn generator_sent_values_and_body_scope_across_loop_iterations() {
+    assert_eq!(
+        run("function* g(){ let acc = 0; for (let i = 0; i < 3; i++){ let weight = i + 1; acc += (yield i) * weight; record('w' + weight); } return acc; } var it = g(); record(it.next().value); record(it.next(10).value); record(it.next(20).value); var r = it.next(30); record(r.value + ':' + r.done);"),
+        vec![
+            "0",
+            "\"w1\"",
+            "1",
+            "\"w2\"",
+            "2",
+            "\"w3\"",
+            "\"140:true\""
+        ]
     );
 }
 

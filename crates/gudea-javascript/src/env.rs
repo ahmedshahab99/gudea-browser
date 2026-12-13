@@ -366,6 +366,30 @@ impl Env {
         }
     }
 
+    /// Snapshot every binding in `env` (names, values, kinds, TDZ state).
+    ///
+    /// Used by the coroutine trace: a per-iteration `for (let ...)`
+    /// environment is created by the interpreter and destroyed when a
+    /// suspension unwinds out of the loop, so the trace records this snapshot
+    /// and restores it on replay (see [`crate::interp`]).
+    pub fn snapshot_bindings(env: &EnvRef) -> Vec<(String, Binding)> {
+        let e = env.borrow();
+        e.bindings
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+
+    /// Restore a [`Env::snapshot_bindings`] snapshot into `env`, inserting or
+    /// overwriting the named slots. Bindings absent from `env` are created;
+    /// bindings present in `env` but absent from the snapshot are left alone.
+    pub fn restore_bindings(env: &EnvRef, bindings: &[(String, Binding)]) {
+        let mut e = env.borrow_mut();
+        for (name, binding) in bindings {
+            e.bindings.insert(name.clone(), binding.clone());
+        }
+    }
+
     /// Copy `let`/`const`/`param` bindings from `from` into `to` (same
     /// names, current values). Used for per-iteration `for (let ...)`
     /// environments; `var`/`function`/`builtin` bindings are skipped.
