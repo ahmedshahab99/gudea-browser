@@ -1,5 +1,16 @@
 //! The host runtime: an arena `Document`, captured console, deterministic
 //! timers, an event registry, and a JavaScript interpreter wired together.
+//!
+//! The canvas 2d support is a **recording subset**: every painting call is
+//! recorded as a [`CanvasOp`] (with the style, line width and CTM captured at
+//! paint time) instead of rasterizing eagerly, and
+//! [`Runtime::canvas_rgba_for_test`] replays the recording into a
+//! straight-alpha RGBA buffer. Paths are polylines (`moveTo`/`lineTo`/
+//! `closePath`/`rect` + `fill`/`stroke`), there is one even-odd fill rule,
+//! transforms are 2×3 affine matrices, and `fillStyle`/`strokeStyle` accept
+//! colors or linear gradients. Curves, text, patterns, clipping and
+//! compositing modes are not implemented; see the docs on
+//! [`make_canvas_context_value`] for the exact member list and the non-goals.
 
 use crate::platform::{ParamsRef, UrlData};
 use gudea_css::parse_selectors;
@@ -40,6 +51,28 @@ const CANVAS_DEFAULT_HEIGHT: u64 = 150;
 
 /// Serialized initial `fillStyle` (`#000000` in the HTML spec).
 const CANVAS_DEFAULT_FILL_STYLE: &str = "#000000";
+
+/// Serialized initial `strokeStyle` (`#000000` in the HTML spec).
+const CANVAS_DEFAULT_STROKE_STYLE: &str = "#000000";
+
+/// Initial `lineWidth` (the HTML spec's initial value is 1).
+const CANVAS_DEFAULT_LINE_WIDTH: f64 = 1.0;
+
+/// Hidden data property on a JS `CanvasGradient` wrapper carrying the token
+/// that indexes [`Host::gradient_states`].
+const GRADIENT_TOKEN_KEY: &str = "\u{0}gudea_gradient";
+
+/// Hard cap on the integer pixel thickness one stroke may request. A script
+/// can set `lineWidth` to any positive finite number; raster replay clamps
+/// the resulting perpendicular-offset count so a hostile value cannot turn a
+/// single stroke into an unbounded loop (documented limitation: thicker
+/// strokes than this are drawn with this thickness).
+const MAX_STROKE_THICKNESS: i64 = 1024;
+
+/// Hard cap on DDA samples per stroked device-space segment. Segments longer
+/// than this many device pixels are sampled more coarsely than one sample per
+/// pixel (documented limitation; coverage is still deterministic).
+const MAX_STROKE_STEPS: i64 = 1_048_576;
 
 /// Hidden data property on the platform API objects (`URL`,
 /// `URLSearchParams`, `Blob`) carrying the token that indexes their Rust state
@@ -170,30 +203,294 @@ struct AbortControllerState {
     signal_state: Rc<AbortSignalState>,
 }
 
+/// A 2×3 affine transform using the parameter order of
+/// `CanvasRenderingContext2D.setTransform(a, b, c, d, e, f)`:
+/// `x' = a·x + c·y + e`, `y' = b·x + d·y + f` (the HTML spec treats the
+/// point as a column vector, so `c` is the horizontal shear and `b` the
+/// vertical one).
+///
+/// The transform recorded on a paint op is the context's *current
+/// transformation matrix* (CTM) at paint time. Path points and `fillRect`/
+/// `clearRect` corners are stored in **user space** and mapped through that
+/// matrix when the op is replayed — the spec's "the path is in user space and
+/// is transformed when it is painted" model. Changing the CTM after building
+/// a path but before `fill()`/`stroke()` therefore changes where that path
+/// paints, exactly like a browser.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CanvasTransform {
+    /// `a`: `x'` scale / rotation term.
+    pub a: f64,
+    /// `b`: `y'` shear term.
+    pub b: f64,
+    /// `c`: `x'` shear term.
+    pub c: f64,
+    /// `d`: `y'` scale / rotation term.
+    pub d: f64,
+    /// `e`: horizontal translation.
+    pub e: f64,
+    /// `f`: vertical translation.
+    pub f: f64,
+}
+
+impl CanvasTransform {
+    /// The identity transform.
+    pub const fn identity() -> CanvasTransform {
+        CanvasTransform {
+            a: 1.0,
+            b: 0.0,
+            c: 0.0,
+            d: 1.0,
+            e: 0.0,
+            f: 0.0,
+        }
+    }
+
+    /// Whether this is exactly the identity transform. The rasterizer's
+    /// axis-aligned fast path (pixel-center rectangle coverage for
+    /// `fillRect`/`clearRect`) is used only then.
+    pub fn is_identity(self) -> bool {
+        self == CanvasTransform::identity()
+    }
+
+    /// Map one user-space point into device space.
+    pub fn apply(self, x: f64, y: f64) -> (f64, f64) {
+        (
+            self.a * x + self.c * y + self.e,
+            self.b * x + self.d * y + self.f,
+        )
+    }
+
+    /// `self · rhs`: apply `rhs` first, then `self`. Canvas transform methods
+    /// post-multiply, which is why `translate(4, 4); scale(2, 2)` maps
+    /// `(1, 1)` to `(6, 6)` rather than `(10, 10)`.
+    fn post_multiply(self, rhs: CanvasTransform) -> CanvasTransform {
+        CanvasTransform {
+            a: self.a * rhs.a + self.c * rhs.b,
+            b: self.b * rhs.a + self.d * rhs.b,
+            c: self.a * rhs.c + self.c * rhs.d,
+            d: self.b * rhs.c + self.d * rhs.d,
+            e: self.a * rhs.e + self.c * rhs.f + self.e,
+            f: self.b * rhs.e + self.d * rhs.f + self.f,
+        }
+    }
+
+    /// The inverse transform, or `None` when the matrix is singular
+    /// (determinant zero, which includes the all-zero `setTransform()` case).
+    fn inverse(self) -> Option<CanvasTransform> {
+        let det = self.a * self.d - self.b * self.c;
+        if det == 0.0 || !det.is_finite() {
+            return None;
+        }
+        Some(CanvasTransform {
+            a: self.d / det,
+            b: -self.b / det,
+            c: -self.c / det,
+            d: self.a / det,
+            e: (self.c * self.f - self.d * self.e) / det,
+            f: (self.b * self.e - self.a * self.f) / det,
+        })
+    }
+
+    /// Whether every term is finite. The transform methods ignore non-finite
+    /// arguments (per spec), so a recorded transform is always finite.
+    fn is_finite(self) -> bool {
+        [self.a, self.b, self.c, self.d, self.e, self.f]
+            .iter()
+            .all(|v| v.is_finite())
+    }
+}
+
+/// One color stop of a [`CanvasLinearGradient`]: an offset in `0.0..=1.0`
+/// along the gradient axis plus the serialized color (the same
+/// `parse_canvas_style` form `fillStyle` stores).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CanvasColorStop {
+    /// Position along the gradient axis, in `0.0..=1.0`.
+    pub offset: f64,
+    /// Serialized sRGB color (see `parse_canvas_style`).
+    pub color: String,
+}
+
+/// Serialized description of a linear gradient captured into a paint op.
+///
+/// Endpoints are in **user space** at assignment time; the recorded op's
+/// [`CanvasTransform`] maps device pixel centers back into that space, so a
+/// gradient scales/rotates with the CTM exactly like the geometry it paints.
+/// Stops are stored in insertion order and sorted by offset at replay time
+/// (the spec sorts them; equally-offset stops keep insertion order, the
+/// later one winning for `t` at that offset).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CanvasLinearGradient {
+    /// Start point x (user space).
+    pub x0: f64,
+    /// Start point y (user space).
+    pub y0: f64,
+    /// End point x (user space).
+    pub x1: f64,
+    /// End point y (user space).
+    pub y1: f64,
+    /// The gradient's color stops.
+    pub stops: Vec<CanvasColorStop>,
+}
+
+/// The paint source captured into a fill op: a CSS color string or a linear
+/// gradient. `CanvasPattern` and radial gradients are not represented
+/// (documented non-goals).
+///
+/// Both variants have a stable single-line textual form via [`fmt::Display`]
+/// (colors render verbatim, gradients as the documented
+/// `linear-gradient|…` form, see [`CanvasLinearGradient`]); recorded ops keep
+/// the *typed* description, and the string form exists for host diagnostics
+/// and conformance oracles. Nothing parses it back.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CanvasPaintStyle {
+    /// A serialized color (see `parse_canvas_style`). The same
+    /// `hsl()`/`hsla()`/`var()` divergence as `fillStyle` applies: such a
+    /// value is stored but replays as fully transparent.
+    Color(String),
+    /// A linear gradient.
+    LinearGradient(CanvasLinearGradient),
+}
+
+impl fmt::Display for CanvasPaintStyle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CanvasPaintStyle::Color(color) => f.write_str(color),
+            CanvasPaintStyle::LinearGradient(gradient) => write!(f, "{gradient}"),
+        }
+    }
+}
+
+/// Stable single-line serialization of a linear gradient:
+/// `linear-gradient|{x0}|{y0}|{x1}|{y1}|{offset}:{color}|…`, numbers in
+/// shortest round-trip `f64` form and colors verbatim (identical to the
+/// `fillStyle` serialization of the stop). Stops appear in insertion order,
+/// i.e. exactly the order they were added with `addColorStop`; replay sorts
+/// them by offset. This is a documented diagnostic/oracle form only — it is
+/// never parsed back.
+impl fmt::Display for CanvasLinearGradient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "linear-gradient|{}|{}|{}|{}",
+            self.x0, self.y0, self.x1, self.y1
+        )?;
+        for stop in &self.stops {
+            write!(f, "|{}:{}", stop.offset, stop.color)?;
+        }
+        Ok(())
+    }
+}
+
+/// One subpath of a path-painting op, in user space (before the op's
+/// [`CanvasTransform`] is applied).
+///
+/// Only polylines exist in this subset: `moveTo` starts a subpath, `lineTo`
+/// appends a point, `closePath` marks it closed, and `rect()` contributes a
+/// closed four-point subpath. Curves (`bezierCurveTo`, `quadraticCurveTo`,
+/// `arc`, …) are not implemented.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CanvasSubpath {
+    /// Points in the order they were added, starting at the `moveTo` point.
+    pub points: Vec<(f64, f64)>,
+    /// Whether `closePath()` (or `rect()`) ended the subpath. Filling always
+    /// closes every subpath implicitly; stroking does so only when this is
+    /// `true` (the spec's distinction between an open and a closed subpath).
+    pub closed: bool,
+}
+
 /// One recorded canvas 2d drawing operation.
 ///
 /// This is a **test seam**, not a spec type: the WHATWG Canvas 2D API has no
 /// "list of operations" object, and this crate records ops purely so hosts
 /// and tests can observe what script code issued. Recorded ops can be
 /// replayed into pixels by [`Runtime::canvas_rgba_for_test`]; the page
-/// render pipeline does not consume them yet (no canvas blit in layout).
+/// render pipeline does not consume them yet beyond the browser's canvas
+/// bitmap feed.
+///
+/// Only *painting* calls are recorded: `beginPath`/`moveTo`/`lineTo`/
+/// `closePath`/`rect` only build the context's current path, and the
+/// `fill()`/`stroke()` that paints it records the finished subpaths, so the
+/// recording is a faithful paint list independent of when the path was
+/// built. Transform methods and style assignments are likewise state, not
+/// ops: the transform and paint style are captured into each op at paint
+/// time (as the spec's "paint with the current state" model demands).
 #[derive(Debug, Clone, PartialEq)]
 pub enum CanvasOp {
-    /// `ctx.fillRect(x, y, w, h)` with the then-current `fillStyle`
-    /// serialized alongside (the spec captures the style at fill time).
+    /// `ctx.fillRect(x, y, w, h)` with the then-current `fillStyle` and CTM.
+    ///
+    /// `x`/`y`/`width`/`height` are user-space; `transform` maps them into
+    /// device space. Under the identity transform the rasterizer uses the
+    /// pixel-center rectangle rule (negative sizes flip the rectangle).
+    /// Under any other transform the four transformed corners are filled as
+    /// a polygon (so rotation/skew work), and a rectangle whose transformed
+    /// corners are non-finite paints nothing.
     FillRect {
+        /// Left edge (user space).
         x: f64,
+        /// Top edge (user space).
         y: f64,
+        /// Width; negative values flip the rectangle.
         width: f64,
+        /// Height; negative values flip the rectangle.
         height: f64,
-        fill_style: String,
+        /// The `fillStyle` in effect at call time.
+        fill_style: CanvasPaintStyle,
+        /// The CTM in effect at call time.
+        transform: CanvasTransform,
     },
-    /// `ctx.clearRect(x, y, w, h)`.
+    /// `ctx.clearRect(x, y, w, h)` with the CTM in effect at call time.
+    /// Clears the covered pixels to transparent black (no compositing).
     ClearRect {
+        /// Left edge (user space).
         x: f64,
+        /// Top edge (user space).
         y: f64,
+        /// Width; negative values flip the rectangle.
         width: f64,
+        /// Height; negative values flip the rectangle.
         height: f64,
+        /// The CTM in effect at call time.
+        transform: CanvasTransform,
+    },
+    /// `ctx.fill()`: fills the current path with the `fillStyle` and CTM in
+    /// effect at call time, using the **even-odd** rule across all subpaths
+    /// (every subpath is implicitly closed for filling).
+    Fill {
+        /// The path's subpaths, in user space.
+        subpaths: Vec<CanvasSubpath>,
+        /// The `fillStyle` in effect at call time.
+        fill_style: CanvasPaintStyle,
+        /// The CTM in effect at call time.
+        transform: CanvasTransform,
+    },
+    /// `ctx.stroke()`: strokes every subpath with the `strokeStyle`,
+    /// `lineWidth` and CTM in effect at call time.
+    Stroke {
+        /// The path's subpaths, in user space.
+        subpaths: Vec<CanvasSubpath>,
+        /// The `strokeStyle` in effect at call time.
+        stroke_style: CanvasPaintStyle,
+        /// The `lineWidth` in effect at call time (positive and finite when
+        /// recorded through the JS binding).
+        line_width: f64,
+        /// The CTM in effect at call time.
+        transform: CanvasTransform,
+    },
+    /// `ctx.putImageData(imageData, dx, dy)`: writes the recorded RGBA bytes
+    /// verbatim (no compositing, no alpha blending, no CTM), clipped to the
+    /// canvas bounds.
+    PutImageData {
+        /// Destination x, after WebIDL `long` conversion.
+        dx: i32,
+        /// Destination y, after WebIDL `long` conversion.
+        dy: i32,
+        /// Source width in pixels.
+        width: u32,
+        /// Source height in pixels.
+        height: u32,
+        /// Straight-alpha RGBA bytes, `width * height * 4` long.
+        data: Vec<u8>,
     },
     /// `ctx.save()` — pushed the current drawing state.
     Save,
@@ -202,13 +499,79 @@ pub enum CanvasOp {
     Restore,
 }
 
+/// The context's current paint source for `fillStyle` / `strokeStyle`.
+///
+/// A color is stored already serialized (see [`parse_canvas_style`]); a
+/// gradient is stored as a token indexing [`Host::gradient_states`], which
+/// keeps the `CanvasGradient` object mutable (`addColorStop` after
+/// assignment affects later paints, per spec) while `save()`/`restore()`
+/// copies stay cheap.
+#[derive(Debug, Clone)]
+enum CanvasStyle {
+    /// Serialized color string.
+    Color(String),
+    /// Token of a `CanvasGradient` in [`Host::gradient_states`].
+    Gradient(u64),
+}
+
+/// The drawing state that `save()` stores and `restore()` reinstates.
+///
+/// The current path is **not** part of this state (the spec keeps the path
+/// separate from the drawing state, so `save()`/`restore()` never restore
+/// the path), and neither is the recording itself.
+#[derive(Debug, Clone)]
+struct CanvasDrawingState {
+    fill_style: CanvasStyle,
+    stroke_style: CanvasStyle,
+    line_width: f64,
+    transform: CanvasTransform,
+}
+
+impl CanvasDrawingState {
+    /// The initial drawing state: `fillStyle`/`strokeStyle` `#000000`,
+    /// `lineWidth` 1, identity transform.
+    fn initial() -> CanvasDrawingState {
+        CanvasDrawingState {
+            fill_style: CanvasStyle::Color(CANVAS_DEFAULT_FILL_STYLE.to_string()),
+            stroke_style: CanvasStyle::Color(CANVAS_DEFAULT_STROKE_STYLE.to_string()),
+            line_width: CANVAS_DEFAULT_LINE_WIDTH,
+            transform: CanvasTransform::identity(),
+        }
+    }
+}
+
+/// One path-building command recorded by `moveTo`/`lineTo`/`closePath`
+/// (`rect()` expands into these). Flattened into [`CanvasSubpath`]s only at
+/// paint time, so the drawing calls themselves stay cheap and the path is
+/// never part of the drawing-state stack.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum CanvasPathSegment {
+    /// `ctx.moveTo(x, y)` — starts a new subpath at `(x, y)`.
+    MoveTo { x: f64, y: f64 },
+    /// `ctx.lineTo(x, y)` — appends a point (acting as `moveTo` when no
+    /// subpath is open, per spec).
+    LineTo { x: f64, y: f64 },
+    /// `ctx.closePath()` — closes the current subpath back to its start.
+    Close,
+}
+
+/// Rust-side state behind one `createLinearGradient` object.
+#[derive(Debug, Clone)]
+struct LinearGradientState {
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    stops: Vec<CanvasColorStop>,
+}
+
 /// Rust-side state behind one canvas element's 2d context.
 ///
 /// The context JS object is built once (at first `getContext('2d')`) and
 /// returned reference-identically by every later call, as the spec requires.
-/// `fill_style` is stored already serialized (see
-/// [`parse_canvas_style`]); `stack` holds saved copies of it for
-/// `save()`/`restore()`; `ops` is the recording exposed to hosts via
+/// `drawing` is the current (savable) drawing state; `stack` holds saved
+/// copies for `save()`/`restore()`; `path` is the path currently being
+/// built; `ops` is the recording exposed to hosts via
 /// [`Runtime::canvas_ops_for_test`] and replayed to pixels by
 /// [`Runtime::canvas_rgba_for_test`]. The recording grows unboundedly for
 /// the host's lifetime (no consumer drains it — honest non-goal).
@@ -216,8 +579,13 @@ struct CanvasContextState {
     /// The canvas element this context belongs to (for `ctx.canvas`,
     /// `getImageData` sizing and `toDataURL`).
     node: NodeId,
-    fill_style: String,
-    stack: Vec<String>,
+    /// Current drawing state (styles, line width, CTM).
+    drawing: CanvasDrawingState,
+    /// Saved drawing states, innermost last.
+    stack: Vec<CanvasDrawingState>,
+    /// Path-building commands since the last `beginPath()`.
+    path: Vec<CanvasPathSegment>,
+    /// The recorded paint ops, in call order.
     ops: Vec<CanvasOp>,
 }
 
@@ -356,6 +724,16 @@ pub(crate) struct Host {
     canvas_context_tokens: RefCell<HashMap<NodeId, u64>>,
     canvas_context_values: RefCell<HashMap<NodeId, Value>>,
     next_canvas_token: Cell<u64>,
+    /// Hidden token → shared `CanvasGradient` state (see
+    /// [`GRADIENT_TOKEN_KEY`]). Kept in the host (not in the JS wrapper) so
+    /// `addColorStop` after the gradient was assigned to `fillStyle` still
+    /// affects later paints, and so `fillStyle` can hand back the identical
+    /// object.
+    gradient_states: RefCell<HashMap<u64, Rc<RefCell<LinearGradientState>>>>,
+    /// Hidden gradient token → the one cached `CanvasGradient` JS object, so
+    /// `ctx.fillStyle === myGradient` holds after assignment.
+    gradient_values: RefCell<HashMap<u64, Value>>,
+    next_gradient_token: Cell<u64>,
     events: RefCell<EventRegistry>,
     /// Document URL; its tuple origin scopes both storage areas.
     document_url: RefCell<String>,
@@ -425,6 +803,9 @@ impl Host {
             canvas_context_tokens: RefCell::new(HashMap::new()),
             canvas_context_values: RefCell::new(HashMap::new()),
             next_canvas_token: Cell::new(1),
+            gradient_states: RefCell::new(HashMap::new()),
+            gradient_values: RefCell::new(HashMap::new()),
+            next_gradient_token: Cell::new(1),
             events: RefCell::new(EventRegistry::new()),
             document_url: RefCell::new(document_url),
             storage,
@@ -467,6 +848,13 @@ impl Host {
     fn next_canvas_token(&self) -> u64 {
         let token = self.next_canvas_token.get();
         self.next_canvas_token.set(token + 1);
+        token
+    }
+
+    /// Fresh, process-local token for a `CanvasGradient` wrapper object.
+    fn next_gradient_token(&self) -> u64 {
+        let token = self.next_gradient_token.get();
+        self.next_gradient_token.set(token + 1);
         token
     }
 
@@ -805,14 +1193,33 @@ fn canvas_src_over(dst: &mut [u8; 4], src: [u8; 4]) {
 /// Maximum pixels [`rasterize_canvas_ops`] will allocate (64 MiB RGBA).
 /// Canvas dimensions themselves are capped at 2^15−1 per spec, whose square
 /// would be ~4 GiB — raster replay refuses absurd backing stores instead
-/// of allocating them.
+/// of allocating them. `putImageData` applies the same cap to its source
+/// region.
 const MAX_CANVAS_PIXELS: u64 = 16_777_216;
+
+/// Clamp a (possibly fractional, negative or NaN) device pixel index into
+/// `0..=max`. Used by the pixel-center coverage helpers so out-of-buffer and
+/// non-finite geometry can never index outside the raster.
+fn clamp_pixel_index(v: f64, max: u32) -> u32 {
+    if v.is_nan() || v <= 0.0 {
+        0
+    } else if v >= f64::from(max) {
+        max
+    } else {
+        v as u32
+    }
+}
 
 /// Coordinates of pixels covered by rect `(x, y, w, h)` under the
 /// pixel-center rule, clamped to the buffer. Negative widths/heights flip
 /// the rect (per spec, `fillRect` with negative dimensions paints the
 /// mirrored rectangle). Returns `(x0, y0, x1, y1)` exclusive-end bounds,
 /// or `None` when nothing is covered.
+///
+/// This axis-aligned fast path is used only under the **identity**
+/// transform: it clamps infinite extents to the buffer edge, so
+/// `fillRect(0, 0, Infinity, 1)` still fills the row. A transformed
+/// rectangle takes the polygon path instead (see [`rasterize_canvas_ops`]).
 fn canvas_rect_bounds(
     x: f64,
     y: f64,
@@ -824,21 +1231,14 @@ fn canvas_rect_bounds(
     let (x0f, x1f) = if w >= 0.0 { (x, x + w) } else { (x + w, x) };
     let (y0f, y1f) = if h >= 0.0 { (y, y + h) } else { (y + h, y) };
     // Pixel px is covered iff px+0.5 in [x0,x1): px in [ceil(x0-0.5), ceil(x1-0.5))
-    let px0 = (x0f - 0.5).ceil();
-    let px1 = (x1f - 0.5).ceil();
-    let py0 = (y0f - 0.5).ceil();
-    let py1 = (y1f - 0.5).ceil();
-    let clamp = |v: f64, max: u32| -> u32 {
-        if v.is_nan() || v <= 0.0 {
-            0
-        } else if v >= f64::from(max) {
-            max
-        } else {
-            v as u32
-        }
-    };
-    let (ax, bx) = (clamp(px0, buf_w), clamp(px1, buf_w));
-    let (ay, by) = (clamp(py0, buf_h), clamp(py1, buf_h));
+    let (ax, bx) = (
+        clamp_pixel_index((x0f - 0.5).ceil(), buf_w),
+        clamp_pixel_index((x1f - 0.5).ceil(), buf_w),
+    );
+    let (ay, by) = (
+        clamp_pixel_index((y0f - 0.5).ceil(), buf_h),
+        clamp_pixel_index((y1f - 0.5).ceil(), buf_h),
+    );
     if bx <= ax || by <= ay {
         None
     } else {
@@ -846,9 +1246,416 @@ fn canvas_rect_bounds(
     }
 }
 
+/// The four corners of rect `(x, y, w, h)` mapped into device space, in
+/// winding order. Negative sizes flip the rectangle (the corner order
+/// reverses, which the even-odd filler does not care about). Used when a
+/// `fillRect`/`clearRect` is recorded under a non-identity transform.
+fn canvas_rect_corners(
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    transform: CanvasTransform,
+) -> Vec<(f64, f64)> {
+    let (x0, x1) = if w >= 0.0 { (x, x + w) } else { (x + w, x) };
+    let (y0, y1) = if h >= 0.0 { (y, y + h) } else { (y + h, y) };
+    [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+        .iter()
+        .map(|&(px, py)| transform.apply(px, py))
+        .collect()
+}
+
+/// A paint source resolved from a [`CanvasPaintStyle`] and its CTM.
+///
+/// Gradients are evaluated in **user space**: the op's inverse CTM maps a
+/// device pixel center back to user space, that point is projected onto the
+/// gradient axis, and the resulting `t` selects or interpolates between
+/// stops. A gradient therefore scales and rotates with the CTM exactly like
+/// the geometry it paints.
+enum CanvasPaint<'a> {
+    /// A constant straight-alpha color.
+    Solid([u8; 4]),
+    /// A linear gradient sampled per pixel.
+    Linear {
+        /// The recorded gradient description (user space).
+        gradient: &'a CanvasLinearGradient,
+        /// Offsets and colors parsed from the stops, sorted by offset, with
+        /// unparsable (e.g. `hsl()`) colors dropped.
+        stops: Vec<(f64, [u8; 4])>,
+        /// Device → user transform (`None` when the CTM is singular).
+        to_user: Option<CanvasTransform>,
+    },
+}
+
+impl<'a> CanvasPaint<'a> {
+    /// Resolve a recorded paint style. Returns `None` when the style paints
+    /// nothing at all (an unparsable color, or a gradient whose every stop
+    /// color is unparsable).
+    fn resolve(style: &'a CanvasPaintStyle, transform: CanvasTransform) -> Option<CanvasPaint<'a>> {
+        match style {
+            CanvasPaintStyle::Color(serialized) => {
+                Some(CanvasPaint::Solid(parse_canvas_color_rgba(serialized)?))
+            }
+            CanvasPaintStyle::LinearGradient(gradient) => {
+                let mut stops: Vec<(f64, [u8; 4])> = gradient
+                    .stops
+                    .iter()
+                    .filter_map(|stop| {
+                        parse_canvas_color_rgba(&stop.color).map(|rgba| (stop.offset, rgba))
+                    })
+                    .collect();
+                if stops.is_empty() {
+                    return None;
+                }
+                // The spec sorts stops by offset; a stable sort keeps
+                // insertion order for equal offsets (the later stop wins
+                // there, see `sample_gradient`).
+                stops.sort_by(|a, b| a.0.total_cmp(&b.0));
+                Some(CanvasPaint::Linear {
+                    gradient,
+                    stops,
+                    to_user: transform.inverse(),
+                })
+            }
+        }
+    }
+
+    /// The color this paint contributes at one device pixel center, or
+    /// `None` when it contributes nothing (fully transparent).
+    fn color_at(&self, device_x: f64, device_y: f64) -> Option<[u8; 4]> {
+        match self {
+            CanvasPaint::Solid(src) => {
+                if src[3] == 0 {
+                    None
+                } else {
+                    Some(*src)
+                }
+            }
+            CanvasPaint::Linear {
+                gradient,
+                stops,
+                to_user,
+            } => {
+                // A singular CTM collapses the user space to a point; sample
+                // the start of the axis (effectively the first stop).
+                let (ux, uy) = match to_user {
+                    Some(inverse) => inverse.apply(device_x, device_y),
+                    None => (gradient.x0, gradient.y0),
+                };
+                let dx = gradient.x1 - gradient.x0;
+                let dy = gradient.y1 - gradient.y0;
+                let len_sq = dx * dx + dy * dy;
+                let t = if len_sq <= 0.0 {
+                    0.0
+                } else {
+                    ((ux - gradient.x0) * dx + (uy - gradient.y0) * dy) / len_sq
+                };
+                let color = sample_gradient(stops, t)?;
+                if color[3] == 0 {
+                    None
+                } else {
+                    Some(color)
+                }
+            }
+        }
+    }
+}
+
+/// Component-wise sRGB interpolation between two straight-alpha colors.
+/// Channels are rounded half away from zero, which is deterministic
+/// (documented simplification: the spec interpolates in premultiplied sRGB).
+fn lerp_canvas_color(a: [u8; 4], b: [u8; 4], t: f64) -> [u8; 4] {
+    let mix = |from: u8, to: u8| -> u8 {
+        (f64::from(from) * (1.0 - t) + f64::from(to) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    [
+        mix(a[0], b[0]),
+        mix(a[1], b[1]),
+        mix(a[2], b[2]),
+        mix(a[3], b[3]),
+    ]
+}
+
+/// Sample a sorted stop list at position `t`. A `t` before the first stop
+/// uses the first stop's color and a `t` after the last uses the last stop's
+/// color (the spec's "extend with the first/last stop" rule). Equal offsets
+/// keep insertion order, so the later stop wins for `t` exactly at that
+/// offset.
+fn sample_gradient(stops: &[(f64, [u8; 4])], t: f64) -> Option<[u8; 4]> {
+    let first = *stops.first()?;
+    let last = *stops.last()?;
+    if t.is_nan() {
+        return Some(first.1);
+    }
+    if t <= first.0 {
+        return Some(first.1);
+    }
+    if t >= last.0 {
+        return Some(last.1);
+    }
+    for window in stops.windows(2) {
+        let (offset0, color0) = window[0];
+        let (offset1, color1) = window[1];
+        if t >= offset0 && t < offset1 {
+            let span = offset1 - offset0;
+            if span <= 0.0 {
+                return Some(color1);
+            }
+            return Some(lerp_canvas_color(color0, color1, (t - offset0) / span));
+        }
+    }
+    Some(last.1)
+}
+
+/// What a covered pixel becomes during raster replay.
+#[derive(Clone, Copy)]
+enum CanvasRasterTarget<'a> {
+    /// Composite the paint source over the existing pixel.
+    Paint(&'a CanvasPaint<'a>),
+    /// Clear the pixel to transparent black (no compositing).
+    Erase,
+}
+
+/// The raster buffer plus the coverage target one replay pass writes into.
+struct CanvasRaster<'a, 'b> {
+    buf: &'a mut [u8],
+    width: u32,
+    height: u32,
+    target: CanvasRasterTarget<'b>,
+}
+
+impl CanvasRaster<'_, '_> {
+    /// Apply the target to one device pixel. Out-of-bounds pixels are
+    /// silently ignored, so callers do not have to pre-clip.
+    fn pixel(&mut self, px: i64, py: i64) {
+        if px < 0 || py < 0 || px >= i64::from(self.width) || py >= i64::from(self.height) {
+            return;
+        }
+        let stride = self.width as usize;
+        let i = (py as usize * stride + px as usize) * 4;
+        match self.target {
+            CanvasRasterTarget::Erase => self.buf[i..i + 4].fill(0),
+            CanvasRasterTarget::Paint(paint) => {
+                let Some(src) = paint.color_at(px as f64 + 0.5, py as f64 + 0.5) else {
+                    return;
+                };
+                let mut dst = [
+                    self.buf[i],
+                    self.buf[i + 1],
+                    self.buf[i + 2],
+                    self.buf[i + 3],
+                ];
+                canvas_src_over(&mut dst, src);
+                self.buf[i..i + 4].copy_from_slice(&dst);
+            }
+        }
+    }
+}
+
+/// Fill the even-odd union of `polygons` (device-space point lists) by the
+/// scanline rule:
+///
+/// 1. Every polygon edge is added to one edge list; horizontal edges are
+///    dropped (they never cross a scanline) and edges with non-finite
+///    coordinates are dropped too.
+/// 2. For each pixel row, the ray `y = row + 0.5` is intersected with every
+///    edge using the half-open rule (`y0 <= y < y1`, whichever endpoint is
+///    lower) so a vertex shared by two edges is counted exactly once. A
+///    non-finite intersection `x` is dropped (documented limitation for
+///    coordinates near the f64 limits).
+/// 3. The intersection `x` values are sorted and consecutive pairs form
+///    covered spans (even-odd: spans 1, 3, 5, … are inside).
+/// 4. A pixel is covered when its center `x = column + 0.5` lies in a span's
+///    half-open interval, i.e. columns in
+///    `[ceil(x0 - 0.5), ceil(x1 - 0.5))`.
+///
+/// This is the same pixel-center rule `fillRect` uses under the identity
+/// transform, so path fills and rect fills agree on edges. Subpaths are
+/// implicitly closed for filling, per spec; self-intersecting paths follow
+/// the even-odd rule (alternating inside/outside), not the nonzero rule.
+fn rasterize_polygons(raster: &mut CanvasRaster<'_, '_>, polygons: &[Vec<(f64, f64)>]) {
+    // (x0, y0, x1, y1) per non-horizontal, finite edge.
+    let mut edges: Vec<(f64, f64, f64, f64)> = Vec::new();
+    for polygon in polygons {
+        if polygon.len() < 2 {
+            continue;
+        }
+        for index in 0..polygon.len() {
+            let (x0, y0) = polygon[index];
+            let (x1, y1) = polygon[(index + 1) % polygon.len()];
+            if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
+                continue;
+            }
+            if y0 == y1 {
+                continue;
+            }
+            edges.push((x0, y0, x1, y1));
+        }
+    }
+    if edges.is_empty() {
+        return;
+    }
+    let mut crossings: Vec<f64> = Vec::new();
+    for row in 0..raster.height {
+        let center_y = f64::from(row) + 0.5;
+        crossings.clear();
+        for &(x0, y0, x1, y1) in &edges {
+            let crosses = if y0 < y1 {
+                y0 <= center_y && center_y < y1
+            } else {
+                y1 <= center_y && center_y < y0
+            };
+            if crosses {
+                let x = x0 + (x1 - x0) * ((center_y - y0) / (y1 - y0));
+                // A finite edge can still intersect at a non-finite x when
+                // the coordinates are near the f64 limits; dropping the
+                // crossing keeps the span list sorted and finite (that edge
+                // contributes nothing, the same rule as non-finite edges).
+                if x.is_finite() {
+                    crossings.push(x);
+                }
+            }
+        }
+        if crossings.len() < 2 {
+            continue;
+        }
+        crossings.sort_by(f64::total_cmp);
+        let mut index = 0;
+        while index + 1 < crossings.len() {
+            let (span_start, span_end) = (crossings[index], crossings[index + 1]);
+            index += 2;
+            // Sorted and finite, so equal bounds are the only degenerate case
+            // (a zero-width span covers no pixel center).
+            if span_end <= span_start {
+                continue;
+            }
+            let first = clamp_pixel_index((span_start - 0.5).ceil(), raster.width);
+            let last = clamp_pixel_index((span_end - 0.5).ceil(), raster.width);
+            for column in first..last {
+                raster.pixel(i64::from(column), i64::from(row));
+            }
+        }
+    }
+}
+
+/// Stroke every subpath with a documented simple DDA rasterizer.
+///
+/// Model (deterministic, no antialiasing, no joins, caps or mitering):
+///
+/// 1. Each subpath's points are mapped through the CTM into device space; a
+///    subpath with any non-finite device point is skipped entirely.
+/// 2. `lineWidth` is rounded to the nearest integer pixel thickness `n`
+///    (clamped to `1..=`[`MAX_STROKE_THICKNESS`]). The spec's line width is
+///    a *user-space* length, so under a scaling CTM this is device-space
+///    thickness rather than the scaled width (documented divergence).
+/// 3. Each segment `p → q` is sampled at `ceil(length)` evenly spaced
+///    points along its device-space length. `length` is in device pixels,
+///    so consecutive samples are at most one pixel apart and a straight
+///    approximation cannot skip a pixel column or row.
+/// 4. Each sample contributes one pixel per perpendicular offset
+///    `k - (n - 1) / 2` for `k in 0..n` (offsets one device pixel apart), by
+///    flooring the offset point: the painted pixel is the one *containing*
+///    the sample, so a horizontal line at `y = 1` paints row 1.
+/// 5. A closed subpath also strokes the segment from its last point back to
+///    its first; an open subpath does not. A zero-length segment paints
+///    nothing (there are no round caps).
+///
+/// Consequences stated honestly: a thick diagonal stroke can show small gaps
+/// between perpendicular offsets (no antialiasing, no quad filling), and
+/// segment ends are square in the sampling sense rather than butt-capped.
+fn rasterize_stroke(
+    raster: &mut CanvasRaster<'_, '_>,
+    subpaths: &[CanvasSubpath],
+    line_width: f64,
+    transform: CanvasTransform,
+) {
+    let thickness = if line_width.is_finite() && line_width > 0.0 {
+        line_width.round()
+    } else {
+        1.0
+    };
+    let thickness = (thickness as i64).clamp(1, MAX_STROKE_THICKNESS);
+    for subpath in subpaths {
+        if subpath.points.len() < 2 {
+            continue;
+        }
+        let points: Vec<(f64, f64)> = subpath
+            .points
+            .iter()
+            .map(|&(x, y)| transform.apply(x, y))
+            .collect();
+        if points
+            .iter()
+            .any(|&(x, y)| !x.is_finite() || !y.is_finite())
+        {
+            continue;
+        }
+        let segments = if subpath.closed {
+            points.len()
+        } else {
+            points.len() - 1
+        };
+        for index in 0..segments {
+            let from = points[index];
+            let to = points[(index + 1) % points.len()];
+            stroke_segment(raster, from, to, thickness);
+        }
+    }
+}
+
+/// Rasterize one device-space segment of a stroke (see [`rasterize_stroke`]
+/// for the sampling model).
+fn stroke_segment(
+    raster: &mut CanvasRaster<'_, '_>,
+    from: (f64, f64),
+    to: (f64, f64),
+    thickness: i64,
+) {
+    let dx = to.0 - from.0;
+    let dy = to.1 - from.1;
+    let length = dx.hypot(dy);
+    if !length.is_finite() || length <= 0.0 {
+        return;
+    }
+    // Unit direction and its perpendicular.
+    let (ux, uy) = (dx / length, dy / length);
+    let (nx, ny) = (-uy, ux);
+    let steps = (length.ceil() as i64).clamp(1, MAX_STROKE_STEPS);
+    let half = (thickness - 1) as f64 / 2.0;
+    for step in 0..=steps {
+        let t = step as f64 / steps as f64;
+        let sample_x = from.0 + dx * t;
+        let sample_y = from.1 + dy * t;
+        for k in 0..thickness {
+            let offset = k as f64 - half;
+            raster.pixel(
+                (sample_x + nx * offset).floor() as i64,
+                (sample_y + ny * offset).floor() as i64,
+            );
+        }
+    }
+}
+
 /// Replays recorded canvas ops onto a fresh transparent straight-RGBA
-/// buffer of `width`×`height` pixels. `Save`/`Restore` are no-ops here
-/// (the recording captured the effective `fillStyle` at each fill).
+/// buffer of `width`×`height` pixels, in call order.
+///
+/// `Save`/`Restore` are no-ops here (the recording captured the effective
+/// style, line width and CTM at each paint). Coverage is pixel-center based
+/// and deterministic:
+///
+/// - `fillRect`/`clearRect` under the identity transform use the
+///   pixel-center rectangle rule (negative sizes flip; infinite extents
+///   clamp to the buffer edge).
+/// - `fillRect`/`clearRect` under any other transform fill their four
+///   transformed corners as a polygon with the even-odd scanline rule, and
+///   paint nothing when a transformed corner is non-finite.
+/// - `fill` fills all subpaths together as closed polygons with the
+///   even-odd rule (so holes work).
+/// - `stroke` uses the DDA model documented on [`rasterize_stroke`].
+/// - `putImageData` copies its bytes verbatim, clipped to the buffer.
+///
 /// Returns `None` when the requested backing store exceeds
 /// [`MAX_CANVAS_PIXELS`].
 fn rasterize_canvas_ops(ops: &[CanvasOp], width: u32, height: u32) -> Option<Vec<u8>> {
@@ -865,21 +1672,34 @@ fn rasterize_canvas_ops(ops: &[CanvasOp], width: u32, height: u32) -> Option<Vec
                 width: w,
                 height: h,
                 fill_style,
+                transform,
             } => {
-                let Some(src) = parse_canvas_color_rgba(fill_style) else {
+                let Some(paint) = CanvasPaint::resolve(fill_style, *transform) else {
                     continue;
                 };
-                if src[3] == 0 {
-                    continue;
-                }
-                if let Some((x0, y0, x1, y1)) = canvas_rect_bounds(*x, *y, *w, *h, width, height) {
-                    for py in y0..y1 {
-                        for px in x0..x1 {
-                            let i = (py as usize * stride + px as usize) * 4;
-                            let mut dst = [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]];
-                            canvas_src_over(&mut dst, src);
-                            buf[i..i + 4].copy_from_slice(&dst);
+                let mut raster = CanvasRaster {
+                    buf: &mut buf,
+                    width,
+                    height,
+                    target: CanvasRasterTarget::Paint(&paint),
+                };
+                if transform.is_identity() {
+                    if let Some((x0, y0, x1, y1)) =
+                        canvas_rect_bounds(*x, *y, *w, *h, width, height)
+                    {
+                        for py in y0..y1 {
+                            for px in x0..x1 {
+                                raster.pixel(i64::from(px), i64::from(py));
+                            }
                         }
+                    }
+                } else {
+                    let corners = canvas_rect_corners(*x, *y, *w, *h, *transform);
+                    if corners
+                        .iter()
+                        .all(|&(px, py)| px.is_finite() && py.is_finite())
+                    {
+                        rasterize_polygons(&mut raster, &[corners]);
                     }
                 }
             }
@@ -888,13 +1708,104 @@ fn rasterize_canvas_ops(ops: &[CanvasOp], width: u32, height: u32) -> Option<Vec
                 y,
                 width: w,
                 height: h,
+                transform,
             } => {
-                if let Some((x0, y0, x1, y1)) = canvas_rect_bounds(*x, *y, *w, *h, width, height) {
-                    for py in y0..y1 {
-                        for px in x0..x1 {
-                            let i = (py as usize * stride + px as usize) * 4;
-                            buf[i..i + 4].fill(0);
+                let mut raster = CanvasRaster {
+                    buf: &mut buf,
+                    width,
+                    height,
+                    target: CanvasRasterTarget::Erase,
+                };
+                if transform.is_identity() {
+                    if let Some((x0, y0, x1, y1)) =
+                        canvas_rect_bounds(*x, *y, *w, *h, width, height)
+                    {
+                        for py in y0..y1 {
+                            for px in x0..x1 {
+                                raster.pixel(i64::from(px), i64::from(py));
+                            }
                         }
+                    }
+                } else {
+                    let corners = canvas_rect_corners(*x, *y, *w, *h, *transform);
+                    if corners
+                        .iter()
+                        .all(|&(px, py)| px.is_finite() && py.is_finite())
+                    {
+                        rasterize_polygons(&mut raster, &[corners]);
+                    }
+                }
+            }
+            CanvasOp::Fill {
+                subpaths,
+                fill_style,
+                transform,
+            } => {
+                let Some(paint) = CanvasPaint::resolve(fill_style, *transform) else {
+                    continue;
+                };
+                let polygons: Vec<Vec<(f64, f64)>> = subpaths
+                    .iter()
+                    .map(|subpath| {
+                        subpath
+                            .points
+                            .iter()
+                            .map(|&(x, y)| transform.apply(x, y))
+                            .collect()
+                    })
+                    .collect();
+                let mut raster = CanvasRaster {
+                    buf: &mut buf,
+                    width,
+                    height,
+                    target: CanvasRasterTarget::Paint(&paint),
+                };
+                rasterize_polygons(&mut raster, &polygons);
+            }
+            CanvasOp::Stroke {
+                subpaths,
+                stroke_style,
+                line_width,
+                transform,
+            } => {
+                let Some(paint) = CanvasPaint::resolve(stroke_style, *transform) else {
+                    continue;
+                };
+                let mut raster = CanvasRaster {
+                    buf: &mut buf,
+                    width,
+                    height,
+                    target: CanvasRasterTarget::Paint(&paint),
+                };
+                rasterize_stroke(&mut raster, subpaths, *line_width, *transform);
+            }
+            CanvasOp::PutImageData {
+                dx,
+                dy,
+                width: source_width,
+                height: source_height,
+                data,
+            } => {
+                let source_stride = *source_width as usize * 4;
+                if source_stride == 0 {
+                    continue;
+                }
+                for row in 0..*source_height {
+                    for column in 0..*source_width {
+                        let px = i64::from(*dx) + i64::from(column);
+                        let py = i64::from(*dy) + i64::from(row);
+                        if px < 0 || py < 0 || px >= i64::from(width) || py >= i64::from(height) {
+                            continue;
+                        }
+                        let source_index = row as usize * source_stride + column as usize * 4;
+                        if source_index + 4 > data.len() {
+                            continue;
+                        }
+                        let destination_index = (py as usize * stride + px as usize) * 4;
+                        // putImageData replaces pixels outright: no
+                        // compositing, no alpha blending (per spec).
+                        buf[destination_index..destination_index + 4]
+                            .copy_from_slice(&data[source_index..source_index + 4]);
                     }
                 }
             }
@@ -914,9 +1825,13 @@ fn rasterize_canvas_ops(ops: &[CanvasOp], width: u32, height: u32) -> Option<Vec
 /// not colors and are likewise ignored. The initial value is `#000000`.
 ///
 /// Documented divergences: functional colors are not re-serialized to a
-/// canonical form, and `CanvasGradient`/`CanvasPattern` objects are not
-/// supported (assigning one is a silent no-op). Hex with alpha (`#rgba`,
-/// `#rrggbbaa`) does expand/serialize canonically.
+/// canonical form, and `hsl()`/`hsla()`/`var()` values are stored verbatim
+/// but replay as transparent (see [`parse_canvas_color_rgba`]).
+/// `CanvasGradient` assignment is handled before this function is reached
+/// (see `make_canvas_context_value`); a `CanvasPattern` is not representable,
+/// so a non-gradient object goes through ToString (`[object Object]`) and is
+/// ignored as an unparsable color. Hex with alpha (`#rgba`, `#rrggbbaa`)
+/// does expand/serialize canonically.
 fn parse_canvas_style(value: &str) -> Option<String> {
     let trimmed = value.trim();
     if let Some(hex) = trimmed.strip_prefix('#') {
@@ -1000,6 +1915,258 @@ fn canvas_number_arg(args: &[Value], index: usize) -> Result<f64, JsError> {
             Ok(if n.is_nan() { 0.0 } else { n })
         }
     }
+}
+
+/// WebIDL `long` conversion for `putImageData`'s `dx`/`dy`: ToNumber, then
+/// truncation toward zero and wrapping modulo 2^32 into the signed range
+/// (`NaN`/`±Infinity` convert to 0, as WebIDL's `long` conversion requires).
+fn canvas_long_arg(args: &[Value], index: usize) -> Result<i32, JsError> {
+    let n = match args.get(index) {
+        None => return Ok(0),
+        Some(v) => v.to_number()?,
+    };
+    if !n.is_finite() {
+        return Ok(0);
+    }
+    // `rem_euclid` maps any finite value into `0.0..2^32` (including huge
+    // magnitudes and negatives), giving the modulo step of the algorithm.
+    let wrapped = n.trunc().rem_euclid(4_294_967_296.0);
+    Ok(if wrapped >= 2_147_483_648.0 {
+        (wrapped - 4_294_967_296.0) as i32
+    } else {
+        wrapped as i32
+    })
+}
+
+/// WebIDL `double` conversion that throws on `NaN`/`±Infinity` — the
+/// conversion the canvas transform and gradient-create methods use (the
+/// spec makes those arguments `double`, which rejects non-finite values,
+/// unlike the `unrestricted double` used by `fillRect`).
+fn canvas_finite_arg(args: &[Value], index: usize) -> Result<f64, JsError> {
+    let value = args.get(index).ok_or_else(|| {
+        type_error(format!(
+            "CanvasRenderingContext2D method requires argument {}",
+            index + 1
+        ))
+    })?;
+    let n = value.to_number()?;
+    if !n.is_finite() {
+        return Err(type_error(
+            "CanvasRenderingContext2D method arguments must be finite numbers",
+        ));
+    }
+    Ok(n)
+}
+
+/// ECMA-262 `ToUint8Clamp`: clamp to `0..=255`, rounding half to even.
+/// `NaN` converts to 0. Used for `putImageData` source values, which are a
+/// plain Array here instead of a `Uint8ClampedArray` (documented
+/// divergence), so the conversion is applied explicitly.
+fn to_uint8_clamp(n: f64) -> u8 {
+    if n.is_nan() || n <= 0.0 {
+        return 0;
+    }
+    if n >= 255.0 {
+        return 255;
+    }
+    let floor = n.floor();
+    let fraction = n - floor;
+    if fraction < 0.5 {
+        floor as u8
+    } else if fraction > 0.5 {
+        (floor + 1.0) as u8
+    } else if (floor as u64).is_multiple_of(2) {
+        floor as u8
+    } else {
+        (floor + 1.0) as u8
+    }
+}
+
+/// Flatten the context's path-building commands into paintable subpaths.
+///
+/// `closePath` marks the current subpath closed and, per spec, leaves the
+/// current point at that subpath's start; a `lineTo` afterwards therefore
+/// begins a new subpath at that start point. A `lineTo` with no subpath open
+/// acts like `moveTo` (the spec's rule), and a `closePath` with no subpath
+/// open is a no-op.
+fn flatten_canvas_path(segments: &[CanvasPathSegment]) -> Vec<CanvasSubpath> {
+    let mut subpaths: Vec<CanvasSubpath> = Vec::new();
+    // The open subpath's points; `None` when no subpath is being built.
+    let mut current: Option<Vec<(f64, f64)>> = None;
+    // Start point of the last closed subpath, for a `lineTo` that follows a
+    // `closePath`.
+    let mut pending_start: Option<(f64, f64)> = None;
+    for segment in segments {
+        match *segment {
+            CanvasPathSegment::MoveTo { x, y } => {
+                if let Some(points) = current.take() {
+                    subpaths.push(CanvasSubpath {
+                        points,
+                        closed: false,
+                    });
+                }
+                current = Some(vec![(x, y)]);
+                pending_start = None;
+            }
+            CanvasPathSegment::LineTo { x, y } => match current.as_mut() {
+                Some(points) => points.push((x, y)),
+                None => {
+                    let start = pending_start.take().unwrap_or((x, y));
+                    let mut points = vec![start];
+                    if start != (x, y) {
+                        points.push((x, y));
+                    }
+                    current = Some(points);
+                }
+            },
+            CanvasPathSegment::Close => {
+                if let Some(points) = current.take() {
+                    if let Some(&start) = points.first() {
+                        subpaths.push(CanvasSubpath {
+                            points,
+                            closed: true,
+                        });
+                        pending_start = Some(start);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(points) = current.take() {
+        subpaths.push(CanvasSubpath {
+            points,
+            closed: false,
+        });
+    }
+    subpaths
+}
+
+/// Read the gradient token hidden on a `CanvasGradient` wrapper object.
+fn gradient_token_of(value: &Value) -> Option<u64> {
+    let Value::Object(object) = value else {
+        return None;
+    };
+    let guard = object.borrow();
+    match guard.props.get(GRADIENT_TOKEN_KEY) {
+        Some(Property::Data(Value::Number(n))) => Some(*n as u64),
+        _ => None,
+    }
+}
+
+/// Resolve a context style for the `fillStyle`/`strokeStyle` getters: colors
+/// serialize to a string, gradients hand back the identical object (the
+/// spec's union), so `ctx.fillStyle === myGradient` is observable.
+fn canvas_style_value(host: &HostRef, style: &CanvasStyle) -> Value {
+    match style {
+        CanvasStyle::Color(serialized) => Value::str(serialized.clone()),
+        CanvasStyle::Gradient(token) => host
+            .gradient_values
+            .borrow()
+            .get(token)
+            .cloned()
+            .unwrap_or(Value::Undefined),
+    }
+}
+
+/// Resolve a context style into the serialized paint recorded on an op.
+/// Returns `None` only when the gradient state has vanished (it never does
+/// for a live context), in which case the paint is not recorded.
+fn canvas_paint_style_of(host: &HostRef, style: &CanvasStyle) -> Option<CanvasPaintStyle> {
+    match style {
+        CanvasStyle::Color(serialized) => Some(CanvasPaintStyle::Color(serialized.clone())),
+        CanvasStyle::Gradient(token) => {
+            let state = host.gradient_states.borrow().get(token).cloned()?;
+            let gradient = state.borrow();
+            Some(CanvasPaintStyle::LinearGradient(CanvasLinearGradient {
+                x0: gradient.x0,
+                y0: gradient.y0,
+                x1: gradient.x1,
+                y1: gradient.y1,
+                stops: gradient.stops.clone(),
+            }))
+        }
+    }
+}
+
+/// Read one `ImageData`-like dimension (`width`/`height`) for
+/// `putImageData`. The stand-in object is the plain `{width, height, data}`
+/// shape `getImageData` returns; values follow the WebIDL `unsigned long`
+/// conversion loosely (non-finite, negative and zero read as 0) and are
+/// clamped to `u32`. Documented divergence: there is no real `ImageData`
+/// interface to brand-check, so any object with those members is accepted.
+fn image_data_dimension(image: &Value, key: &str) -> Result<u32, JsError> {
+    let n = get_prop(image, key).to_number()?;
+    if !n.is_finite() || n <= 0.0 {
+        return Ok(0);
+    }
+    Ok(n.min(f64::from(u32::MAX)) as u32)
+}
+
+/// Create one `CanvasGradient` wrapper for a linear gradient, registering its
+/// Rust state and caching the JS object so `fillStyle` can return it
+/// reference-identically.
+fn make_linear_gradient_value(host: &HostRef, x0: f64, y0: f64, x1: f64, y1: f64) -> Value {
+    let token = host.next_gradient_token();
+    host.gradient_states.borrow_mut().insert(
+        token,
+        Rc::new(RefCell::new(LinearGradientState {
+            x0,
+            y0,
+            x1,
+            y1,
+            stops: Vec::new(),
+        })),
+    );
+    let object = JsObject::ordinary(None);
+    let add_host = host.clone();
+    let add_color_stop = native("CanvasGradient.addColorStop", move |this, args| {
+        let this = this.ok_or_else(|| {
+            type_error("CanvasGradient.addColorStop called with a non-object this")
+        })?;
+        let token = gradient_token_of(&this).ok_or_else(|| {
+            type_error("CanvasGradient.addColorStop called on an unexpected object")
+        })?;
+        let state = add_host
+            .gradient_states
+            .borrow()
+            .get(&token)
+            .cloned()
+            .ok_or_else(|| type_error("CanvasGradient state no longer exists"))?;
+        // Both arguments are required by the IDL (`double offset,
+        // CSSOMString color`); a short call is a TypeError.
+        if args.len() < 2 {
+            return Err(type_error(
+                "CanvasGradient.addColorStop requires an offset and a color",
+            ));
+        }
+        let offset = args[0].to_number()?;
+        // The spec's IDL uses `double` (non-finite throws) and then requires
+        // 0 <= offset <= 1 (IndexSizeError); both surface as TypeError here.
+        if !offset.is_finite() || !(0.0..=1.0).contains(&offset) {
+            return Err(type_error(
+                "CanvasGradient.addColorStop: offset must be finite and between 0 and 1",
+            ));
+        }
+        let raw_color = args[1].to_js_string()?;
+        // An unparsable color is a SyntaxError in the spec; TypeError here.
+        let color = parse_canvas_style(&raw_color)
+            .ok_or_else(|| type_error("CanvasGradient.addColorStop: invalid color"))?;
+        state
+            .borrow_mut()
+            .stops
+            .push(CanvasColorStop { offset, color });
+        Ok(Value::Undefined)
+    });
+    {
+        let mut guard = object.borrow_mut();
+        set_data(&mut guard, GRADIENT_TOKEN_KEY, Value::Number(token as f64));
+        set_data(&mut guard, "addColorStop", add_color_stop);
+    }
+    let value = Value::Object(object);
+    host.gradient_values
+        .borrow_mut()
+        .insert(token, value.clone());
+    value
 }
 
 /// CRC-32 (IEEE, reflected `0xEDB88320`) for PNG chunk checksums — the
@@ -1127,16 +2294,40 @@ fn canvas_context_state_of(
 /// Build the JS `CanvasRenderingContext2D`-subset wrapper for a state
 /// registered under `token`.
 ///
-/// Documented subset: the `fillStyle` accessor, `canvas` back-reference,
-/// `fillRect`/`clearRect`/`save`/`restore` (which **record** into
-/// [`CanvasContextState::ops`]), and `getImageData` (replays the recording
-/// on demand; `data` is a plain Array — see the method docs).
-/// `Runtime::canvas_ops_for_test` exposes the recording as a test seam.
-/// Everything else on the real interface — `strokeRect`,
-/// `beginPath`/`arc`/`fill`, `fillText`, transforms, `globalAlpha`,
-/// gradients, … — does not exist here and throws a `TypeError` on use
-/// ("… is not a function"), which is falsier than a browser but never
-/// silently wrong-painting.
+/// Documented subset:
+///
+/// - **Styles and state:** `fillStyle` / `strokeStyle` (color strings are
+///   serialized per [`parse_canvas_style`] and unparsable assignments are
+///   ignored; assigning a `CanvasGradient` stores the gradient itself),
+///   `lineWidth` (positive finite values only), `save()`/`restore()` of the
+///   drawing state, and the `canvas` back-reference.
+/// - **Rectangles:** `fillRect`, `clearRect`.
+/// - **Paths (polylines only):** `beginPath`, `moveTo`, `lineTo`,
+///   `closePath`, `rect`, `fill`, `stroke`. No curves, no `fillRule`
+///   argument (even-odd is the only fill rule), no `Path2D`.
+/// - **Transforms:** `translate`, `scale`, `setTransform`,
+///   `resetTransform` — a 2×3 affine CTM, captured per paint op.
+/// - **Gradients:** `createLinearGradient` with `addColorStop`;
+///   `createRadialGradient` returns `null` (documented non-goal).
+/// - **Pixels:** `getImageData` (replays the recording; `data` is a plain
+///   Array — see the method docs) and `putImageData` (accepts that same
+///   plain-object shape and writes bytes verbatim).
+///
+/// Painting calls **record** into [`CanvasContextState::ops`];
+/// [`Runtime::canvas_ops_for_test`] exposes the recording as a test seam and
+/// [`Runtime::canvas_rgba_for_test`] replays it to pixels.
+///
+/// Everything else on the real interface — `toBlob` (needs async tasks),
+/// `strokeRect`, `fillText`/`strokeText`/`measureText`, `bezierCurveTo`/
+/// `quadraticCurveTo`/`arc`/`ellipse`, `clip`, `drawImage`, `isPointInPath`,
+/// `createPattern`, `transform`, `rotate`, `getTransform`/`DOMMatrix`,
+/// `globalAlpha`/`globalCompositeOperation`, `filter`, `shadow*`,
+/// `imageSmoothing*`, `Path2D`, `OffscreenCanvas` — does not exist here and
+/// throws a `TypeError` on use ("… is not a function"), which is falsier
+/// than a browser but never silently wrong-painting. `toBlob` is
+/// deliberately **not faked**: a synchronous stand-in would misrepresent the
+/// spec's asynchronous contract, so the member is absent and calling it
+/// throws (the existing behavior for unknown members).
 fn make_canvas_context_value(host: &HostRef, token: u64) -> Value {
     let obj = JsObject::ordinary(None);
     {
@@ -1151,23 +2342,76 @@ fn make_canvas_context_value(host: &HostRef, token: u64) -> Value {
     let fill_get_host = host.clone();
     let fill_style_get = native("get CanvasRenderingContext2D.fillStyle", move |this, _| {
         let state = canvas_context_state_of(&fill_get_host, this.as_ref())?;
-        let serialized = state.borrow().fill_style.clone();
-        Ok(Value::str(serialized))
+        let style = state.borrow().drawing.fill_style.clone();
+        Ok(canvas_style_value(&fill_get_host, &style))
     });
     let fill_set_host = host.clone();
     let fill_style_set = native(
         "set CanvasRenderingContext2D.fillStyle",
         move |this, args| {
             let state = canvas_context_state_of(&fill_set_host, this.as_ref())?;
-            let raw = args
-                .first()
-                .map(|v| v.to_js_string())
-                .transpose()?
-                .unwrap_or_default();
+            let value = args.first().cloned().unwrap_or(Value::Undefined);
+            // The spec's `fillStyle` is a union of DOMString, CanvasGradient
+            // and CanvasPattern; a gradient assignment stores the gradient
+            // object (patterns are unsupported, documented).
+            if let Some(gradient) = gradient_token_of(&value) {
+                state.borrow_mut().drawing.fill_style = CanvasStyle::Gradient(gradient);
+                return Ok(Value::Undefined);
+            }
+            let raw = value.to_js_string()?;
             // An unparsable assignment is ignored (previous value kept), per
             // the spec; see `parse_canvas_style`.
             if let Some(serialized) = parse_canvas_style(&raw) {
-                state.borrow_mut().fill_style = serialized;
+                state.borrow_mut().drawing.fill_style = CanvasStyle::Color(serialized);
+            }
+            Ok(Value::Undefined)
+        },
+    );
+
+    let stroke_get_host = host.clone();
+    let stroke_style_get = native(
+        "get CanvasRenderingContext2D.strokeStyle",
+        move |this, _| {
+            let state = canvas_context_state_of(&stroke_get_host, this.as_ref())?;
+            let style = state.borrow().drawing.stroke_style.clone();
+            Ok(canvas_style_value(&stroke_get_host, &style))
+        },
+    );
+    let stroke_set_host = host.clone();
+    let stroke_style_set = native(
+        "set CanvasRenderingContext2D.strokeStyle",
+        move |this, args| {
+            let state = canvas_context_state_of(&stroke_set_host, this.as_ref())?;
+            let value = args.first().cloned().unwrap_or(Value::Undefined);
+            if let Some(gradient) = gradient_token_of(&value) {
+                state.borrow_mut().drawing.stroke_style = CanvasStyle::Gradient(gradient);
+                return Ok(Value::Undefined);
+            }
+            let raw = value.to_js_string()?;
+            if let Some(serialized) = parse_canvas_style(&raw) {
+                state.borrow_mut().drawing.stroke_style = CanvasStyle::Color(serialized);
+            }
+            Ok(Value::Undefined)
+        },
+    );
+
+    let line_width_get_host = host.clone();
+    let line_width_get = native("get CanvasRenderingContext2D.lineWidth", move |this, _| {
+        let state = canvas_context_state_of(&line_width_get_host, this.as_ref())?;
+        let line_width = state.borrow().drawing.line_width;
+        Ok(Value::Number(line_width))
+    });
+    let line_width_set_host = host.clone();
+    let line_width_set = native(
+        "set CanvasRenderingContext2D.lineWidth",
+        move |this, args| {
+            let state = canvas_context_state_of(&line_width_set_host, this.as_ref())?;
+            let value = args.first().cloned().unwrap_or(Value::Undefined);
+            let n = value.to_number()?;
+            // The spec ignores zero, negative, NaN and infinite assignments,
+            // leaving the previous value in place.
+            if n.is_finite() && n > 0.0 {
+                state.borrow_mut().drawing.line_width = n;
             }
             Ok(Value::Undefined)
         },
@@ -1176,28 +2420,43 @@ fn make_canvas_context_value(host: &HostRef, token: u64) -> Value {
     let fill_rect_host = host.clone();
     let fill_rect = native("CanvasRenderingContext2D.fillRect", move |this, args| {
         let state = canvas_context_state_of(&fill_rect_host, this.as_ref())?;
-        let mut state = state.borrow_mut();
-        let op = CanvasOp::FillRect {
-            x: canvas_number_arg(args, 0)?,
-            y: canvas_number_arg(args, 1)?,
-            width: canvas_number_arg(args, 2)?,
-            height: canvas_number_arg(args, 3)?,
-            fill_style: state.fill_style.clone(),
+        let x = canvas_number_arg(args, 0)?;
+        let y = canvas_number_arg(args, 1)?;
+        let width = canvas_number_arg(args, 2)?;
+        let height = canvas_number_arg(args, 3)?;
+        let (style, transform) = {
+            let guard = state.borrow();
+            (guard.drawing.fill_style.clone(), guard.drawing.transform)
         };
-        state.ops.push(op);
+        let Some(fill_style) = canvas_paint_style_of(&fill_rect_host, &style) else {
+            return Ok(Value::Undefined);
+        };
+        state.borrow_mut().ops.push(CanvasOp::FillRect {
+            x,
+            y,
+            width,
+            height,
+            fill_style,
+            transform,
+        });
         Ok(Value::Undefined)
     });
 
     let clear_rect_host = host.clone();
     let clear_rect = native("CanvasRenderingContext2D.clearRect", move |this, args| {
         let state = canvas_context_state_of(&clear_rect_host, this.as_ref())?;
-        let op = CanvasOp::ClearRect {
-            x: canvas_number_arg(args, 0)?,
-            y: canvas_number_arg(args, 1)?,
-            width: canvas_number_arg(args, 2)?,
-            height: canvas_number_arg(args, 3)?,
-        };
-        state.borrow_mut().ops.push(op);
+        let x = canvas_number_arg(args, 0)?;
+        let y = canvas_number_arg(args, 1)?;
+        let width = canvas_number_arg(args, 2)?;
+        let height = canvas_number_arg(args, 3)?;
+        let transform = state.borrow().drawing.transform;
+        state.borrow_mut().ops.push(CanvasOp::ClearRect {
+            x,
+            y,
+            width,
+            height,
+            transform,
+        });
         Ok(Value::Undefined)
     });
 
@@ -1205,7 +2464,7 @@ fn make_canvas_context_value(host: &HostRef, token: u64) -> Value {
     let save = native("CanvasRenderingContext2D.save", move |this, _| {
         let state = canvas_context_state_of(&save_host, this.as_ref())?;
         let mut state = state.borrow_mut();
-        let saved = state.fill_style.clone();
+        let saved = state.drawing.clone();
         state.stack.push(saved);
         state.ops.push(CanvasOp::Save);
         Ok(Value::Undefined)
@@ -1217,7 +2476,7 @@ fn make_canvas_context_value(host: &HostRef, token: u64) -> Value {
         let mut state = state.borrow_mut();
         // Restoring an empty stack is a silent no-op, as in the spec.
         if let Some(saved) = state.stack.pop() {
-            state.fill_style = saved;
+            state.drawing = saved;
         }
         state.ops.push(CanvasOp::Restore);
         Ok(Value::Undefined)
@@ -1311,6 +2570,280 @@ fn make_canvas_context_value(host: &HostRef, token: u64) -> Value {
         },
     );
 
+    // --- path building -----------------------------------------------------
+    // These only touch the context's current path; they record nothing. The
+    // path is painted by `fill()`/`stroke()`, which snapshot it into an op.
+    let begin_path_host = host.clone();
+    let begin_path = native("CanvasRenderingContext2D.beginPath", move |this, _| {
+        let state = canvas_context_state_of(&begin_path_host, this.as_ref())?;
+        state.borrow_mut().path.clear();
+        Ok(Value::Undefined)
+    });
+
+    let move_to_host = host.clone();
+    let move_to = native("CanvasRenderingContext2D.moveTo", move |this, args| {
+        let state = canvas_context_state_of(&move_to_host, this.as_ref())?;
+        let x = canvas_number_arg(args, 0)?;
+        let y = canvas_number_arg(args, 1)?;
+        state
+            .borrow_mut()
+            .path
+            .push(CanvasPathSegment::MoveTo { x, y });
+        Ok(Value::Undefined)
+    });
+
+    let line_to_host = host.clone();
+    let line_to = native("CanvasRenderingContext2D.lineTo", move |this, args| {
+        let state = canvas_context_state_of(&line_to_host, this.as_ref())?;
+        let x = canvas_number_arg(args, 0)?;
+        let y = canvas_number_arg(args, 1)?;
+        state
+            .borrow_mut()
+            .path
+            .push(CanvasPathSegment::LineTo { x, y });
+        Ok(Value::Undefined)
+    });
+
+    let close_path_host = host.clone();
+    let close_path = native("CanvasRenderingContext2D.closePath", move |this, _| {
+        let state = canvas_context_state_of(&close_path_host, this.as_ref())?;
+        state.borrow_mut().path.push(CanvasPathSegment::Close);
+        Ok(Value::Undefined)
+    });
+
+    // `rect(x, y, w, h)` adds a **new closed subpath** (per spec), so it does
+    // not connect to whatever subpath was open.
+    let rect_host = host.clone();
+    let rect = native("CanvasRenderingContext2D.rect", move |this, args| {
+        let state = canvas_context_state_of(&rect_host, this.as_ref())?;
+        let x = canvas_number_arg(args, 0)?;
+        let y = canvas_number_arg(args, 1)?;
+        let width = canvas_number_arg(args, 2)?;
+        let height = canvas_number_arg(args, 3)?;
+        let mut state = state.borrow_mut();
+        state.path.push(CanvasPathSegment::MoveTo { x, y });
+        state
+            .path
+            .push(CanvasPathSegment::LineTo { x: x + width, y });
+        state.path.push(CanvasPathSegment::LineTo {
+            x: x + width,
+            y: y + height,
+        });
+        state
+            .path
+            .push(CanvasPathSegment::LineTo { x, y: y + height });
+        state.path.push(CanvasPathSegment::Close);
+        Ok(Value::Undefined)
+    });
+
+    // `fill()`/`stroke()` paint the current path with the CTM in effect **at
+    // paint time** (path points stay in user space), so the recorded op
+    // stores the raw subpaths plus that CTM.
+    let fill_host = host.clone();
+    let fill = native("CanvasRenderingContext2D.fill", move |this, _| {
+        let state = canvas_context_state_of(&fill_host, this.as_ref())?;
+        let (subpaths, style, transform) = {
+            let guard = state.borrow();
+            (
+                flatten_canvas_path(&guard.path),
+                guard.drawing.fill_style.clone(),
+                guard.drawing.transform,
+            )
+        };
+        if let Some(fill_style) = canvas_paint_style_of(&fill_host, &style) {
+            state.borrow_mut().ops.push(CanvasOp::Fill {
+                subpaths,
+                fill_style,
+                transform,
+            });
+        }
+        Ok(Value::Undefined)
+    });
+
+    let stroke_host = host.clone();
+    let stroke = native("CanvasRenderingContext2D.stroke", move |this, _| {
+        let state = canvas_context_state_of(&stroke_host, this.as_ref())?;
+        let (subpaths, style, line_width, transform) = {
+            let guard = state.borrow();
+            (
+                flatten_canvas_path(&guard.path),
+                guard.drawing.stroke_style.clone(),
+                guard.drawing.line_width,
+                guard.drawing.transform,
+            )
+        };
+        if let Some(stroke_style) = canvas_paint_style_of(&stroke_host, &style) {
+            state.borrow_mut().ops.push(CanvasOp::Stroke {
+                subpaths,
+                stroke_style,
+                line_width,
+                transform,
+            });
+        }
+        Ok(Value::Undefined)
+    });
+
+    // --- transforms --------------------------------------------------------
+    // The transform methods post-multiply the CTM (the spec's
+    // `current transform matrix` update) and ignore non-finite arguments.
+    let translate_host = host.clone();
+    let translate = native("CanvasRenderingContext2D.translate", move |this, args| {
+        let state = canvas_context_state_of(&translate_host, this.as_ref())?;
+        let x = canvas_number_arg(args, 0)?;
+        let y = canvas_number_arg(args, 1)?;
+        if !(x.is_finite() && y.is_finite()) {
+            return Ok(Value::Undefined);
+        }
+        let mut state = state.borrow_mut();
+        state.drawing.transform = state.drawing.transform.post_multiply(CanvasTransform {
+            a: 1.0,
+            b: 0.0,
+            c: 0.0,
+            d: 1.0,
+            e: x,
+            f: y,
+        });
+        Ok(Value::Undefined)
+    });
+
+    let scale_host = host.clone();
+    let scale = native("CanvasRenderingContext2D.scale", move |this, args| {
+        let state = canvas_context_state_of(&scale_host, this.as_ref())?;
+        let sx = canvas_number_arg(args, 0)?;
+        let sy = canvas_number_arg(args, 1)?;
+        if !(sx.is_finite() && sy.is_finite()) {
+            return Ok(Value::Undefined);
+        }
+        let mut state = state.borrow_mut();
+        state.drawing.transform = state.drawing.transform.post_multiply(CanvasTransform {
+            a: sx,
+            b: 0.0,
+            c: 0.0,
+            d: sy,
+            e: 0.0,
+            f: 0.0,
+        });
+        Ok(Value::Undefined)
+    });
+
+    // `setTransform(a, b, c, d, e, f)` replaces the CTM outright. Omitted
+    // arguments read as 0 (this crate's uniform treatment of missing canvas
+    // numbers), so `setTransform()` produces the degenerate zero matrix and
+    // `resetTransform()` is the way back to the identity.
+    let set_transform_host = host.clone();
+    let set_transform = native(
+        "CanvasRenderingContext2D.setTransform",
+        move |this, args| {
+            let state = canvas_context_state_of(&set_transform_host, this.as_ref())?;
+            let transform = CanvasTransform {
+                a: canvas_number_arg(args, 0)?,
+                b: canvas_number_arg(args, 1)?,
+                c: canvas_number_arg(args, 2)?,
+                d: canvas_number_arg(args, 3)?,
+                e: canvas_number_arg(args, 4)?,
+                f: canvas_number_arg(args, 5)?,
+            };
+            if transform.is_finite() {
+                state.borrow_mut().drawing.transform = transform;
+            }
+            Ok(Value::Undefined)
+        },
+    );
+
+    let reset_transform_host = host.clone();
+    let reset_transform = native("CanvasRenderingContext2D.resetTransform", move |this, _| {
+        let state = canvas_context_state_of(&reset_transform_host, this.as_ref())?;
+        state.borrow_mut().drawing.transform = CanvasTransform::identity();
+        Ok(Value::Undefined)
+    });
+
+    // --- gradients ---------------------------------------------------------
+    // `createLinearGradient` throws on non-finite coordinates (the IDL
+    // arguments are `double`), per spec. `createRadialGradient` is a
+    // documented non-goal and returns `null` rather than a wrong gradient;
+    // assigning `null` to a style is ignored as an unparsable color.
+    let create_linear_gradient_host = host.clone();
+    let create_linear_gradient = native(
+        "CanvasRenderingContext2D.createLinearGradient",
+        move |this, args| {
+            canvas_context_state_of(&create_linear_gradient_host, this.as_ref())?;
+            let x0 = canvas_finite_arg(args, 0)?;
+            let y0 = canvas_finite_arg(args, 1)?;
+            let x1 = canvas_finite_arg(args, 2)?;
+            let y1 = canvas_finite_arg(args, 3)?;
+            Ok(make_linear_gradient_value(
+                &create_linear_gradient_host,
+                x0,
+                y0,
+                x1,
+                y1,
+            ))
+        },
+    );
+
+    let create_radial_gradient_host = host.clone();
+    let create_radial_gradient = native(
+        "CanvasRenderingContext2D.createRadialGradient",
+        move |this, _args| {
+            canvas_context_state_of(&create_radial_gradient_host, this.as_ref())?;
+            Ok(Value::Null)
+        },
+    );
+
+    // --- pixels ------------------------------------------------------------
+    // `putImageData(imageData, dx, dy)` writes the source bytes verbatim (no
+    // compositing, no CTM), clipped to the canvas. It accepts the same plain
+    // `{width, height, data}` shape `getImageData` returns; `data` is a
+    // plain Array of numbers converted with ToUint8Clamp.
+    let put_image_data_host = host.clone();
+    let put_image_data = native(
+        "CanvasRenderingContext2D.putImageData",
+        move |this, args| {
+            let state = canvas_context_state_of(&put_image_data_host, this.as_ref())?;
+            let image =
+                match args.first() {
+                    Some(Value::Object(object)) => Value::Object(object.clone()),
+                    _ => return Err(type_error(
+                        "CanvasRenderingContext2D.putImageData requires an ImageData-like object",
+                    )),
+                };
+            let dx = canvas_long_arg(args, 1)?;
+            let dy = canvas_long_arg(args, 2)?;
+            let width = image_data_dimension(&image, "width")?;
+            let height = image_data_dimension(&image, "height")?;
+            // A zero-area image writes nothing (the spec allows 0×0
+            // `ImageData`; there is nothing to write).
+            if width == 0 || height == 0 {
+                return Ok(Value::Undefined);
+            }
+            if u64::from(width) * u64::from(height) > MAX_CANVAS_PIXELS {
+                return Err(type_error(
+                    "CanvasRenderingContext2D.putImageData: region too large",
+                ));
+            }
+            let data = get_prop(&image, "data");
+            if !matches!(data, Value::Object(_)) {
+                return Err(type_error(
+                    "CanvasRenderingContext2D.putImageData: data must be an array of bytes",
+                ));
+            }
+            let count = width as usize * height as usize * 4;
+            let mut bytes = Vec::with_capacity(count);
+            for index in 0..count {
+                let value = get_prop(&data, &index.to_string());
+                bytes.push(to_uint8_clamp(value.to_number()?));
+            }
+            state.borrow_mut().ops.push(CanvasOp::PutImageData {
+                dx,
+                dy,
+                width,
+                height,
+                data: bytes,
+            });
+            Ok(Value::Undefined)
+        },
+    );
+
     {
         let mut guard = obj.borrow_mut();
         set_accessor(
@@ -1319,12 +2852,38 @@ fn make_canvas_context_value(host: &HostRef, token: u64) -> Value {
             Some(fill_style_get),
             Some(fill_style_set),
         );
+        set_accessor(
+            &mut guard,
+            "strokeStyle",
+            Some(stroke_style_get),
+            Some(stroke_style_set),
+        );
+        set_accessor(
+            &mut guard,
+            "lineWidth",
+            Some(line_width_get),
+            Some(line_width_set),
+        );
         set_accessor(&mut guard, "canvas", Some(canvas_get), None);
         set_data(&mut guard, "fillRect", fill_rect);
         set_data(&mut guard, "clearRect", clear_rect);
+        set_data(&mut guard, "beginPath", begin_path);
+        set_data(&mut guard, "moveTo", move_to);
+        set_data(&mut guard, "lineTo", line_to);
+        set_data(&mut guard, "closePath", close_path);
+        set_data(&mut guard, "rect", rect);
+        set_data(&mut guard, "fill", fill);
+        set_data(&mut guard, "stroke", stroke);
+        set_data(&mut guard, "translate", translate);
+        set_data(&mut guard, "scale", scale);
+        set_data(&mut guard, "setTransform", set_transform);
+        set_data(&mut guard, "resetTransform", reset_transform);
+        set_data(&mut guard, "createLinearGradient", create_linear_gradient);
+        set_data(&mut guard, "createRadialGradient", create_radial_gradient);
         set_data(&mut guard, "save", save);
         set_data(&mut guard, "restore", restore);
         set_data(&mut guard, "getImageData", get_image_data);
+        set_data(&mut guard, "putImageData", put_image_data);
     }
     Value::Object(obj)
 }
@@ -1339,8 +2898,9 @@ fn canvas_context_value(host: &HostRef, id: NodeId) -> Value {
     let token = host.next_canvas_token();
     let state = Rc::new(RefCell::new(CanvasContextState {
         node: id,
-        fill_style: CANVAS_DEFAULT_FILL_STYLE.to_string(),
+        drawing: CanvasDrawingState::initial(),
         stack: Vec::new(),
+        path: Vec::new(),
         ops: Vec::new(),
     }));
     host.canvas_context_states.borrow_mut().insert(token, state);
@@ -4471,11 +6031,15 @@ impl Runtime {
     ///
     /// **Test seam, not a spec API.** The WHATWG Canvas 2D API has no
     /// operation-list concept; this returns the recording this crate
-    /// keeps because it never rasterizes (see [`CanvasOp`]). Returns an
+    /// keeps instead of rasterizing eagerly (see [`CanvasOp`]). Returns an
     /// empty vec for a node that is not a canvas or whose context was
     /// never created with `getContext('2d')`. The recording is shared
     /// across isolated runtimes over the same host (like the document),
     /// and grows unboundedly for the lifetime of the host.
+    ///
+    /// Only *painting* calls are recorded (`fillRect`, `clearRect`, `fill`,
+    /// `stroke`, `putImageData`, `save`, `restore`); path-building and
+    /// transform calls are state, captured into the ops they affect.
     pub fn canvas_ops_for_test(&self, id: NodeId) -> Vec<CanvasOp> {
         self.host.canvas_ops_for_node(id)
     }
@@ -4487,12 +6051,28 @@ impl Runtime {
     /// **Test/host seam, not a spec API.** Returns `None` when the node is
     /// not a canvas element, when no 2d context was ever created for it, or
     /// when the backing store would exceed the rasterizer's documented
-    /// pixel cap. Painting follows the recorded ops in order: `fillRect`
-    /// composites src-over with the fill style captured at call time,
-    /// `clearRect` erases to transparent (destination-out within the rect),
-    /// coverage uses the pixel-center rule, and negative dimensions flip
-    /// the rectangle as the spec requires. `hsl()`/`hsla()`/`var()` fill
-    /// styles paint nothing in this slice (documented divergence).
+    /// pixel cap.
+    ///
+    /// Painting replays the recorded ops in call order, with coverage and
+    /// sampling rules documented on `rasterize_canvas_ops` (the exact
+    /// per-call algorithm lives on the helpers it calls):
+    ///
+    /// - `fillRect` composites src-over with the fill style and CTM captured
+    ///   at call time; `clearRect` erases to transparent (destination-out
+    ///   within the shape); negative dimensions flip the rectangle.
+    /// - `fill`/`stroke` paint the path snapshotted at paint time, with the
+    ///   CTM captured then (paths are user space, transformed at paint
+    ///   time). Fills use the even-odd scanline rule; strokes use a
+    ///   deterministic one-sample-per-device-pixel DDA with integer
+    ///   `lineWidth` thickness.
+    /// - Linear gradients project device pixel centers back into user space
+    ///   and interpolate stops in straight sRGB; `putImageData` copies bytes
+    ///   verbatim (no compositing).
+    ///
+    /// Documented divergences: `hsl()`/`hsla()`/`var()` colors (fill,
+    /// stroke or gradient stop) paint nothing; there is no antialiasing, no
+    /// line joins/caps/dashes, no `globalAlpha`, no `clip`, and the stroke
+    /// width is applied in device space rather than scaled by the CTM.
     pub fn canvas_rgba_for_test(&self, id: NodeId) -> Option<(u32, u32, Vec<u8>)> {
         let (ops, width, height) = {
             let doc = self.host.doc.borrow();

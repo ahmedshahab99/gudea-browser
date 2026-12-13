@@ -1,14 +1,18 @@
 //! Canvas 2D recording subset driven through real JavaScript: the
 //! `width`/`height` reflected attributes (default 300×150),
-//! `getContext('2d')` identity / non-`'2d'` `null`, `fillStyle`
-//! serialization and invalid-value rejection, and the recorded
-//! `fillRect`/`clearRect`/`save`/`restore` operations exposed through
-//! the `Runtime::canvas_ops_for_test` test seam, plus raster replay of
-//! the recording through `Runtime::canvas_rgba_for_test` (pixel-exact).
+//! `getContext('2d')` identity / non-`'2d'` `null`, `fillStyle` /
+//! `strokeStyle` / `lineWidth` serialization and invalid-value rejection,
+//! `save`/`restore` of the drawing state, and the recorded painting
+//! operations (`fillRect`, `clearRect`, `fill`, `stroke`, `putImageData`)
+//! exposed through the `Runtime::canvas_ops_for_test` test seam. Raster
+//! replay through `Runtime::canvas_rgba_for_test` is asserted pixel-exactly
+//! for rectangles, polylines (stroked with the documented DDA model and
+//! filled with the even-odd scanline rule), affine transforms and linear
+//! gradients.
 
 use gudea_dom::NodeId;
 use gudea_javascript::Value;
-use gudea_webapi::{CanvasOp, Runtime};
+use gudea_webapi::{CanvasOp, CanvasPaintStyle, CanvasSubpath, CanvasTransform, Runtime};
 
 fn fixture() -> Runtime {
     let rt = Runtime::new();
@@ -293,14 +297,16 @@ fn canvas_fillrect_records_args_and_fillstyle_at_call_time() {
                 y: 20.0,
                 width: 30.0,
                 height: 40.0,
-                fill_style: "#ff0000".to_string(),
+                fill_style: CanvasPaintStyle::Color("#ff0000".to_string()),
+                transform: CanvasTransform::identity(),
             },
             CanvasOp::FillRect {
                 x: 1.5,
                 y: 2.5,
                 width: 3.0,
                 height: 4.0,
-                fill_style: "#00ff00".to_string(),
+                fill_style: CanvasPaintStyle::Color("#00ff00".to_string()),
+                transform: CanvasTransform::identity(),
             },
         ]
     );
@@ -321,6 +327,7 @@ fn canvas_clearrect_records_args() {
             y: 6.0,
             width: 7.0,
             height: 8.0,
+            transform: CanvasTransform::identity(),
         }]
     );
 }
@@ -341,13 +348,15 @@ fn canvas_missing_and_nan_rect_args_read_as_zero() {
                 y: 0.0,
                 width: 0.0,
                 height: 0.0,
-                fill_style: "#000000".to_string(),
+                fill_style: CanvasPaintStyle::Color("#000000".to_string()),
+                transform: CanvasTransform::identity(),
             },
             CanvasOp::ClearRect {
                 x: 0.0,
                 y: 1.0,
                 width: 2.0,
                 height: 3.0,
+                transform: CanvasTransform::identity(),
             },
         ]
     );
@@ -424,13 +433,15 @@ fn canvas_ops_accumulate_across_isolated_runtimes_like_the_document() {
                 y: 1.0,
                 width: 1.0,
                 height: 1.0,
-                fill_style: "#000000".to_string(),
+                fill_style: CanvasPaintStyle::Color("#000000".to_string()),
+                transform: CanvasTransform::identity(),
             },
             CanvasOp::ClearRect {
                 x: 2.0,
                 y: 2.0,
                 width: 2.0,
                 height: 2.0,
+                transform: CanvasTransform::identity(),
             },
         ]
     );
@@ -675,4 +686,738 @@ fn canvas_context_methods_reject_a_foreign_this() {
     );
     assert!(result.is_err(), "expected a TypeError for a foreign this");
     assert!(rt.canvas_ops_for_test(by_id(&rt, "c")).is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// paths, strokes, transforms, gradients and putImageData
+// ---------------------------------------------------------------------------
+
+/// The current raster as `(width, height, rgba)`.
+fn canvas_raster(rt: &Runtime) -> (u32, u32, Vec<u8>) {
+    rt.canvas_rgba_for_test(by_id(rt, "c"))
+        .expect("canvas raster must exist")
+}
+
+/// Every pixel with non-zero alpha, in row-major order. Used for the
+/// pixel-exact stroke/path tests where listing the exact covered set is
+/// clearer than asserting each transparency individually.
+fn covered_pixels(buf: &[u8], width: u32, height: u32) -> Vec<(u32, u32)> {
+    let mut covered = Vec::new();
+    for y in 0..height {
+        for x in 0..width {
+            if px(buf, width, x, y)[3] != 0 {
+                covered.push((x, y));
+            }
+        }
+    }
+    covered
+}
+
+#[test]
+fn raster_stroke_horizontal_line_one_pixel_thick() {
+    let mut rt = fixture();
+    eval(
+        &mut rt,
+        "var c = document.getElementById('c'); c.width = 6; c.height = 3; \
+         var ctx = c.getContext('2d'); ctx.strokeStyle = '#ff0000'; \
+         ctx.beginPath(); ctx.moveTo(0, 1); ctx.lineTo(5, 1); ctx.stroke()",
+    );
+    let (w, h, buf) = canvas_raster(&rt);
+    assert_eq!((w, h), (6, 3));
+    // DDA: length 5 -> samples at x = 0..=5 on y = 1; floor(y) picks row 1.
+    for x in 0..w {
+        assert_eq!(px(&buf, w, x, 1), [255, 0, 0, 255], "row 1, column {x}");
+        assert_eq!(px(&buf, w, x, 0), [0, 0, 0, 0], "row 0, column {x}");
+        assert_eq!(px(&buf, w, x, 2), [0, 0, 0, 0], "row 2, column {x}");
+    }
+}
+
+#[test]
+fn raster_stroke_vertical_line_one_pixel_thick() {
+    let mut rt = fixture();
+    eval(
+        &mut rt,
+        "var c = document.getElementById('c'); c.width = 3; c.height = 6; \
+         var ctx = c.getContext('2d'); ctx.strokeStyle = '#ff0000'; \
+         ctx.beginPath(); ctx.moveTo(1, 0); ctx.lineTo(1, 5); ctx.stroke()",
+    );
+    let (w, h, buf) = canvas_raster(&rt);
+    assert_eq!((w, h), (3, 6));
+    for y in 0..h {
+        assert_eq!(px(&buf, w, 1, y), [255, 0, 0, 255], "column 1, row {y}");
+        assert_eq!(px(&buf, w, 0, y), [0, 0, 0, 0], "column 0, row {y}");
+        assert_eq!(px(&buf, w, 2, y), [0, 0, 0, 0], "column 2, row {y}");
+    }
+}
+
+#[test]
+fn raster_stroke_diagonal_line_one_pixel_thick() {
+    let mut rt = fixture();
+    eval(
+        &mut rt,
+        "var c = document.getElementById('c'); c.width = 4; c.height = 4; \
+         var ctx = c.getContext('2d'); ctx.strokeStyle = '#ff0000'; \
+         ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(3, 3); ctx.stroke()",
+    );
+    let (w, h, buf) = canvas_raster(&rt);
+    // length = 3*sqrt(2) ~= 4.243 -> 5 DDA steps at (0,0) .. (3,3); the
+    // intermediate samples floor onto the same pixels, so the painted set is
+    // exactly the diagonal.
+    assert_eq!(
+        covered_pixels(&buf, w, h),
+        vec![(0, 0), (1, 1), (2, 2), (3, 3)]
+    );
+}
+
+#[test]
+fn raster_stroke_thickness_three_spans_three_rows() {
+    let mut rt = fixture();
+    eval(
+        &mut rt,
+        "var c = document.getElementById('c'); c.width = 4; c.height = 5; \
+         var ctx = c.getContext('2d'); ctx.strokeStyle = '#ff0000'; \
+         ctx.lineWidth = 3; \
+         ctx.beginPath(); ctx.moveTo(0, 2); ctx.lineTo(3, 2); ctx.stroke()",
+    );
+    let (w, h, buf) = canvas_raster(&rt);
+    // Perpendicular offsets -1, 0, +1 from y = 2: rows 1, 2 and 3.
+    assert_eq!(
+        covered_pixels(&buf, w, h),
+        vec![
+            (0, 1),
+            (1, 1),
+            (2, 1),
+            (3, 1),
+            (0, 2),
+            (1, 2),
+            (2, 2),
+            (3, 2),
+            (0, 3),
+            (1, 3),
+            (2, 3),
+            (3, 3),
+        ]
+    );
+}
+
+#[test]
+fn raster_stroke_thickness_three_diagonal_pixels() {
+    let mut rt = fixture();
+    eval(
+        &mut rt,
+        "var c = document.getElementById('c'); c.width = 5; c.height = 5; \
+         var ctx = c.getContext('2d'); ctx.strokeStyle = '#ff0000'; \
+         ctx.lineWidth = 3; \
+         ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(4, 4); ctx.stroke()",
+    );
+    let (w, h, buf) = canvas_raster(&rt);
+    // Algorithm-derived set (see `rasterize_stroke`): ceil(5.656...) = 6 DDA
+    // steps at t = i/6, each contributing the three perpendicular offsets
+    // -1, 0, +1 floored into pixels. The band is three pixels wide but the
+    // perpendicular integer offsets leave the documented small gaps.
+    assert_eq!(
+        covered_pixels(&buf, w, h),
+        vec![
+            (0, 0),
+            (2, 0),
+            (1, 1),
+            (2, 1),
+            (3, 1),
+            (0, 2),
+            (1, 2),
+            (2, 2),
+            (4, 2),
+            (1, 3),
+            (3, 3),
+            (4, 3),
+            (2, 4),
+            (3, 4),
+            (4, 4),
+        ]
+    );
+}
+
+#[test]
+fn raster_fill_rect_path_polygon() {
+    let mut rt = fixture();
+    eval(
+        &mut rt,
+        "var c = document.getElementById('c'); c.width = 6; c.height = 6; \
+         var ctx = c.getContext('2d'); ctx.fillStyle = '#00ff00'; \
+         ctx.beginPath(); ctx.rect(1, 1, 4, 4); ctx.fill()",
+    );
+    let (w, h, buf) = canvas_raster(&rt);
+    let mut expected = Vec::new();
+    for y in 1..5 {
+        for x in 1..5 {
+            expected.push((x, y));
+        }
+    }
+    assert_eq!(covered_pixels(&buf, w, h), expected);
+    assert_eq!(px(&buf, w, 1, 1), [0, 255, 0, 255]);
+}
+
+#[test]
+fn raster_fill_triangle_uses_even_odd_scanline() {
+    let mut rt = fixture();
+    eval(
+        &mut rt,
+        "var c = document.getElementById('c'); c.width = 6; c.height = 6; \
+         var ctx = c.getContext('2d'); ctx.fillStyle = '#0000ff'; \
+         ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(6, 0); ctx.lineTo(0, 6); \
+         ctx.closePath(); ctx.fill()",
+    );
+    let (w, h, buf) = canvas_raster(&rt);
+    // Scanline coverage of the half-open triangle x + y < 6 for pixel
+    // centers: row r covers columns 0 ..= 4 - r.
+    let mut expected = Vec::new();
+    for y in 0..5 {
+        for x in 0..=(4 - y) {
+            expected.push((x, y));
+        }
+    }
+    assert_eq!(covered_pixels(&buf, w, h), expected);
+}
+
+#[test]
+fn raster_fill_path_honours_translate_and_scale() {
+    let mut rt = fixture();
+    eval(
+        &mut rt,
+        "var c = document.getElementById('c'); c.width = 8; c.height = 8; \
+         var ctx = c.getContext('2d'); ctx.fillStyle = '#0000ff'; \
+         ctx.beginPath(); ctx.rect(0, 0, 2, 2); \
+         ctx.translate(4, 4); ctx.scale(2, 2); ctx.fill()",
+    );
+    let (w, h, buf) = canvas_raster(&rt);
+    // The path is user space and is painted with the CTM in effect at fill
+    // time: (0,0)..(2,2) maps to device (4,4)..(8,8).
+    let mut expected = Vec::new();
+    for y in 4..8 {
+        for x in 4..8 {
+            expected.push((x, y));
+        }
+    }
+    assert_eq!(covered_pixels(&buf, w, h), expected);
+}
+
+#[test]
+fn raster_fillrect_honours_translate() {
+    let mut rt = fixture();
+    eval(
+        &mut rt,
+        "var c = document.getElementById('c'); c.width = 6; c.height = 6; \
+         var ctx = c.getContext('2d'); ctx.fillStyle = '#ff0000'; \
+         ctx.translate(2, 0); ctx.fillRect(0, 0, 2, 2)",
+    );
+    let (w, h, buf) = canvas_raster(&rt);
+    assert_eq!(
+        covered_pixels(&buf, w, h),
+        vec![(2, 0), (3, 0), (2, 1), (3, 1)]
+    );
+    assert_eq!(px(&buf, w, 2, 0), [255, 0, 0, 255]);
+}
+
+#[test]
+fn raster_settransform_and_resettransform() {
+    let mut rt = fixture();
+    eval(
+        &mut rt,
+        "var c = document.getElementById('c'); c.width = 6; c.height = 2; \
+         var ctx = c.getContext('2d'); ctx.fillStyle = '#ff0000'; \
+         ctx.setTransform(2, 0, 0, 2, 0, 0); ctx.fillRect(1, 0, 1, 1); \
+         ctx.resetTransform(); ctx.fillRect(0, 0, 1, 1)",
+    );
+    let (w, h, buf) = canvas_raster(&rt);
+    // setTransform(2,0,0,2,0,0) maps the unit rect at (1,0) to device
+    // x in [2,4), y in [0,2); the reset rect covers pixel (0,0).
+    assert_eq!(
+        covered_pixels(&buf, w, h),
+        vec![(0, 0), (2, 0), (3, 0), (2, 1), (3, 1)]
+    );
+}
+
+#[test]
+fn raster_linear_gradient_interpolates_three_pixels() {
+    let mut rt = fixture();
+    eval(
+        &mut rt,
+        "var c = document.getElementById('c'); c.width = 3; c.height = 1; \
+         var ctx = c.getContext('2d'); \
+         var g = ctx.createLinearGradient(0, 0, 2, 0); \
+         g.addColorStop(0, '#000000'); g.addColorStop(1, '#ffffff'); \
+         ctx.fillStyle = g; ctx.fillRect(0, 0, 3, 1)",
+    );
+    let (w, _h, buf) = canvas_raster(&rt);
+    // Pixel centers at x = 0.5, 1.5, 2.5 project to t = 0.25, 0.75 and 1.25;
+    // t >= the last stop extends the last stop's color (255 everywhere).
+    assert_eq!(px(&buf, w, 0, 0), [64, 64, 64, 255]);
+    assert_eq!(px(&buf, w, 1, 0), [191, 191, 191, 255]);
+    assert_eq!(px(&buf, w, 2, 0), [255, 255, 255, 255]);
+}
+
+#[test]
+fn canvas_gradient_paint_style_has_stable_serialized_form() {
+    let mut rt = fixture();
+    eval(
+        &mut rt,
+        "var c = document.getElementById('c'); c.width = 3; c.height = 1; \
+         var ctx = c.getContext('2d'); \
+         var g = ctx.createLinearGradient(0, 0, 2, 0); \
+         g.addColorStop(0, '#000000'); g.addColorStop(1, '#ffffff'); \
+         ctx.fillStyle = g; ctx.fillRect(0, 0, 3, 1)",
+    );
+    let ops = rt.canvas_ops_for_test(by_id(&rt, "c"));
+    let CanvasOp::FillRect { fill_style, .. } = &ops[0] else {
+        panic!("expected a recorded fillRect, got {:?}", ops[0]);
+    };
+    // The documented stable string form (see `CanvasLinearGradient`'s Display
+    // impl): endpoints, then insertion-ordered `offset:color` stops.
+    assert_eq!(
+        fill_style.to_string(),
+        "linear-gradient|0|0|2|0|0:#000000|1:#ffffff"
+    );
+}
+
+#[test]
+fn canvas_fillstyle_gradient_assignment_is_the_identity() {
+    let mut rt = fixture();
+    eval(
+        &mut rt,
+        "var ctx = document.getElementById('c').getContext('2d'); \
+         var g = ctx.createLinearGradient(0, 0, 10, 0); \
+         console.log(ctx.fillStyle === g); \
+         ctx.fillStyle = g; \
+         console.log(ctx.fillStyle === g); \
+         console.log(typeof ctx.fillStyle)",
+    );
+    // Before assignment fillStyle is still the initial color string; after it
+    // is the identical CanvasGradient object (the spec's union).
+    assert_eq!(
+        rt.console(),
+        vec![
+            "false".to_string(),
+            "true".to_string(),
+            "object".to_string()
+        ]
+    );
+}
+
+#[test]
+fn canvas_save_restore_keeps_stroke_style_line_width_and_transform() {
+    let mut rt = fixture();
+    eval(
+        &mut rt,
+        "var c = document.getElementById('c'); c.width = 8; c.height = 8; \
+         var ctx = c.getContext('2d'); \
+         ctx.strokeStyle = '#ff0000'; ctx.lineWidth = 3; ctx.translate(5, 5); \
+         ctx.save(); \
+         ctx.strokeStyle = '#00ff00'; ctx.lineWidth = 1; ctx.translate(1, 1); \
+         ctx.restore(); \
+         console.log(ctx.strokeStyle + ':' + ctx.lineWidth); \
+         ctx.fillRect(0, 0, 1, 1)",
+    );
+    assert_eq!(rt.console(), vec!["#ff0000:3".to_string()]);
+    let (w, _h, buf) = canvas_raster(&rt);
+    // The restored transform is translate(5,5) again, so the default-black
+    // 1x1 fillRect lands on pixel (5,5) and not on (6,6).
+    assert_eq!(px(&buf, w, 5, 5), [0, 0, 0, 255]);
+    assert_eq!(px(&buf, w, 6, 6), [0, 0, 0, 0]);
+}
+
+#[test]
+fn raster_put_image_data_writes_verbatim_without_compositing() {
+    let mut rt = fixture();
+    eval(
+        &mut rt,
+        "var c = document.getElementById('c'); c.width = 4; c.height = 2; \
+         var ctx = c.getContext('2d'); ctx.fillStyle = '#ff0000'; \
+         ctx.fillRect(0, 0, 4, 2); \
+         ctx.putImageData({ width: 2, height: 1, data: [1, 2, 3, 4, 5, 6, 7, 8] }, 1, 1); \
+         ctx.putImageData({ width: 1, height: 1, data: [9, 10, 11, 0] }, 0, 0)",
+    );
+    let (w, _h, buf) = canvas_raster(&rt);
+    // Source bytes land verbatim: (1,1) and (2,1) are replaced, including
+    // alpha (no src-over against the red underneath).
+    assert_eq!(px(&buf, w, 1, 1), [1, 2, 3, 4]);
+    assert_eq!(px(&buf, w, 2, 1), [5, 6, 7, 8]);
+    // The fully transparent write replaces red with (9,10,11,0) outright.
+    assert_eq!(px(&buf, w, 0, 0), [9, 10, 11, 0]);
+    // Untouched pixels keep the red fill.
+    assert_eq!(px(&buf, w, 0, 1), [255, 0, 0, 255]);
+    assert_eq!(px(&buf, w, 3, 1), [255, 0, 0, 255]);
+    assert_eq!(px(&buf, w, 1, 0), [255, 0, 0, 255]);
+}
+
+#[test]
+fn canvas_invalid_line_width_assignments_are_ignored() {
+    let mut rt = fixture();
+    eval(
+        &mut rt,
+        "var ctx = document.getElementById('c').getContext('2d'); \
+         ctx.lineWidth = 2; \
+         ctx.lineWidth = 0; ctx.lineWidth = -1; ctx.lineWidth = NaN; \
+         ctx.lineWidth = Infinity; ctx.lineWidth = -Infinity; \
+         console.log(ctx.lineWidth); \
+         ctx.lineWidth = '3.5'; console.log(ctx.lineWidth)",
+    );
+    // The spec ignores zero/negative/non-finite assignments; a numeric string
+    // converts per WebIDL `double`.
+    assert_eq!(rt.console(), vec!["2".to_string(), "3.5".to_string()]);
+    assert_eq!(debug(&mut rt, "ctx.lineWidth"), "3.5");
+}
+
+#[test]
+fn canvas_stroke_style_and_line_width_initial_values() {
+    let mut rt = fixture();
+    eval(
+        &mut rt,
+        "var ctx = document.getElementById('c').getContext('2d')",
+    );
+    assert_eq!(debug(&mut rt, "ctx.strokeStyle"), "\"#000000\"");
+    assert_eq!(debug(&mut rt, "ctx.lineWidth"), "1");
+    // Invalid strokeStyle assignments are ignored exactly like fillStyle.
+    eval(
+        &mut rt,
+        "ctx.strokeStyle = '#0000ff'; ctx.strokeStyle = 'not-a-color'; \
+         ctx.strokeStyle = ''",
+    );
+    assert_eq!(debug(&mut rt, "ctx.strokeStyle"), "\"#0000ff\"");
+}
+
+#[test]
+fn canvas_create_radial_gradient_returns_null_documented() {
+    let mut rt = fixture();
+    // Documented non-goal: radial gradients are not implemented, and the
+    // factory returns null instead of a gradient that would paint wrongly.
+    assert_eq!(
+        debug(
+            &mut rt,
+            "document.getElementById('c').getContext('2d') \
+             .createRadialGradient(0, 0, 1, 2, 2, 3)"
+        ),
+        "null"
+    );
+}
+
+#[test]
+fn canvas_to_blob_is_absent_and_throws() {
+    let mut rt = fixture();
+    eval(
+        &mut rt,
+        "var ctx = document.getElementById('c').getContext('2d')",
+    );
+    // Deliberately not faked (it would need async tasks): the member does not
+    // exist, so calling it throws rather than lying synchronously.
+    assert_eq!(debug(&mut rt, "typeof ctx.toBlob"), "\"undefined\"");
+    assert!(rt.eval("ctx.toBlob(function (b) {})").is_err());
+}
+
+#[test]
+fn canvas_create_linear_gradient_requires_finite_arguments() {
+    let mut rt = fixture();
+    eval(
+        &mut rt,
+        "var ctx = document.getElementById('c').getContext('2d')",
+    );
+    // IDL `double` arguments reject NaN/Infinity...
+    assert!(
+        rt.eval("ctx.createLinearGradient(0, 0, Infinity, 0)")
+            .is_err(),
+        "infinite coordinate must throw"
+    );
+    assert!(
+        rt.eval("ctx.createLinearGradient(0, 0, NaN, 0)").is_err(),
+        "NaN coordinate must throw"
+    );
+    // ...and missing required arguments throw too.
+    assert!(
+        rt.eval("ctx.createLinearGradient(0, 0)").is_err(),
+        "missing coordinates must throw"
+    );
+    assert_eq!(
+        debug(
+            &mut rt,
+            "typeof ctx.createLinearGradient(0, 0, 10, 0).addColorStop"
+        ),
+        "\"function\""
+    );
+}
+
+#[test]
+fn canvas_gradient_add_color_stop_validates_offset_and_color() {
+    let mut rt = fixture();
+    eval(
+        &mut rt,
+        "var ctx = document.getElementById('c').getContext('2d'); \
+         var g = ctx.createLinearGradient(0, 0, 2, 0)",
+    );
+    assert!(
+        rt.eval("g.addColorStop(1.5, '#ff0000')").is_err(),
+        "offset above 1 must throw"
+    );
+    assert!(
+        rt.eval("g.addColorStop(-0.1, '#ff0000')").is_err(),
+        "negative offset must throw"
+    );
+    assert!(
+        rt.eval("g.addColorStop(0, 'not-a-color')").is_err(),
+        "invalid color must throw"
+    );
+    assert!(
+        rt.eval("g.addColorStop(0)").is_err(),
+        "missing color must throw"
+    );
+    // A valid pair of stops paints; alpha interpolates in straight sRGB too.
+    eval(
+        &mut rt,
+        "var c = document.getElementById('c'); c.width = 2; c.height = 1; \
+         g.addColorStop(0, '#ff0000'); g.addColorStop(1, 'rgba(0, 0, 255, 0.5)'); \
+         ctx.fillStyle = g; ctx.fillRect(0, 0, 2, 1)",
+    );
+    let (w, _h, buf) = canvas_raster(&rt);
+    // Pixel centers at x = 0.5 and 1.5 -> t = 0.25 and 0.75. At t = 0.25:
+    // r = 191, b = 64, a = 223 (0.5 alpha quantizes to 128 first).
+    assert_eq!(px(&buf, w, 0, 0), [191, 0, 64, 223]);
+    // At t = 0.75: r = 64, b = 191, a = 160.
+    assert_eq!(px(&buf, w, 1, 0), [64, 0, 191, 160]);
+}
+
+#[test]
+fn canvas_stroke_and_fill_record_path_ops() {
+    let mut rt = fixture();
+    eval(
+        &mut rt,
+        "var ctx = document.getElementById('c').getContext('2d'); \
+         ctx.strokeStyle = '#ff0000'; ctx.lineWidth = 2; \
+         ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(2, 0); ctx.stroke()",
+    );
+    assert_eq!(
+        rt.canvas_ops_for_test(by_id(&rt, "c")),
+        vec![CanvasOp::Stroke {
+            subpaths: vec![CanvasSubpath {
+                points: vec![(0.0, 0.0), (2.0, 0.0)],
+                closed: false,
+            }],
+            stroke_style: CanvasPaintStyle::Color("#ff0000".to_string()),
+            line_width: 2.0,
+            transform: CanvasTransform::identity(),
+        }]
+    );
+}
+
+#[test]
+fn canvas_fill_op_records_the_transform_in_effect_at_paint_time() {
+    let mut rt = fixture();
+    // The path is built before `translate`, but fill paints it with the CTM
+    // current at paint time (paths live in user space).
+    eval(
+        &mut rt,
+        "var ctx = document.getElementById('c').getContext('2d'); \
+         ctx.beginPath(); ctx.rect(1, 2, 3, 4); \
+         ctx.translate(5, 6); ctx.fill()",
+    );
+    assert_eq!(
+        rt.canvas_ops_for_test(by_id(&rt, "c")),
+        vec![CanvasOp::Fill {
+            subpaths: vec![CanvasSubpath {
+                points: vec![(1.0, 2.0), (4.0, 2.0), (4.0, 6.0), (1.0, 6.0)],
+                closed: true,
+            }],
+            fill_style: CanvasPaintStyle::Color("#000000".to_string()),
+            transform: CanvasTransform {
+                a: 1.0,
+                b: 0.0,
+                c: 0.0,
+                d: 1.0,
+                e: 5.0,
+                f: 6.0,
+            },
+        }]
+    );
+}
+
+#[test]
+fn canvas_put_image_data_records_bytes() {
+    let mut rt = fixture();
+    eval(
+        &mut rt,
+        "document.getElementById('c').getContext('2d').putImageData(\
+         { width: 1, height: 1, data: [9, 10, 11, 12] }, 3, 4)",
+    );
+    assert_eq!(
+        rt.canvas_ops_for_test(by_id(&rt, "c")),
+        vec![CanvasOp::PutImageData {
+            dx: 3,
+            dy: 4,
+            width: 1,
+            height: 1,
+            data: vec![9, 10, 11, 12],
+        }]
+    );
+}
+
+#[test]
+fn canvas_put_image_data_rejects_non_image_like_values() {
+    let mut rt = fixture();
+    eval(
+        &mut rt,
+        "var ctx = document.getElementById('c').getContext('2d')",
+    );
+    assert!(rt.eval("ctx.putImageData(42, 0, 0)").is_err());
+    assert!(
+        rt.eval("ctx.putImageData({ width: 1, height: 1 }, 0, 0)")
+            .is_err(),
+        "missing data must throw"
+    );
+    // A zero-area image writes nothing and records nothing (documented).
+    assert!(rt
+        .eval("ctx.putImageData({ width: 0, height: 0, data: [] }, 0, 0)")
+        .is_ok());
+    assert!(rt.canvas_ops_for_test(by_id(&rt, "c")).is_empty());
+}
+
+#[test]
+fn raster_stroke_closepath_draws_the_closing_edge() {
+    let mut rt = fixture();
+    eval(
+        &mut rt,
+        "var c = document.getElementById('c'); c.width = 4; c.height = 4; \
+         var ctx = c.getContext('2d'); ctx.strokeStyle = '#ff0000'; \
+         ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(3, 0); ctx.lineTo(3, 3); \
+         ctx.closePath(); ctx.stroke()",
+    );
+    let (w, h, buf) = canvas_raster(&rt);
+    // Two axis-aligned edges plus the diagonal closing edge back to (0,0).
+    assert_eq!(
+        covered_pixels(&buf, w, h),
+        vec![
+            (0, 0),
+            (1, 0),
+            (2, 0),
+            (3, 0),
+            (1, 1),
+            (3, 1),
+            (2, 2),
+            (3, 2),
+            (3, 3),
+        ]
+    );
+    // `beginPath` starts a fresh path: the next stroke records only its own
+    // subpath, and the first stroke's pixels stay painted.
+    eval(
+        &mut rt,
+        "ctx.beginPath(); ctx.moveTo(0, 3); ctx.lineTo(1, 3); ctx.stroke()",
+    );
+    assert_eq!(rt.canvas_ops_for_test(by_id(&rt, "c")).len(), 2);
+    let (w, h, buf) = canvas_raster(&rt);
+    assert_eq!(px(&buf, w, 0, 3), [255, 0, 0, 255]);
+    assert_eq!(px(&buf, w, 1, 3), [255, 0, 0, 255]);
+    assert_eq!(
+        covered_pixels(&buf, w, h),
+        vec![
+            (0, 0),
+            (1, 0),
+            (2, 0),
+            (3, 0),
+            (1, 1),
+            (3, 1),
+            (2, 2),
+            (3, 2),
+            (0, 3),
+            (1, 3),
+            (3, 3),
+        ]
+    );
+}
+
+#[test]
+fn raster_fill_two_subpaths_hollow_out_with_even_odd() {
+    let mut rt = fixture();
+    eval(
+        &mut rt,
+        "var c = document.getElementById('c'); c.width = 4; c.height = 4; \
+         var ctx = c.getContext('2d'); ctx.fillStyle = '#00ff00'; \
+         ctx.beginPath(); ctx.rect(0, 0, 4, 4); ctx.rect(1, 1, 2, 2); \
+         ctx.fill()",
+    );
+    let (w, h, buf) = canvas_raster(&rt);
+    // Even-odd across the whole path: the inner subpath becomes a hole, so
+    // rows 1 and 2 keep only their outer columns.
+    assert_eq!(
+        covered_pixels(&buf, w, h),
+        vec![
+            (0, 0),
+            (1, 0),
+            (2, 0),
+            (3, 0),
+            (0, 1),
+            (3, 1),
+            (0, 2),
+            (3, 2),
+            (0, 3),
+            (1, 3),
+            (2, 3),
+            (3, 3),
+        ]
+    );
+}
+
+#[test]
+fn line_to_after_close_path_continues_from_the_subpath_start() {
+    let mut rt = fixture();
+    // Per spec, `closePath` leaves the current point at the subpath's start,
+    // so the trailing `lineTo(0, 3)` draws a new subpath from (0,0) down.
+    eval(
+        &mut rt,
+        "var c = document.getElementById('c'); c.width = 4; c.height = 4; \
+         var ctx = c.getContext('2d'); ctx.strokeStyle = '#ff0000'; \
+         ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(3, 0); ctx.closePath(); \
+         ctx.lineTo(0, 3); ctx.stroke()",
+    );
+    let (w, h, buf) = canvas_raster(&rt);
+    assert_eq!(
+        covered_pixels(&buf, w, h),
+        vec![(0, 0), (1, 0), (2, 0), (3, 0), (0, 1), (0, 2), (0, 3),]
+    );
+    // The recorded op holds two subpaths: the closed one and the open
+    // continuation.
+    let ops = rt.canvas_ops_for_test(by_id(&rt, "c"));
+    let CanvasOp::Stroke { subpaths, .. } = &ops[0] else {
+        panic!("expected a recorded stroke, got {:?}", ops[0]);
+    };
+    assert_eq!(
+        subpaths,
+        &vec![
+            CanvasSubpath {
+                points: vec![(0.0, 0.0), (3.0, 0.0)],
+                closed: true,
+            },
+            CanvasSubpath {
+                points: vec![(0.0, 0.0), (0.0, 3.0)],
+                closed: false,
+            },
+        ]
+    );
+}
+
+#[test]
+fn put_image_data_round_trips_get_image_data() {
+    let mut rt = fixture();
+    eval(
+        &mut rt,
+        "var c = document.getElementById('c'); c.width = 3; c.height = 2; \
+         var ctx = c.getContext('2d'); ctx.fillStyle = '#00ff00'; \
+         ctx.fillRect(0, 0, 1, 1); \
+         var snapshot = ctx.getImageData(0, 0, 3, 2); \
+         ctx.clearRect(0, 0, 3, 2); \
+         ctx.putImageData(snapshot, 0, 0)",
+    );
+    let (w, _h, buf) = canvas_raster(&rt);
+    // The plain-object stand-in round-trips: the green pixel survives
+    // getImageData -> clearRect -> putImageData, and untouched pixels are
+    // still transparent.
+    assert_eq!(px(&buf, w, 0, 0), [0, 255, 0, 255]);
+    assert_eq!(px(&buf, w, 1, 0), [0, 0, 0, 0]);
+    assert_eq!(px(&buf, w, 2, 1), [0, 0, 0, 0]);
 }

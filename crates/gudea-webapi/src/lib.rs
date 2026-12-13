@@ -81,12 +81,18 @@
 //!   elements expose reflected `width`/`height` (default 300×150),
 //!   `getContext('2d')` returning one stable context object per element
 //!   (any other mode returns `null`, as the spec requires), and on that
-//!   context `fillStyle` (get/set, initial `#000000`), `fillRect`,
-//!   `clearRect`, `save()` and `restore()` (a state stack holding at
-//!   least `fillStyle`). Operations are recorded and can be replayed into
-//!   a straight-RGBA buffer via [`Runtime::canvas_rgba_for_test`] — see
-//!   [`CanvasOp`] and [`Runtime::canvas_ops_for_test`]. The page render
-//!   pipeline does not blit canvases yet.
+//!   context: `fillStyle`/`strokeStyle` (colors or linear gradients, initial
+//!   `#000000`), `lineWidth` (initial 1), `fillRect`/`clearRect`, polylines
+//!   (`beginPath`/`moveTo`/`lineTo`/`closePath`/`rect` plus `fill`/`stroke`;
+//!   even-odd fill, no curves), a 2×3 affine CTM
+//!   (`translate`/`scale`/`setTransform`/`resetTransform`),
+//!   `createLinearGradient` + `addColorStop`, `save()`/`restore()` of the
+//!   drawing state, `getImageData`/`putImageData`, and
+//!   `canvas.toDataURL()`. Painting calls are recorded as [`CanvasOp`]s
+//!   with the style, line width and CTM captured at paint time, and replayed
+//!   to a straight-RGBA buffer via [`Runtime::canvas_rgba_for_test`] — see
+//!   also [`Runtime::canvas_ops_for_test`]. `gudea-browser` feeds the
+//!   resulting bitmaps into rendered pages.
 //! - High-value platform globals: `URL` (absolute URLs; `href`, `protocol`,
 //!   `host`, `hostname`, `port`, `pathname`, `search`, `hash`, `username`,
 //!   `password` getters and setters, plus a live `searchParams` view),
@@ -179,17 +185,22 @@
 //!   value data (objects/arrays/primitives) and throws on functions,
 //!   accessors, RegExp and host wrapper objects.
 //! - **Canvas 2D:** recording + host-side raster replay + page blit (the
-//!   browser pipeline paints canvas bitmaps created by scripts) — no
-//!   `toBlob`, `putImageData`, paths, text, transforms, gradients,
-//!   patterns, images or `OffscreenCanvas`; `hsl()`/`hsla()`/`var()` fill
-//!   styles replay as transparent. `toDataURL` encodes PNG only (other
-//!   types fall back to PNG, per spec) via a first-party stored-format
-//!   encoder; `getImageData` returns a plain Array (no typed arrays).
-//!   `width`/`height`
-//!   and `getContext` exist on every element (guarded: non-canvas reads
-//!   return the defaults / `null`, writes are ignored) instead of only
-//!   on `HTMLCanvasElement`. Recorded ops accumulate for the host's
-//!   lifetime (no consumer drains them).
+//!   browser pipeline paints canvas bitmaps created by scripts). Paths are
+//!   polylines only (no `bezierCurveTo`/`quadraticCurveTo`/`arc`), there is
+//!   one even-odd fill rule, no text, patterns, images, `clip`,
+//!   `globalAlpha`/compositing modes, shadow/filter, radial gradients or
+//!   `OffscreenCanvas`, and **no antialiasing**: strokes are a documented
+//!   deterministic DDA whose `lineWidth` is applied in device space rather
+//!   than scaled by the CTM. `toBlob` is deliberately absent (it would need
+//!   async tasks, so calling it throws rather than faking a synchronous
+//!   result); `hsl()`/`hsla()`/`var()` styles replay as transparent.
+//!   `toDataURL` encodes PNG only (other types fall back to PNG, per spec)
+//!   via a first-party stored-format encoder; `getImageData` returns a plain
+//!   Array and `putImageData` accepts that same plain-object shape (no typed
+//!   arrays). `width`/`height` and `getContext` exist on every element
+//!   (guarded: non-canvas reads return the defaults / `null`, writes are
+//!   ignored) instead of only on `HTMLCanvasElement`. Recorded ops
+//!   accumulate for the host's lifetime (no consumer drains them).
 //! - **Animation / abort:** there is no vsync, compositor or frame clock —
 //!   `requestAnimationFrame` callbacks run only when the embedder pumps, in
 //!   registration order, with the injected pump time as the timestamp.
@@ -211,7 +222,9 @@ mod runtime;
 pub mod workers;
 
 pub use runtime::{
-    CanvasOp, Runtime, StorageHandle, WebApiError, DEFAULT_DOCUMENT_URL, DEFAULT_STORAGE_QUOTA,
+    CanvasColorStop, CanvasLinearGradient, CanvasOp, CanvasPaintStyle, CanvasSubpath,
+    CanvasTransform, Runtime, StorageHandle, WebApiError, DEFAULT_DOCUMENT_URL,
+    DEFAULT_STORAGE_QUOTA,
 };
 pub use workers::{
     PumpResult, WorkerError, WorkerLimits, WorkerScheduler, DEFAULT_MAX_QUEUE, DEFAULT_MAX_STEPS,
