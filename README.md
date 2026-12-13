@@ -50,14 +50,14 @@ Summary for this milestone:
 | Component | Crate | Status |
 | --- | --- | --- |
 | DOM (arena tree, mutation, serialization) | `gudea-dom` | **Implemented and tested** (140 tests) |
-| HTML tokenizer + tree-building parser | `gudea-html` | **Implemented and tested** (documented subset; 235 tests) |
-| CSS tokenizer/parser/selectors | `gudea-css` | **Implemented and tested** (231 tests) |
-| Style engine / layout / renderer | `gudea-engine`, `gudea-layout`, `gudea-renderer` | **Implemented and tested** (291 / 293 / 180 tests) |
-| JavaScript engine / Web APIs | `gudea-javascript`, `gudea-webapi` | **Partially implemented** (511 / 439 tests) |
-| Networking / privacy / storage | `gudea-network`, `gudea-privacy`, `gudea-storage` | **Partially implemented / implemented and tested** (582 / 161 / 131 tests) |
-| CLI front end | `gudea-browser` | **Implemented and tested** (138 tests) |
-| Cross-crate tests + conformance | `gudea-tests` | **Implemented and tested** (302 tests; 111 files / 416 scenarios / 415 verified / 1 allowlisted / 0 failing / 0 pending) |
-| Everything else | all crates exist | OS sandbox enforcement, QUIC transport, JIT, Canvas and CORS remain **Planned** or unverified — see `status.md`. **Workspace total (Wave 19): 4,732 tests passed, 0 failed; clippy `-D warnings` clean** |
+| HTML tokenizer + tree-building parser | `gudea-html` | **Implemented and tested** (documented subset; 262 tests) |
+| CSS tokenizer/parser/selectors | `gudea-css` | **Implemented and tested** (260 tests) |
+| Style engine / layout / renderer | `gudea-engine`, `gudea-layout`, `gudea-renderer` | **Implemented and tested** (291 / 297 / 182 tests) |
+| JavaScript engine / Web APIs | `gudea-javascript`, `gudea-webapi` | **Partially implemented** (517 / 502 tests) |
+| Networking / privacy / storage | `gudea-network`, `gudea-privacy`, `gudea-storage` | **Partially implemented / implemented and tested** (642 / 161 / 131 tests) |
+| CLI front end | `gudea-browser` | **Implemented and tested** (166 tests; includes `gudea pdf` text extraction) |
+| Cross-crate tests + conformance | `gudea-tests` | **Implemented and tested** (322 tests; 114 files / 427 scenarios / 426 verified / 1 allowlisted / 0 failing / 0 pending) |
+| Everything else | all crates exist | OS **sandbox enforcement**, real **QUIC transport**, JIT and CORS remain **Planned**, and the Canvas 2D subset is still partial (no curves/text/patterns/images/`toBlob`) — see `status.md`. **Last full-workspace run (Wave 23, 2026-12-13): 4,990 tests passed, 0 failed (24 ignored) across 168 suites; `cargo clippy --workspace --all-targets -- -D warnings` exit 0; `cargo fmt --all -- --check` clean. GitHub CI is green on Rust 1.88** |
 
 Status labels used throughout the documentation: *Implemented and tested*,
 *Implemented but not fully tested*, *Partially implemented*, *Planned*,
@@ -120,7 +120,7 @@ repository cites no benchmark numbers; run `bench` yourself to obtain them.
     ├── gudea-tabs/          # tab model, sessions, Smart Memory suspension
     ├── gudea-webapi/        # JS ↔ DOM bindings, console, timers, events
     ├── gudea-security/      # origin/site model, CSP, IPC capability tokens
-    ├── gudea-platform/      # OS detection, sandbox plans (data only, no enforcement)
+    ├── gudea-platform/      # OS detection, capability probes, process supervisor (sandbox plans: data only)
     ├── gudea-font/          # system font discovery, shaping and glyph masks
     ├── gudea-downloads/     # download state machine and resume bookkeeping
     ├── gudea-sync/          # change journal, LWW reconciliation (data only)

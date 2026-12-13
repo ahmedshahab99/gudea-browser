@@ -19,27 +19,27 @@ Related documents: [feasibility-report.md](feasibility-report.md),
 
 | Crate | Responsibility | Status |
 | --- | --- | --- |
-| `gudea-dom` | Arena DOM, mutation, attributes, events, ranges, HTML serialization | **Implemented and tested** (133 tests) |
-| `gudea-html` | WHATWG tokenizer + tree builder (full entity table, adoption agency, active formatting elements, SVG/MathML foreign content); `parse()`, `tokenize()`, `parse_traced()` | **Implemented and tested** (documented subset; 198 tests; frameset/templates/fragments Planned) |
-| `gudea-css` | CSS Syntax subset, rules/declarations, selectors, specificity, `@media`, serialization | **Implemented and tested** (subset; 215 tests) |
-| `gudea-engine` | Style integration: matching (incl. `:has()`), cascade, computed values, media evaluation, custom properties | **Implemented and tested** (258 tests) |
-| `gudea-font` | System font discovery, selection, shaping, glyph masks | **Implemented but not fully tested** (15 tests + 2 ignored) |
-| `gudea-layout` | Box tree, block/inline/flex/grid/float/table layout, pagination subset, hit-testing | **Implemented and tested** (core; 269 tests) |
-| `gudea-renderer` | Display lists, software rasterizer, opt-in wGPU backend, PPM/PNG output, image decoding | **Implemented and tested** (180 tests) |
-| `gudea-javascript` | ES tokenizer/parser/AST, bytecode interpreter, builtins, modules, async/await, top-level await | **Partially implemented** (460 tests; JIT Planned) |
-| `gudea-webapi` | JS ↔ DOM bindings: `document`, element accessors, `console`, deterministic timers, events, Workers, MessagePorts | **Implemented and tested** (subset; 349 tests) |
-| `gudea-network` | HTTP/1.1 + HTTP/2 messaging, cookies, connections, RFC 9111 cache, HTTPS-first policy, rustls-based fetch | **Partially implemented** (499 tests; HTTP/3 Planned) |
+| `gudea-dom` | Arena DOM, mutation, attributes, events, ranges, HTML serialization | **Implemented and tested** (140 tests) |
+| `gudea-html` | WHATWG tokenizer + tree builder (full entity table, adoption agency, active formatting elements, SVG/MathML foreign content, templates); `parse()`, `tokenize()`, `parse_traced()` | **Implemented and tested** (documented subset; 236 tests; frameset and incremental parsing Planned) |
+| `gudea-css` | CSS Syntax subset, rules/declarations, selectors, specificity, `@media`, serialization | **Implemented and tested** (subset; 232 tests) |
+| `gudea-engine` | Style integration: matching (incl. `:has()`), cascade, computed values, media evaluation, custom properties | **Implemented and tested** (291 tests) |
+| `gudea-font` | System font discovery, selection, shaping, glyph masks | **Implemented but not fully tested** (26 tests + 4 ignored) |
+| `gudea-layout` | Box tree, block/inline/flex/grid/float/table layout, `<canvas>`/`<img>` replaced boxes, pagination subset, hit-testing | **Implemented and tested** (core; 297 tests) |
+| `gudea-renderer` | Display lists, software rasterizer, opt-in wGPU backend, PPM/PNG output, image decoding, canvas blits | **Implemented and tested** (182 tests, 19 ignored) |
+| `gudea-javascript` | ES tokenizer/parser/AST, bytecode interpreter, builtins, modules, async/await, top-level await, dynamic `import()`/`import.meta` | **Partially implemented** (511 tests; JIT Planned) |
+| `gudea-webapi` | JS ↔ DOM bindings: `document`, element accessors, `style` subset, `console`, deterministic timers, events, Workers, MessagePorts, Canvas 2D recording | **Implemented and tested** (subset; 473 tests) |
+| `gudea-network` | HTTP/1.1 + HTTP/2 messaging, cookies, connections, RFC 9111 cache, HSTS + HTTPS-first policy, rustls-based fetch, HTTP/3 data slice | **Partially implemented** (582 tests; QUIC transport Planned) |
 | `gudea-privacy` | Privacy Shield rule engine, request classifier, element hiding, fingerprinting hints | **Partially implemented** (161 tests) |
 | `gudea-storage` | Crash-safe KV, history, bookmarks, downloads, credential store, versioned envelopes | **Implemented and tested** (131 tests) |
 | `gudea-downloads` | Download state machine, byte-range resume, safe filenames, transfer driver | **Partially implemented** (55 tests + 5 `gudea-ui` adapter tests) |
 | `gudea-tabs` | Tab tree, workspaces, session persistence, Smart Memory suspension model | **Implemented and tested** (model; 61 tests) |
 | `gudea-security` | Origin/site model, CSP parser + decisions, IPC capability tokens, attestation (data model) | **Implemented and tested** (91 tests; no OS sandbox applied) |
-| `gudea-platform` | OS detection, capability probes, sandbox plans as data, process supervisor + typed IPC | **Implemented and tested** (95 tests; no OS sandbox applied) |
-| `gudea-ui` | Native winit window; wgpu presentation of the engine canvas; address bar/tabs, reader, palette, DevTools, panels | **Implemented but not fully tested** (218 tests; no mouse targeting) |
-| `gudea-browser` | CLI `gudea` (`parse`, `tokens`, `bench`, `render`, `run`, `eval`, `script`, `forms`); shared render pipeline | **Implemented and tested** (132 tests) |
+| `gudea-platform` | OS detection, capability probes, sandbox plans as data, process supervisor + typed IPC; `ProcessConfig` env/cwd applied at spawn | **Implemented and tested** (105 tests; limits/plan are data only, no OS sandbox applied) |
+| `gudea-ui` | Native winit window; wgpu presentation of the engine canvas; address bar/tabs, reader, palette, DevTools, panels | **Implemented but not fully tested** (297 tests; page link clicks only — no hover, drag or chrome/panel mouse input) |
+| `gudea-browser` | CLI `gudea` (`parse`, `tokens`, `bench`, `render`, `run`, `eval`, `script`, `forms`); shared render pipeline | **Implemented and tested** (140 tests) |
 | `gudea-devtools` | DOM/style/layout/display-list inspectors, benchmark dashboards | **Implemented and tested** (86 tests) |
-| `gudea-a11y` | DOM + layout → accessibility tree with ARIA roles/states/names | **Implemented and tested** (50 tests; no platform bindings) |
-| `gudea-extensions` | Manifest, permissions, host matching, audited content-script execution, separate globals | **Implemented and tested** (data model; 119 tests) |
+| `gudea-a11y` | DOM + layout → accessibility tree with ARIA roles/states/names | **Implemented and tested** (94 tests; no platform bindings) |
+| `gudea-extensions` | Manifest, permissions, host matching, audited content-script execution, separate globals | **Implemented and tested** (data model; 128 tests) |
 | `gudea-sync` | Change journal, LWW reconciliation, encrypted transport (ChaCha20-Poly1305 + PBKDF2) | **Implemented and tested** (99 tests; no network I/O) |
 | `gudea-tests` | Cross-crate tests + runtime conformance harness over `conformance/scenarios/` | **Implemented and tested** (302 tests) |
 | `benchmarks` | `gudea-bench`: 16 live-measured engine stages, text/JSON reports | **Implemented and tested** (51 tests) |
@@ -47,11 +47,15 @@ Related documents: [feasibility-report.md](feasibility-report.md),
 ### 1.2 Planned subsystems (no crate is Planned-only)
 
 No workspace crate is Planned-only; every crate above exists. Remaining
-Planned subsystems inside existing crates: Canvas in `gudea-webapi`, JIT, HTTP/3 in `gudea-network`,
-frameset/templates/fragment parsing in `gudea-html`, advanced grid and
-UAX #14 line breaking in `gudea-layout`, OS sandbox enforcement and site
-isolation enforcement in `gudea-security`/`gudea-platform`, and platform
-accessibility bindings in `gudea-a11y`.
+Planned subsystems inside existing crates: the rest of Canvas 2D in
+`gudea-webapi` (paths, text, transforms, gradients, `putImageData`,
+`OffscreenCanvas`; recording, raster replay and page blits are implemented),
+JIT in `gudea-javascript`, the QUIC transport behind the HTTP/3 data slice in
+`gudea-network`, frameset and incremental parsing in `gudea-html`, advanced
+grid features and UAX #14 line breaking in `gudea-layout`, OS sandbox
+enforcement and site isolation enforcement in
+`gudea-security`/`gudea-platform`, and platform accessibility bindings in
+`gudea-a11y`.
 
 ### 1.3 Dependency-direction rules
 
@@ -129,7 +133,10 @@ JS source ─► gudea-javascript ◄──gudea-webapi──► DOM/Web APIs �
   subsets).
 - **JS ↔ DOM/Web APIs:** `gudea-javascript` executes scripts;
   `gudea-webapi` binds DOM nodes, Fetch subset, timers, storage, Workers and
-  MessagePorts to the JS global. Canvas is Planned. **Partially implemented.**
+  MessagePorts to the JS global; the Canvas 2D recording subset (with host-side
+  raster replay and page blits through `gudea-layout`/`gudea-browser`/
+  `gudea-renderer`) is implemented, while paths/text/transforms/gradients are
+  Planned. **Partially implemented.**
 - **Layout → screen:** layout emits display lists; `gudea-renderer` turns
   them into draw commands (software raster by default, opt-in wGPU) and
   `gudea-ui` presents them in a native winit window. **Implemented and
@@ -347,4 +354,6 @@ Summarized here; full treatment in [security.md](security.md).
    the browser process, visible to the user.
 4. **Memory boundary (today):** the arena DOM and zero `unsafe` first-party
    code mean the current milestone has no memory-unsafety surface in first-party
-   code — measured count of `unsafe` occurrences in `crates/`: **0**.
+   code — measured `unsafe` blocks / functions / impls / traits / extern blocks
+   in `crates/`: **0** (`unsafe` appears only in `#![forbid(unsafe_code)]`
+   attributes and prose).

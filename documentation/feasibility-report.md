@@ -48,18 +48,18 @@ high), not measurements. "State today" refers to this repository.
 | Subsystem | Difficulty | State today | Key risks | Mitigations |
 | --- | --- | --- | --- | --- |
 | HTML tokenizer | Medium | **Partially implemented** in `gudea-html` (documented subset; milestone in progress) | Spec subtlety: the WHATWG tokenizer state machine has many edge cases (character references, error recovery, RAWTEXT/RCDATA modes) | Implement a documented subset first; expand with tokenizer test data; never fake states we do not implement |
-| HTML tree construction | Very high | **Partially implemented** in `gudea-html` (documented subset; milestone in progress) | Adoption agency algorithm, foreign content (SVG/MathML), foster parenting, template, fragment parsing — all notoriously intricate | Defer the hardest algorithms explicitly (they are listed as not included); add them later each with dedicated tests |
+| HTML tree construction | Very high | **Partially implemented** in `gudea-html` (documented subset; 236 tests) | Adoption agency algorithm, foreign content (SVG/MathML), foster parenting, template, fragment parsing — all notoriously intricate | Adoption agency, table modes, forms, foreign content, templates and fragment parsing subsets each landed with dedicated tests; frameset and incremental parsing stay explicitly deferred |
 | DOM | Medium | **Implemented and tested** in `gudea-dom` (arena model; 22 unit tests) | Full DOM surface (live NodeLists, mutation observers, ranges, events) is large | Current subset is honest and tested; grow the API surface incrementally with tests per feature |
-| CSS parsing | Medium | **Partially implemented** in `gudea-css` (parsing foundation; milestone in progress) | CSS Syntax L3 error recovery, modern value grammars, `@`-rules | Foundation first (tokenizer/parser/selectors/specificity/serialization); each rule module added with round-trip tests |
-| Selector matching & cascade | High | **Planned** | Specificity/cascade/inheritance interplay; `:has()`, pseudo-elements, computed-value machinery | Implement after both DOM and CSS parsing are stable; conformance via CSS test suites later |
-| Layout | Very high | **Planned** (`gudea-layout`) | Block/inline formatting, text line breaking, flexbox, grid, positioning, floats, fragmentation | Phase layout: block → inline/text → positioned → flex → grid; each stage with layout tests before the next |
-| Rendering (GPU) | Very high | **Planned** (`gudea-renderer`) | GPU portability (D3D12/Vulkan/Metal/GL), text rasterization quality, compositing correctness, driver variance | Use audited infrastructure crates (`wgpu` + `winit`) per [dependencies.md](dependencies.md); display-list architecture separates layout from back ends |
-| JavaScript engine | Very high | **Planned** (`gudea-javascript`) | Full ES semantics, JIT-quality performance, GC correctness, spec compliance (Annex B, proxies, async/generators) | Start with a correct interpreter + GC before any JIT; conformance via test262; treat completeness as a long-term goal, not a milestone promise |
-| Networking (HTTP + TLS) | High | **Planned** (`gudea-network`) | HTTP/2 framing and flow control, HTTP/3/QUIC complexity, TLS correctness, cookie rules (RFC 6265), caching semantics | Use audited TLS (e.g. `rustls`) rather than writing crypto; HTTP/1.1 first, then H2, then H3; strict spec-based cookie/cache implementations |
+| CSS parsing | Medium | **Implemented and tested** (documented subset) in `gudea-css` (232 tests) | CSS Syntax L3 error recovery, modern value grammars, `@`-rules | Foundation first (tokenizer/parser/selectors/specificity/serialization); each rule module added with round-trip tests |
+| Selector matching & cascade | High | **Implemented and tested** (documented subset) in `gudea-engine` (291 tests) | Specificity/cascade/inheritance interplay; `:has()`, pseudo-elements, computed-value machinery | Cascade/computed values/`:has()` shipped; pseudo-elements and full CSS test-suite conformance remain open |
+| Layout | Very high | **Implemented and tested** core in `gudea-layout` (297 tests) | Block/inline formatting, text line breaking, flexbox, grid, positioning, floats, fragmentation | Block → inline/text → positioned → flex → grid all shipped as documented subsets; baseline metrics, UAX #14 breaking and proper fragmentation remain unverified |
+| Rendering (GPU) | Very high | **Implemented and tested** in `gudea-renderer` (software raster plus opt-in wGPU back end; 182 tests) | GPU portability (D3D12/Vulkan/Metal/GL), text rasterization quality, compositing correctness, driver variance | Use audited infrastructure crates (`wgpu` + `winit`) per [dependencies.md](dependencies.md); display-list architecture separates layout from back ends |
+| JavaScript engine | Very high | **Partially implemented** in `gudea-javascript` (511 tests; interpreter, builtins, GC, modules, async/await; JIT **Planned**) | Full ES semantics, JIT-quality performance, GC correctness, spec compliance (Annex B, proxies, async/generators) | Start with a correct interpreter + GC before any JIT; conformance via test262; treat completeness as a long-term goal, not a milestone promise |
+| Networking (HTTP + TLS) | High | **Partially implemented** in `gudea-network` (HTTP/1.1, HTTP/2 subset, cookies, cache, HSTS; 582 tests; HTTP/3 is a data slice only) | HTTP/2 framing and flow control, HTTP/3/QUIC complexity, TLS correctness, cookie rules (RFC 6265), caching semantics | Use audited TLS (e.g. `rustls`) rather than writing crypto; HTTP/1.1 first, then H2, then H3; strict spec-based cookie/cache implementations |
 | Sandboxing per OS | Very high | **Planned** (`gudea-security` + `gudea-platform`) | Windows (job objects, restricted tokens, AppContainer), Linux (namespaces, seccomp-bpf), macOS (sandbox profiles, entitlements) differ substantially; mistakes weaken or break the sandbox | OS-specific back ends behind one interface; per-OS testing; security review before any sandbox claim; never claim isolation before it is verified |
-| Fonts & text shaping | High | **Planned** | Shaping (OpenType layout: GSUB/GPOS), complex scripts (Arabic, Indic), hinting, fallback chains, color fonts | Candidate infrastructure crates (`read-fonts`/`skrifa`, `rustybuzz`) vs a self-written shaper — decision recorded before implementation ([dependencies.md](dependencies.md)) |
+| Fonts & text shaping | High | **Implemented but not fully tested** in `gudea-font` (`read-fonts`/`skrifa`/`rustybuzz` adopted; 26 tests + 4 system-font tests ignored by default) | Shaping (OpenType layout: GSUB/GPOS), complex scripts (Arabic, Indic), hinting, fallback chains, color fonts | Infrastructure crates adopted per [dependencies.md](dependencies.md); the bitmap micro-font remains an explicit fallback; complex-script quality is not yet measured |
 | Media (audio/video) | Very high | **Planned** | Codec patents/availability (H.264/AAC vs AV1/Opus), demuxing, A/V sync, platform decoders | Prefer permissively licensed codecs first (e.g. AV1/Opus/Vorbis/FLAC via audited crates); platform decoders behind a trait; full media is explicitly a late phase |
-| Accessibility | High | **Planned** | Platform accessibility APIs (UIA on Windows, AT-SPI on Linux, AX on macOS) differ; ARIA semantics are broad | Accessibility treated as an engine feature (exposed semantics from the DOM/accessibility tree), not a UI afterthought; phased with the UI work |
+| Accessibility | High | **Implemented and tested** as a data model in `gudea-a11y` (94 tests; no platform bindings) | Platform accessibility APIs (UIA on Windows, AT-SPI on Linux, AX on macOS) differ; ARIA semantics are broad | Accessibility treated as an engine feature (exposed semantics from the DOM/accessibility tree), not a UI afterthought; phased with the UI work |
 
 ## 3. Cross-cutting risks and mitigations
 
@@ -71,7 +71,7 @@ high), not measurements. "State today" refers to this repository.
 | Font shaping quality | Text is most of the web; bad shaping is immediately visible | Evaluate `rustybuzz`/`skrifa` against a self-written shaper on real scripts before deciding |
 | Media codecs | Licensing and complexity | Permissive codecs first; platform codecs audited for licensing before inclusion |
 | Security review depth | A browser is an attack surface for everything the user does | Unsafe-Rust policy (zero `unsafe` in first-party code today), dependency auditing, staged threat model, external review planned before any "secure" claim |
-| Dependency supply chain | A compromised crate compromises the browser | std-only first-party code now; approved-infrastructure policy with `cargo-deny`/`cargo-audit` ([dependencies.md](dependencies.md)) |
+| Dependency supply chain | A compromised crate compromises the browser | Engine crates are std-only; approved-infrastructure policy (adopted: `winit`/`wgpu`, `rustls`/`webpki-roots`, `image`/`flate2`, font stack, RustCrypto) with `cargo-deny`/`cargo-audit` exit 0 ([dependencies.md](dependencies.md)) |
 | Scope creep | Feature breadth without depth produces an unusable browser | Audited milestones with explicit "definition of done"; the roadmap phases gate each other |
 
 ## 4. Definition of done per phase
@@ -105,13 +105,14 @@ A phase is *done* only when every item below holds. This is the audit gate for
 ## 5. Honest summary
 
 - **Feasible:** an independent Rust browser engine grown in audited milestones
-  — tokenizer, parser, DOM, CSS parsing, and the CLI exist today in compiled,
+  — tokenizer, parser, DOM, CSS/style, layout, software rendering, a JavaScript
+  interpreter, HTTP/1.1–2 networking and the CLI exist today in compiled,
   tested form; the architecture ([architecture.md](architecture.md)) has a
   clear dependency direction and room for every planned subsystem.
-- **Feasible but hard, and slow by nature:** layout, rendering, JavaScript,
-  networking, and sandboxing. Each is a major engineering program on its own;
-  the roadmap gives each its own phase precisely because none of them is a
-  small step.
+- **Feasible but hard, and slow by nature:** deepening layout/rendering,
+  JavaScript completeness, networking beyond HTTP/2, and sandboxing. Each is a
+  major engineering program on its own; the roadmap gives each its own phase
+  precisely because none of them is a small step.
 - **Not claimable today:** web compatibility, performance versus other
   browsers, security guarantees of the sandbox — all "not yet measured" or
   "planned" until the corresponding phases and reviews exist.

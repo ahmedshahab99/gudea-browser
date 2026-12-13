@@ -2,7 +2,7 @@
 
 CSS transitions/animations and `requestAnimationFrame` scheduling; builds on
 the display-list contract (b32) and compositor (b35); obeys
-[architecture.md](architecture.md) §1.3 dependency rules.
+[architecture.md](../architecture.md) §1.3 dependency rules.
 
 ## 1. Purpose and scope
 

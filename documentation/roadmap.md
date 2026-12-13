@@ -20,15 +20,15 @@ Related documents: [architecture.md](architecture.md),
 | Phase | Name | Status today |
 | --- | --- | --- |
 | 1 | Foundation | **Implemented and tested** |
-| 2 | HTML/DOM | **Partially implemented** (244 HTML tests; 111 files / 416 scenarios / 415 verified / 1 allowlisted / 0 failing / 0 pending) |
+| 2 | HTML/DOM | **Partially implemented** (236 HTML tests; 111 files / 416 scenarios / 415 verified / 1 allowlisted / 0 failing / 0 pending) |
 | 3 | CSS/layout | **Partially implemented** (CSS parse + cascade + media/vars + layers/nesting/containers, block/inline + flexbox + float + grid + table subsets; pagination subset shipped, advanced grid Planned) |
 | 4 | Rendering | **Partially implemented** (software reference back end, opt-in wGPU back end, font stack and image decoding shipped; frame scheduling Planned) |
 | 5 | JavaScript | **Partially implemented** (parser + interpreter + builtins + GC + modules + Promise/microtasks + async/await + top-level await + dynamic `import()`/`import.meta`; JIT Planned) |
-| 6 | Networking | **Partially implemented** (HTTP/1.1, cookies, cache, HTTPS-first, TLS via rustls, DNS facade, WebSocket, HTTP/2 subset; HTTP/3 Planned) |
-| 7 | Browser application | **Partially implemented** (CLI + native window, address bar/tabs, F3 reader, Ctrl+K palette, F12 DevTools, Ctrl+H/B/J panels; mouse targeting Planned) |
+| 6 | Networking | **Partially implemented** (HTTP/1.1, cookies, cache, HSTS + HTTPS-first, TLS via rustls, DNS facade, WebSocket, HTTP/2 subset; HTTP/3 data slice only — QUIC transport Planned) |
+| 7 | Browser application | **Partially implemented** (CLI + native window, address bar/tabs, F3 reader, Ctrl+K palette, F12 DevTools, Ctrl+H/B/J panels, page link clicks; chrome/panel mouse, hover and drag Planned) |
 | 8 | Security/privacy | **Partially implemented** (CSP/origin/capability data model and opt-in IPC demo, tracker/element rules enforced in fetch and rendering; OS sandboxing Planned) |
 | 9 | Advanced features | **Partially implemented** (tab suspension, workspaces, extensions data model, encrypted sync and DevTools exist; isolated worlds, network sync and OS sandbox Planned) |
-| 10 | Compatibility/optimization | **Partially implemented** (16-stage live benchmark harness, 170 newer scenarios / 868 checks, parser robustness fuzz, test262-style JS slice; no cross-browser claims) |
+| 10 | Compatibility/optimization | **Partially implemented** (16-stage live benchmark harness, 172 newer scenarios / 918 checks, parser robustness fuzz, test262-style JS slice; no cross-browser claims) |
 | 11 | Release | **Planned** |
 
 ---
@@ -64,24 +64,28 @@ Deliverables:
 - Explicitly deferred: `frameset`, incremental parsing — **Planned** (later
   iterations of this phase). Adoption agency, SVG/MathML foreign content,
   foster parenting, fragment parsing and template contents are implemented.
-- DOM growth (live collections, events, mutation observers) — **Planned**.
+- DOM growth (live collections, events, mutation observers, ranges) —
+  **Implemented and tested** in `gudea-dom` (140 tests).
 
 ## Phase 3 — CSS/layout
-**Status: Partially implemented** (CSS parsing foundation in progress; rest
-Planned).
+**Status: Partially implemented** (CSS parsing/cascade/media/vars/layers/
+nesting/containers and block/inline/flex/float/grid/table layout shipped;
+advanced grid features and UAX #14 line breaking remain Planned).
 
 Deliverables:
 - `gudea-css` parsing foundation: CSS Syntax L3 tokenizer subset, stylesheet/
   rule/declaration parser with error recovery, selector AST (type/class/id/
   universal/attribute/combinators/basic pseudo-classes), specificity,
-  serialization round-trip — **Partially implemented** (parsing foundation;
-  milestone in progress).
+  serialization round-trip — **Implemented and tested** (documented subset;
+  selectors L4, nesting, `@layer`/`@container`/`@page` ASTs, `@property` rule
+  data and math values included; 232 tests).
 - Selector matching against the DOM, cascade, computed styles, inheritance —
-  **Planned** (`gudea-engine` integration layer).
-- Media-query evaluation, animations/transitions — **Planned**.
+  **Implemented and tested** in `gudea-engine` (documented subset; 291 tests).
+- Media-query evaluation (including range syntax), animations/transitions —
+  **Implemented and tested** (documented subset, injected clock).
 - `gudea-layout`: block and inline formatting, text line breaking, positioned
-  boxes, flexbox, grid — **Planned** (in that order; each with layout tests
-  before the next).
+  boxes, flexbox, grid — **Implemented and tested** (documented subset;
+  297 tests; baseline metrics and UAX #14 line breaking not claimed).
 
 ## Phase 4 — Rendering
 **Status: Partially implemented** (software reference back end, opt-in wGPU
@@ -110,7 +114,8 @@ Deliverables:
 
 ## Phase 6 — Networking
 **Status: Partially implemented** (HTTP/1.1, TLS via rustls, cookies, cache,
-DNS facade, WebSocket and an HTTP/2 subset shipped; HTTP/3 remains Planned).
+DNS facade, WebSocket, HTTP/2 subset and an HTTP/3 **data slice** shipped; the
+QUIC transport remains Planned).
 
 Deliverables:
 - `gudea-network`: HTTP/1.1, then HTTP/2, then HTTP/3; TLS via audited
@@ -120,8 +125,9 @@ Deliverables:
 
 ## Phase 7 — Browser application
 **Status: Partially implemented** (CLI and native window with address bar,
-tabs, F3 reader, Ctrl+K palette, F12 DevTools and Ctrl+H/B/J panels; mouse
-targeting, PDF viewer and vertical tabs remain Planned).
+tabs, F3 reader, Ctrl+K palette, F12 DevTools, Ctrl+H/B/J panels and page link
+clicks; chrome/panel mouse input, hover, drag, PDF viewer and vertical tabs
+remain Planned).
 
 Deliverables:
 - `gudea-ui`: native desktop UI (window, tabs, address bar, navigation,
@@ -133,7 +139,7 @@ Deliverables:
 ## Phase 8 — Security/privacy
 **Status: Partially implemented** (CSP/origin/capability data model, opt-in
 process-backed navigation demo, tracker/element rules enforced in fetch and
-rendering; OS sandboxing, HTTPS-first enforcement beyond policy and signed
+rendering, HTTPS-first + HSTS subset wired into fetch; OS sandboxing and signed
 updates remain Planned).
 
 Deliverables:
@@ -150,8 +156,9 @@ Deliverables:
 
 ## Phase 9 — Advanced features
 **Status: Partially implemented** (extensions data model, encrypted sync,
-DevTools and tab suspension shipped; isolated worlds, real network sync and
-OS sandbox remain Planned).
+DevTools and tab suspension shipped; each extension gets a separate global
+environment but that is **not** a security realm, so real isolated worlds, real
+network sync and OS sandbox remain Planned).
 
 Deliverables:
 - Extensions platform (`gudea-extensions`) with a permissioned API surface.

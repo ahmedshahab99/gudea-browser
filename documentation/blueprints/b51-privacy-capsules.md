@@ -2,7 +2,7 @@
 
 Implementation blueprint for user-facing container isolation inside
 `gudea-privacy`. Companion to [b50-privacy-shield-engine.md](b50-privacy-shield-engine.md)
-(request blocking) and [security.md](security.md) §2.
+(request blocking) and [security.md](../security.md) §2.
 
 ## 1. Purpose and scope
 

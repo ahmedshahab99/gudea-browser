@@ -1,11 +1,143 @@
 # Changelog
 
 All entries are verified milestones: every wave was built, tested, audited and
+passed only after a green workspace run. No performance or compatibility
+number appears here without a live measurement behind it; see
+[documentation/status.md](documentation/status.md) for the authoritative
+feature matrix and [documentation/benchmarks.md](documentation/benchmarks.md)
+for how measurements are produced.
+
+## Wave 23
+
+Run as eight parallel agents on disjoint crates, integrated by the lead.
+
+- **Canvas depth** (`gudea-webapi`): paths (`beginPath`/`moveTo`/`lineTo`/
+  `closePath`/`rect`/`fill`/`stroke`, polylines, even-odd fill),
+  `strokeStyle` + `lineWidth`, 2×3 CTM (`translate`/`scale`/`setTransform`/
+  `resetTransform`, applied at paint time), linear gradients
+  (`createLinearGradient` + `addColorStop`, live after assignment) and
+  `putImageData`. `CanvasOp` gained `Fill`/`Stroke`/`PutImageData` and a
+  `transform`; the save/restore state grew stroke + CTM. Identity-transform
+  `fillRect`/`clearRect` rasterization was proved **bit-identical** to
+  Wave 22 over 100,500 randomized cases. Canvas tests 34 → 63; crate
+  473 → 502. Still non-goals: curves, text, antialiasing, `clip`, patterns,
+  `drawImage`, `OffscreenCanvas`, radial gradients (`null`) and `toBlob`
+  (absent — throws).
+- **Sandbox Phase 1a + ADR 0006** (`gudea-platform`): `EnforcementMode`
+  (`Off` default / `JobLimits`), `AppliedEnforcement` proof type that cannot
+  overclaim, `EnforcementBackend` seam, and a **fail-closed pre-spawn gate**
+  returning `SupervisorError::SandboxUnsupported` without spawning when
+  enforcement is requested but unsupported. ADR 0006 accepts a narrow
+  audited `sandbox/windows.rs` FFI module (`windows-sys` Job Objects,
+  `deny(unsafe_code)` + scoped allow) as Phase 1b — **not adopted yet**:
+  zero `unsafe` still holds and children are **not sandboxed**.
+  105 → 129 tests.
+- **PDF text extraction** (`gudea-browser`): std-only defensive reader for
+  uncompressed classic-xref PDFs (`extract_pdf_text`/`pdf_text`) plus a
+  `gudea pdf <file.pdf>` subcommand; catalog→`/Pages`→`/Kids`, indirect
+  objects and `/Length`, single-or-array `/Contents`, text operators
+  `BT ET Tf Td TD Tm T* TL Tj TJ ' "`, Latin-1 decoding, documented
+  plain-text layout. Every unsupported feature (any `/Filter` incl. Flate,
+  xref streams, incremental updates, object streams, encryption,
+  CID/ToUnicode, rotation) is a **typed error**. 140 → 166 tests.
+- **QUIC Phase 1** (`gudea-network`): pure-Rust packet layer — long/short
+  headers with 1–4-byte truncated packet numbers (RFC 9000 A.3), the
+  `STREAM`/`MAX_DATA`/`MAX_STREAM_DATA`/blocked/`PING`/`CONNECTION_CLOSE`/
+  `NEW_CONNECTION_ID`/`RETIRE_CONNECTION_ID` codecs, an out-of-order
+  `StreamAssembler` with caps, a synchronous `QuicTransport` seam with an
+  in-memory loopback fake, and a deliberately **non-interoperable**
+  QPACK-literal HTTP/3 client. 60 tests; 582 → 642. No sockets, TLS/ALPN,
+  encryption, congestion control or loss recovery — interop not claimed.
+- **JS async/generator replay fix** (`gudea-javascript`): the trace now
+  snapshots loop and block environments across suspensions, so
+  `await`/`yield` in a loop resumes at the right iteration instead of
+  re-deriving the counter (one test previously hung, one gave wrong
+  values). Three previously `#[ignore]`d tests now pass + three new ones:
+  **517 passed, 0 ignored** (was 511 + 3 ignored). Documented gaps remain:
+  `catch`/`switch` scopes are not snapshotted; `for…of` over a generator
+  re-derives items across a suspension.
+- **Parser hardening** (`gudea-html`/`gudea-css`): nine reproducible **stack
+  overflows** converted to typed errors behind documented caps
+  (`MAX_RULE_NESTING_DEPTH` 256, `MAX_SELECTOR_NESTING_DEPTH` 64,
+  `MAX_MATH_NESTING_DEPTH` 64, supports/container nesting 256,
+  condition-term caps 256), plus three correctness fixes (entity-table
+  panic on a multibyte prefix, missing `&#x7F;` control-ref error,
+  `pre`/`listing` leading-newline rule that broke serialize/parse fixed
+  points). New fuzz/property suites: html 236 → 262, css 232 → 260.
+- **Conformance growth** (`gudea-tests`): new families c112 (canvas 2D
+  subset), c113 (canvas page blit), c114 (process launch shaping) and seven
+  new result-table modes — **415 → 426 verified**, 0 failing, 0 pending,
+  1 allowlisted (981 machine checks). 302 → 322 tests.
+- **Documentation reconciliation**: stale "Planned" labels flipped where the
+  code shipped (HSTS, authored `minmax()`, dynamic `import()`,
+  templates/fragments, canvas), counts re-measured, six broken relative
+  links repaired, and honest gaps tightened in `dependencies.md`/
+  `security.md` (lockfile package count; the precise meaning of the
+  zero-`unsafe` measurement, which greps `forbid(unsafe_code)` attributes
+  too).
+
+Verification (final integrated run, 2026-12-13):
+`cargo fmt --all -- --check` clean; `cargo clippy --workspace --all-targets
+-- -D warnings` exit 0 (with the three documented MSRV-clippy allowances);
+`cargo test --workspace` → **4,990 passed, 0 failed, 24 ignored across 168
+suites**; conformance **114 files / 427 scenarios / 426 verified / 1
+allowlisted / 0 failing / 0 pending**.
+
+All entries are verified milestones: every wave was built, tested, audited and
 pushed only after a green workspace run. No performance or compatibility
 number appears here without a live measurement behind it; see
 [documentation/status.md](documentation/status.md) for the authoritative
 feature matrix and [documentation/benchmarks.md](documentation/benchmarks.md)
 for how measurements are produced.
+
+## Waves 21–22
+
+- **Canvas raster replay** (`gudea-webapi`): recorded 2D operations now paint
+  into a straight-RGBA buffer host-side (`Runtime::canvas_rgba_for_test`):
+  src-over fills, pixel-center coverage, `clearRect` clearing to transparent,
+  and `save`/`restore` as replay no-ops because each recorded fill captures its
+  effective `fillStyle`. The wave exposed and fixed a real setter bug: the
+  documented-but-rejected `#rgba` hex form now expands to `#rrggbbaa`.
+  Honest limits: `hsl()`/`hsla()`/`var()` fill styles replay transparent, and
+  backings above the rasterizer pixel cap replay to `None`.
+- **`<canvas>` blits into rendered pages, end to end** (`gudea-layout`,
+  `gudea-browser`, `gudea-renderer`): layout treats `<canvas>` as a replaced
+  element with the spec intrinsic size (300×150 default, `width`/`height`
+  attributes honoured) under a synthetic image-cache key; the browser pipeline
+  rasterizes script-painted canvases after scripts run and feeds the bitmaps
+  into the image cache; the renderer blits them through the existing
+  `DrawImage` path. A canvas with no bitmap paints nothing (transparent) and
+  never the broken-image placeholder.
+- **Canvas accessors** (`gudea-webapi`): `ctx.canvas` back-reference,
+  `getImageData(x, y, w, h)` returning a plain `Array` (documented typed-array
+  divergence; non-positive dimensions and oversized regions throw), and
+  `canvas.toDataURL(type?)` encoding the current raster as PNG through the
+  first-party stored-format encoder (other types fall back to PNG per spec).
+  Canvas coverage at the end of Wave 22: 34 tests in
+  `crates/gudea-webapi/tests/canvas_tests.rs`. Still missing: `toBlob`,
+  `putImageData`, paths, text, transforms, gradients, patterns, images and
+  `OffscreenCanvas`.
+- **`ProcessConfig` → `ChildSpec` bridge** (Wave 21 Phase 0, `gudea-platform`):
+  every spawn specification is now built from the supervisor's `ProcessConfig`
+  template. The environment is deny-by-default (`env_clear` plus allowlist
+  pass-through; full inheritance only through the explicit
+  `EnvPolicy::InheritAll` opt-in) and the working directory is **applied** by
+  `StdChildFactory` at spawn. Resource limits and the sandbox plan are still
+  carried as data only: no OS sandbox is applied and children are **not**
+  sandboxed. 5 new tests (105 in the crate).
+- **No dependency was added** by either wave: canvas recording, raster replay,
+  the PNG `data:` URL encoder and the process-config bridge are all first-party
+  code over the existing approved infrastructure crates.
+
+Verification: `cargo clippy --workspace --all-targets -- -D warnings` exits 0
+and `cargo fmt --all -- --check` is clean on these commits; the workspace MSRV
+is Rust 1.88 and CI installs and pins that toolchain. GitHub CI is green on
+`3b29c66` (run **48988878661** — the first fully-green run: Build ✅ Test ✅
+Clippy ✅ Fmt ✅) and stayed green on `f36233c` (run **49016809918**).
+Conformance is unchanged at **415 verified / 1 allowlisted / 0 failing /
+0 pending** (111 files / 416 scenarios; 918 machine checks). No workspace-wide
+test total is cited for these waves: the authoritative full-suite run follows
+the next integration.
 
 ## Wave 20
 
@@ -20,7 +152,8 @@ for how measurements are produced.
   `#[cfg(unix)]` so the Unix permission check passes; `gudea-ui` href
   resolution test split by `cfg(windows)` (Unix `Path` semantics differ).
   GPU/winit, font-discovery, fixed-port and tempdir hypotheses were ruled
-  out by inspection. A green CI run still needs to be observed.
+  out by inspection. A green CI run was observed later (see the
+  Verification paragraph below).
 - **Dependency audits completed**: `cargo-deny 0.22.3` and `cargo-audit
   0.23.0` installed and run — `cargo deny check` exit 0 after bumping two
   yanked transitive crates in `Cargo.lock` (`pin-project-lite` 0.2.18→0.2.19,

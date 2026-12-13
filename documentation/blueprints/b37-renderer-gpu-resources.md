@@ -3,7 +3,7 @@
 Blueprint for GPU resource management in `gudea-renderer`: device/queue
 ownership, texture/buffer/sampler lifetimes, atlases, upload batching, device
 loss. Serves the `wgpu` back end (b32 M4), compositor (b35), glyph atlas
-(b33), image upload (b34). Obeys [architecture.md](architecture.md) §1.3.
+(b33), image upload (b34). Obeys [architecture.md](../architecture.md) §1.3.
 
 ## 1. Purpose and scope
 
@@ -15,7 +15,7 @@ loss by replaying cached keys. In scope: instance/adapter/device/queue setup,
 surface configuration, resource registries, staging-belt uploads, atlases,
 deferred destruction, statistics. Out: drawing semantics (b32/b35), text
 shaping (b33), image decoding (b34), windowing/vsync (`gudea-platform`), the
-GPU-process sandbox (architecture.md §4–§5, [security.md](security.md)).
+GPU-process sandbox (architecture.md §4–§5, [security.md](../security.md)).
 
 ## 2. Current status
 
@@ -25,7 +25,7 @@ pipeline implemented and tested per its `lib.rs`); there is no `gpu/` module
 and grep over `crates/` finds `wgpu` only in doc comments naming the future
 back end. `dependencies.md` approves `wgpu` (Vulkan/D3D12/Metal/GL) as
 infrastructure, "justified only when Phase 4 starts; audit its tree then";
-[ADR 0004](adr/0004-std-only-first-party.md) permits that adoption. Sections
+[ADR 0004](../adr/0004-std-only-first-party.md) permits that adoption. Sections
 3–9 are design only.
 
 ## 3. Proposed crate/module layout

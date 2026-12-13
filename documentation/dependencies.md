@@ -1,8 +1,10 @@
 # Dependency Policy
 
 Status of this document: policy for the whole project. Current milestone
-status: **Implemented and tested** as a policy (every third-party dependency
-in `Cargo.lock` is listed in §2 below with its role and justification).
+status: **Implemented and tested** as a policy (every **direct** third-party
+dependency declared in a workspace `Cargo.toml` is listed in §2 below with its
+role and justification; the transitive crates it pulls in are pinned in
+`Cargo.lock` and covered by the audits in §2/§5).
 
 Related documents: [ADR 0004](adr/0004-std-only-first-party.md),
 [security.md](security.md), [architecture.md](architecture.md),
@@ -113,12 +115,29 @@ ok, licenses ok, sources ok** (three documented unmaintained exceptions in
 `deny.toml`: `paste` via wgpu's macOS-only backend, `ttf-parser` via winit's
 Wayland decorations, `rustybuzz`). Both tools were run locally on the
 committed lockfile.
+They were re-run green for Wave 20 (`cargo-deny 0.22.3`, `cargo-audit
+0.23.0`), the last time dependencies changed; CI installs and pins Rust 1.88
+for build/test/clippy/fmt but does **not** run the audit tools, which remain a
+documented local step (CI currently exposes no audit job to cite).
 Workspace metadata: edition 2021, `rust-version = "1.88"`, license MIT.
 
-Wave 17 added **no dependency**: module top-level `await`, the content-script
-separate-global-environment API and the LF checkout rule are implemented with
-the existing crates only. QUIC/HTTP/3, accessibility and any future sandbox
-binding still require a new §3 row and an ADR before adoption.
+Waves 17–22 added **no dependency**: module top-level `await`, the
+content-script separate-global-environment API, the LF checkout rule, the
+Canvas recording/raster-replay/`data:`-URL work and the
+`ProcessConfig`→`ChildSpec` spawn bridge are implemented with the existing
+crates only (the Canvas PNG `data:` URL encoder is first-party). The only
+lockfile changes since were the Wave 20 yanked-version bumps
+(`pin-project-lite` 0.2.19, `owned_ttf_parser` 0.25.3) and `ab_glyph` 0.2.33 —
+a transitive crate reached through winit's Wayland decorations
+(`sctk-adwaita`), bumped because 0.2.32 did not build against the de-yanked
+`owned_ttf_parser` 0.25.3. A QUIC transport and platform accessibility
+bindings still require a new §3 row and an ADR before adoption; the sandbox FFI
+behind ADR 0006 Phase 1b is **Proposed, not adopted** (see §3).
+
+ADR 0006 Phase 1a added **no dependency** either (and no FFI): its OS-sandbox
+enforcement seam is safe, `std`-only code in `gudea-platform`. The Windows Job
+Object binding it proposes is a §3 row only — `windows-sys` is **Proposed, not
+adopted** and appears in no `Cargo.toml` or `Cargo.lock`.
 
 ## 3. Approved future infrastructure crates
 
@@ -138,6 +157,7 @@ approvals with no crates adopted yet.
 | Font parsing / shaping (**Adopted: Option A**) | Option A: `read-fonts` + `skrifa` (parsing/rasterization) + `rustybuzz` (OpenType shaping). Option B: self-written parser + shaper | Shaping (GSUB/GPOS) for complex scripts is years of work; Rust-native options exist with permissive licenses | Writing a full OpenType shaper | Option A adopted (see §2 font record); Option B rejected |
 | Async runtime | Option A: `std` threads + a small first-party executor/channels. Option B: `tokio` | The network service needs concurrency, not necessarily a full runtime | First-party executor over `std::thread` + channels | Lean toward Option A to keep the graph small and the semantics auditable; revisit when HTTP/2 multiplexing lands; whichever is chosen, record the decision here and in an ADR |
 | Serialization | `serde` + a format crate (`serde_json`, `serde_cbor`) for config, session, and IPC schemas | Robust, well-tested (de)serialization for persistence and IPC | Hand-rolled parsers for config/session formats | Only for infrastructure data (config, sessions, IPC), never for web-content parsing (HTML/CSS/JS stay first-party) |
+| OS sandbox enforcement (**Proposed, not adopted**) | `windows-sys` with only `Win32_System_JobObjects` + `Win32_Foundation` | Job Objects are the Win32 primitive that bounds a child process tree's committed memory, job CPU time and process count. No `std`-only API exists for this, so it is genuine infrastructure rather than browser semantics. Proposed by [ADR 0006](adr/0006-os-sandbox-enforcement.md) Phase 1b behind the existing `EnforcementBackend` seam in `gudea-platform` | Hand-written `extern "system"` declarations (`CreateJobObjectW`, `SetInformationJobObject`, `AssignProcessToJobObject`) plus `#[link(name = "kernel32")]`; same reach, more unaudited `unsafe`. Retained as the fallback if adoption is refused | **Proposed, not adopted**: not in any `Cargo.toml`/`Cargo.lock` today; ADR 0006 Phase 1a is FFI-free and dependency-free. Adoption needs a §2 record, an MSRV-1.88 check, a `cargo-deny` + `cargo-audit` pass, and the unsafe-ledger row in [security.md](security.md) §8. Windows-only (`cfg(windows)`); Linux/macOS enforcement deferred |
 
 Rules that apply to every row:
 

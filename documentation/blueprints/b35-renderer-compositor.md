@@ -2,7 +2,7 @@
 
 Blueprint for the compositing stage of `gudea-renderer`: layer construction,
 damage tracking, frame scheduling, presentation. Builds on the display-list
-contract (b32); obeys [architecture.md](architecture.md) §1.3 dependency rules.
+contract (b32); obeys [architecture.md](../architecture.md) §1.3 dependency rules.
 
 ## 1. Purpose and scope
 
