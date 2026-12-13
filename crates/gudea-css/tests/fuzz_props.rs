@@ -66,6 +66,17 @@ impl Rng {
     fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
         &items[self.below(items.len())]
     }
+
+    /// Picks a `&str` item.
+    ///
+    /// A dedicated helper rather than relying on `pick`'s inference: when the
+    /// result flows into `String::push_str` (which takes `&str`), the MSRV
+    /// toolchain infers `T = str` (unsized) and rejects `&'a [T]`, while newer
+    /// rustc infers `T = &str`. Spelling the type here keeps both toolchains
+    /// happy without an explicit-deref lint on either.
+    fn pick_str<'a>(&mut self, items: &'a [&'a str]) -> &'a str {
+        items[self.below(items.len())]
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -168,7 +179,7 @@ fn random_soup(rng: &mut Rng, max_parts: usize) -> String {
     let parts = rng.below(max_parts + 1);
     let mut out = String::new();
     for _ in 0..parts {
-        out.push_str(rng.pick(CSS_ALPHABET));
+        out.push_str(rng.pick_str(CSS_ALPHABET));
     }
     out
 }
@@ -225,7 +236,7 @@ fn random_selector(rng: &mut Rng) -> String {
         if i > 0 {
             out.push_str(", ");
         }
-        out.push_str(rng.pick(SELECTOR_SHAPES));
+        out.push_str(rng.pick_str(SELECTOR_SHAPES));
         // A pseudo-element may only appear in the final compound; the shapes
         // above keep it last, so a combinator tail is never appended.
     }

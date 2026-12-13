@@ -1,4 +1,4 @@
-﻿//! Deterministic property / fuzz hardening tests for `gudea-html`.
+//! Deterministic property / fuzz hardening tests for `gudea-html`.
 //!
 //! These tests are dependency-free: the pseudo-random generator below is a
 //! local `splitmix64` implementation, so every run is reproducible from a
@@ -57,6 +57,17 @@ impl Rng {
 
     fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
         &items[self.below(items.len())]
+    }
+
+    /// Picks a `&str` item.
+    ///
+    /// A dedicated helper rather than relying on `pick`'s inference: when the
+    /// result flows into `String::push_str` (which takes `&str`), the MSRV
+    /// toolchain infers `T = str` (unsized) and rejects `&'a [T]`, while newer
+    /// rustc infers `T = &str`. Spelling the type here keeps both toolchains
+    /// happy without an explicit-deref lint on either.
+    fn pick_str<'a>(&mut self, items: &'a [&'a str]) -> &'a str {
+        items[self.below(items.len())]
     }
 }
 
@@ -237,7 +248,7 @@ fn random_soup(rng: &mut Rng, max_parts: usize) -> String {
     let parts = rng.below(max_parts + 1);
     let mut out = String::new();
     for _ in 0..parts {
-        out.push_str(rng.pick(HTML_ALPHABET));
+        out.push_str(rng.pick_str(HTML_ALPHABET));
     }
     out
 }
@@ -252,7 +263,7 @@ fn random_soup(rng: &mut Rng, max_parts: usize) -> String {
 fn random_document(rng: &mut Rng) -> String {
     let mut out = String::new();
     if rng.one_in(2) {
-        out.push_str(rng.pick(&[
+        out.push_str(rng.pick_str(&[
             "<!doctype html>",
             "<!DOCTYPE html>",
             "<!doctype html SYSTEM \"about:legacy-compat\">",
@@ -283,7 +294,7 @@ fn random_flow(rng: &mut Rng, depth: usize) -> String {
                 out.push('<');
                 out.push_str(tag);
                 if rng.one_in(2) {
-                    out.push_str(rng.pick(&[" src=\"x\"", " id=y", " data-v='z'"]));
+                    out.push_str(rng.pick_str(&[" src=\"x\"", " id=y", " data-v='z'"]));
                 }
                 out.push('>');
             }
@@ -353,7 +364,7 @@ fn random_text_piece(rng: &mut Rng) -> String {
     ];
     let mut out = String::new();
     for _ in 0..1 + rng.below(3) {
-        out.push_str(rng.pick(pieces));
+        out.push_str(rng.pick_str(pieces));
     }
     out
 }

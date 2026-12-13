@@ -57,6 +57,30 @@ jobs:
           fi
           exit "$code"
 
+      # `cargo build`/`cargo test` above run on the pinned 1.88 toolchain, but
+      # they do not compile every test target up front: a test file that only
+      # newer rustc accepts (e.g. type inference that picks `T = &str` instead
+      # of `T = str`) fails later inside `cargo test` with no per-test name.
+      # This step compiles *every* target on the MSRV toolchain and annotates
+      # the diagnostics, so that class of breakage is labelled precisely.
+      - name: Check all targets on MSRV 1.88
+        run: |
+          set +e
+          cargo check --workspace --all-targets --message-format short 2>&1 | tee msrv.log
+          code=${PIPESTATUS[0]}
+          if [ "$code" -ne 0 ]; then
+            {
+              echo "## MSRV 1.88 all-targets check failed"
+              echo '```'
+              grep -m 30 -E '^error|error\[' msrv.log || tail -40 msrv.log
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            grep -m 30 -E 'error\[' msrv.log | while IFS= read -r line; do
+              printf '::error::%s\n' "$line"
+            done
+          fi
+          exit "$code"
+
       - name: Test workspace
         # Tee the output; on failure surface the failing test names and the
         # panic/assert lines as ::error:: annotations (readable via the Checks
