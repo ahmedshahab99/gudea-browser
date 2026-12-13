@@ -58,7 +58,25 @@ jobs:
           exit "$code"
 
       - name: Test workspace
-        run: cargo test --workspace
+        # Tee the output; on failure surface the failing test names and the
+        # panic/assert lines as ::error:: annotations (readable via the Checks
+        # API without downloading the full log).
+        run: |
+          set +e
+          cargo test --workspace 2>&1 | tee test.log
+          code=${PIPESTATUS[0]}
+          if [ "$code" -ne 0 ]; then
+            {
+              echo "## Tests failed"
+              echo '```'
+              grep -E '^test result: FAILED|^failures:$|^\s{4,}[a-z0-9_:]+$|panicked at|assertion' test.log | head -60
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            grep -E '^test .* FAILED|panicked at' test.log | head -40 | while IFS= read -r line; do
+              printf '::error::%s\n' "$line"
+            done
+          fi
+          exit "$code"
 
       # The workspace is lint-clean (verified locally 2026-12-12:
       # `cargo clippy --workspace --all-targets -- -D warnings` exits 0), so
