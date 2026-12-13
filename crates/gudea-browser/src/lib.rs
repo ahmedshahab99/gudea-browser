@@ -24,6 +24,8 @@
 //!   parsed page through `gudea-webapi` (DOM bindings, console, timers).
 //! * `gudea forms <file.html>` — print one JSON line per form submission,
 //!   derived from `gudea-dom`'s form data model ([`forms`]).
+//! * `gudea pdf <file.pdf>` — extract text from an uncompressed PDF and
+//!   print it, with the page count on stderr ([`pdf`]).
 //! * `gudea --version` / `gudea --help`.
 //!
 //! ## Privacy Shield in the pipeline
@@ -116,6 +118,13 @@
 //!   emitted as data by [`forms::collect_form_submissions`]. There is no
 //!   interactive editing, no file upload and no network submission. See the
 //!   [`forms`] module for the exact subset and its non-goals.
+//! * **PDF is text extraction only.** `gudea pdf` reads uncompressed,
+//!   unencrypted, classic-cross-reference PDFs into a document model of
+//!   positioned text runs ([`pdf`]). There is no PDF rendering, no
+//!   compressed-stream (zlib) decoding, no cross-reference streams,
+//!   incremental updates or object streams, and no CID/Type0 font mapping.
+//!   A PDF viewer is a *Planned* `gudea-ui` feature; this is its first,
+//!   deliberately narrow data slice.
 //!
 //! Status labels follow `documentation/status.md`: *Implemented and
 //! tested*, *Implemented but not fully tested*, *Partially implemented*,
@@ -126,6 +135,7 @@
 pub mod font_measurer;
 pub mod forms;
 pub mod images;
+pub mod pdf;
 pub mod privacy;
 
 pub use font_measurer::{FontCandidate, FontMeasurer};
@@ -139,12 +149,16 @@ pub use images::{
     base64_decode, collect_canvases, collect_images, load_image, resolve_src, Base64Error,
     ImageSourceError,
 };
+pub use pdf::{
+    extract_pdf_text, pdf_text, PdfDocument, PdfError, PdfPage, PdfTextRun, MAX_PAGES,
+    MAX_PAGE_TREE_DEPTH, MAX_STREAM_BYTES, MAX_TEXT_RUNS, MAX_TOTAL_STREAM_BYTES,
+};
 pub use privacy::{
     hide_elements_in_source, BlockedRequest, PolicyError, PrivacyPolicy, RequestDecision,
 };
 
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
@@ -196,6 +210,8 @@ pub enum Command {
     Script { html: String, js: String },
     /// `gudea forms <file.html>`
     Forms { path: String },
+    /// `gudea pdf <file.pdf>`
+    Pdf { path: PathBuf },
     /// `gudea --version`
     Version,
     /// `gudea --help`, or no arguments at all.
@@ -250,6 +266,12 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
         Some("forms") => match args.get(1) {
             Some(path) => Ok(Command::Forms { path: path.clone() }),
             None => Err("gudea forms: missing <file.html>".to_string()),
+        },
+        Some("pdf") => match args.get(1) {
+            Some(path) => Ok(Command::Pdf {
+                path: PathBuf::from(path),
+            }),
+            None => Err("gudea pdf: missing <file.pdf>".to_string()),
         },
         Some(other) => Ok(Command::Unknown {
             name: other.to_string(),
@@ -375,6 +397,7 @@ pub fn run_with_io(
         Command::Eval { expr } => cmd_eval(expr, out, err),
         Command::Script { html, js } => cmd_script(html, js, out, err),
         Command::Forms { path } => cmd_forms(path, out, err),
+        Command::Pdf { path } => cmd_pdf(path, out, err),
     }
 }
 
@@ -394,6 +417,7 @@ pub fn help_text() -> String {
          \x20 gudea eval <expr>                   Evaluate a JavaScript expression and print its value\n\
          \x20 gudea script <file.html> <file.js>  Run a script against the page's DOM (Web APIs)\n\
          \x20 gudea forms <file.html>              Print form submissions as JSON lines\n\
+         \x20 gudea pdf <file.pdf>                  Extract PDF text (uncompressed PDF subset)\n\
           \x20 gudea --version                      Print the version"
     )
 }
@@ -610,6 +634,33 @@ fn cmd_forms(path: &str, out: &mut dyn std::io::Write, err: &mut dyn std::io::Wr
         let _ = writeln!(out, "{}", submission.to_json_line());
     }
     0
+}
+
+/// `gudea pdf <file.pdf>`: extract text and print it on stdout; the extracted
+/// page count is reported on stderr.
+///
+/// Exit codes: `0` success, `1` unreadable file (I/O, not format), `2` a
+/// typed [`pdf::PdfError`] — malformed input or a documented unsupported PDF
+/// feature. The error line is `gudea pdf: <message>` on stderr.
+fn cmd_pdf(path: &Path, out: &mut dyn std::io::Write, err: &mut dyn std::io::Write) -> u8 {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            let _ = writeln!(err, "gudea pdf: cannot read {}: {error}", path.display());
+            return 1;
+        }
+    };
+    match extract_pdf_text(&bytes) {
+        Ok(document) => {
+            let _ = write!(out, "{}", document.text());
+            let _ = writeln!(err, "gudea pdf: {} page(s)", document.page_count());
+            0
+        }
+        Err(error) => {
+            let _ = writeln!(err, "gudea pdf: {error}");
+            2
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1597,6 +1648,20 @@ mod tests {
     }
 
     #[test]
+    fn pdf_dispatches_with_path() {
+        assert_eq!(
+            parse_args(&args(&["pdf", "doc.pdf"])),
+            Ok(Command::Pdf {
+                path: std::path::PathBuf::from("doc.pdf")
+            })
+        );
+        assert_eq!(
+            parse_args(&args(&["pdf"])),
+            Err("gudea pdf: missing <file.pdf>".to_string())
+        );
+    }
+
+    #[test]
     fn help_text_documents_all_commands() {
         let help = help_text();
         for needle in [
@@ -1608,6 +1673,7 @@ mod tests {
             "gudea eval <expr>",
             "gudea script <file.html> <file.js>",
             "gudea forms <file.html>",
+            "gudea pdf <file.pdf>",
             "gudea --version",
         ] {
             assert!(help.contains(needle), "help text missing {needle:?}");
