@@ -24,12 +24,16 @@ gudea-storage = { path = "../gudea-storage" }
 # Used only by tests/support/table.rs (the lib target is a stub), so they
 # live in dev-dependencies: gudea-webapi (host runtime c61+), gudea-renderer
 # (real PNG codec c87+), gudea-sync (merge model c87+), gudea-a11y
-# (accessibility-tree roles/names c110, Wave 16).
+# (accessibility-tree roles/names c110, Wave 16), gudea-browser (end-to-end
+# page render for the canvas blit, c113) and gudea-platform (process-launch
+# shaping, c114).
 [dev-dependencies]
 gudea-webapi = { path = "../gudea-webapi" }
 gudea-renderer = { path = "../gudea-renderer" }
 gudea-sync = { path = "../gudea-sync" }
 gudea-a11y = { path = "../gudea-a11y" }
+gudea-browser = { path = "../gudea-browser" }
+gudea-platform = { path = "../gudea-platform" }
 
 [lints.rust]
 # These crates are used by tests/support/table.rs, which is compiled into most

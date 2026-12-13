@@ -16,13 +16,17 @@ use gudea_css::{
     parse_layer_prelude_from_str, parse_selectors, parse_stylesheet, AtRuleBlock, LayerPrelude,
     Rule as CssRule, SelectorList, SimpleSelector,
 };
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Read, Write};
 use std::net::IpAddr;
+use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
-use gudea_dom::{Document, FormData, Namespace, NodeData};
+use gudea_browser::render_html_source;
+use gudea_dom::{Document, FormData, Namespace, NodeData, NodeId};
 use gudea_engine::animation::{CssName, TimingFunction, TransitionSpec};
 use gudea_engine::interpolation::{
     interpolate, is_animatable_property, AnimationClock, TransitionDriver,
@@ -44,7 +48,9 @@ use gudea_javascript::value::Value;
 use gudea_javascript::{
     clear_microtasks, drain_microtasks, eval_program, parse_module, queue_microtask, ProgramKind,
 };
-use gudea_layout::{layout_document, paginate, FixedWidthMeasurer, Rect, StyleMap, TextMeasurer};
+use gudea_layout::{
+    layout_document, paginate, BoxKind, FixedWidthMeasurer, LayoutBox, Rect, StyleMap, TextMeasurer,
+};
 use gudea_network::cache::store::StoredResponse;
 use gudea_network::cache::{current_age, freshness_lifetime, lookup, parse_cache_control};
 use gudea_network::dns::{
@@ -61,6 +67,10 @@ use gudea_network::https_first::{self, Attempt, HttpsFirstMode};
 use gudea_network::websocket::{
     decode_frame_with_policy, encode_client_frame, is_valid_close_code, parse_websocket_url,
     FixedMask, Frame, MaskPolicy, OpCode,
+};
+use gudea_platform::{
+    ChildSpec, EnvPolicy, FakeChildFactory, Platform, ProcessConfig, ProcessConfigError,
+    ProcessSupervisor, ResourceLimits, SandboxPlan, SupervisorOptions,
 };
 use gudea_privacy::{Request, ResourceType, RuleSet};
 use gudea_renderer::gpu::{translate_to_quads, GpuQuadKind};
@@ -81,7 +91,7 @@ use gudea_storage::downloads::Downloads;
 use gudea_storage::webstorage::{StorageArea, WebStorage};
 use gudea_sync::{reconcile, ChangeRecord, ConflictPolicy};
 use gudea_webapi::workers::{WorkerError, WorkerLimits, WorkerScheduler};
-use gudea_webapi::Runtime as WebRuntime;
+use gudea_webapi::{CanvasOp, Runtime as WebRuntime};
 
 use super::allowlist::Allowlist;
 use super::verify::serialize_input;
@@ -173,6 +183,12 @@ pub enum ScenarioKind {
     ForeignTree,
     /// c110: accessibility roles derived from the DOM (`gudea-a11y::build_tree`).
     A11yRole,
+    /// c112: canvas 2D recording / raster-replay subset (`gudea-webapi`).
+    Canvas2d,
+    /// c113: end-to-end `<canvas>` blit through `gudea-browser`'s page render.
+    CanvasBlit,
+    /// c114: `gudea-platform` process-launch shaping (`ProcessConfig`/`ChildSpec`).
+    ProcessLaunch,
 }
 
 impl ScenarioKind {
@@ -254,6 +270,13 @@ impl ScenarioKind {
             "a11y" | "accessibility" | "accessibility-role" | "a11y-role" | "aria-role" => {
                 Some(ScenarioKind::A11yRole)
             }
+            "canvas" | "canvas-2d" | "canvas-2d-subset" | "canvas-ops" | "canvas-recording" => {
+                Some(ScenarioKind::Canvas2d)
+            }
+            "canvas-page-blit" | "canvas-blit" | "page-blit" => Some(ScenarioKind::CanvasBlit),
+            "process-launch-shaping" | "launch-shaping" | "process-launch" | "launch" => {
+                Some(ScenarioKind::ProcessLaunch)
+            }
             _ => None,
         }
     }
@@ -301,6 +324,9 @@ impl ScenarioKind {
             ScenarioKind::PaginationGeometry => "pagination-geometry",
             ScenarioKind::ForeignTree => "foreign-tree",
             ScenarioKind::A11yRole => "a11y-role",
+            ScenarioKind::Canvas2d => "canvas-2d",
+            ScenarioKind::CanvasBlit => "canvas-blit",
+            ScenarioKind::ProcessLaunch => "process-launch",
         }
     }
 }
@@ -788,6 +814,15 @@ fn verify_scenario(s: &TableScenario) -> ScenarioOutcome {
             "pagination-geometry" => check_pagination_geometry(row, &mut out),
             "foreign-tree" => check_foreign_tree(row, &mut out),
             "a11y-role" => check_a11y_role(row, &mut out),
+            // c112-c114 — Wave 19-22 surface: canvas recording/raster replay,
+            // the end-to-end canvas page blit, and process-launch shaping.
+            "canvas-fill-style" => check_canvas_fill_style(row, &mut out),
+            "canvas-op" => check_canvas_op(row, &mut out),
+            "canvas-pixel" => check_canvas_pixel(row, &mut out),
+            "canvas-image-data" => check_canvas_image_data(row, &mut out),
+            "canvas-data-url" => check_canvas_data_url(row, &mut out),
+            "canvas-blit" => check_canvas_blit(row, &mut out),
+            "launch-shaping" => check_launch_shaping(row, &mut out),
             other => {
                 out.checks += 1;
                 out.failures.push(format!(
@@ -5144,4 +5179,962 @@ pub fn a11y_role_digest(html: &str) -> String {
 
 fn check_a11y_role(row: &Row, out: &mut ScenarioOutcome) {
     assert_row(row, out, a11y_role_digest(row.input.trim()));
+}
+
+// ---------------------------------------------------------------------------
+// c112-c114 — Wave 19-22 surface: the canvas 2D recording / raster-replay
+// subset in `gudea-webapi`, the browser's end-to-end `<canvas>` page blit, and
+// `gudea-platform`'s process-launch shaping. Every digest below is produced by
+// calling the real public API (real JS evaluation, real layout/raster, real
+// `ProcessConfig`/`ChildSpec` data); nothing is mocked or echoed.
+// ---------------------------------------------------------------------------
+
+/// A deterministic float rendering for digests (`2`, `1.5`, `-0.25`).
+fn format_f64(v: f64) -> String {
+    if v.fract() == 0.0 {
+        format!("{}", v as i64)
+    } else {
+        format!("{v}")
+    }
+}
+
+/// Expands the DSL's textual escapes (`\0`, `\n`, `\t`, `\s`, `\\`) into real
+/// characters, so a corpus row can express a NUL-bearing argument, a path, or
+/// a space-padded value without embedding a control byte in Markdown (`\s` is
+/// needed because the row parser trims field ends).
+fn unescape_dsl(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('0') => out.push('\0'),
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('s') => out.push(' '),
+            Some('\\') => out.push('\\'),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+/// Quotes a value as a JS single-quoted string literal.
+fn js_single_quoted(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('\'');
+    for c in value.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("\\'"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\0' => out.push_str("\\0"),
+            other => out.push(other),
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// The inverse of [`unescape_dsl`]: renders control characters (and the escape
+/// character itself) back into printable DSL text, so a digest never embeds a
+/// raw NUL/newline that a corpus row could not express.
+fn escape_dsl(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\0' => out.push_str("\\0"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Builds the `html > body > canvas#c` document the canvas modes paint into.
+/// Returns the runtime and the canvas node id.
+fn canvas_fixture() -> (WebRuntime, NodeId) {
+    let rt = WebRuntime::new();
+    let id = {
+        let mut doc = rt.document_mut();
+        let root = doc.root();
+        let html = doc.create_element("html");
+        doc.append_child(root, html).expect("append html");
+        let body = doc.create_element("body");
+        doc.append_child(html, body).expect("append body");
+        let canvas = doc.create_element("canvas");
+        doc.set_attribute(canvas, "id", "c").expect("set canvas id");
+        doc.append_child(body, canvas).expect("append canvas");
+        canvas
+    };
+    (rt, id)
+}
+
+/// Evaluates `src` and returns its JS string form.
+fn eval_string(rt: &mut WebRuntime, src: &str) -> Result<String, String> {
+    let value = rt
+        .eval(src)
+        .map_err(|e| format!("eval {src:?} failed: {:?}", e.kind))?;
+    value
+        .to_js_string()
+        .map_err(|e| format!("eval {src:?} is not stringifiable: {:?}", e.kind))
+}
+
+/// One step of a canvas op script.
+enum CanvasStep {
+    Style(String),
+    Fill([f64; 4]),
+    Clear([f64; 4]),
+    Save,
+    Restore,
+}
+
+fn canvas_dim(s: &str) -> Result<(u32, u32), String> {
+    let (w, h) = s
+        .trim()
+        .split_once('x')
+        .ok_or_else(|| format!("canvas size {s:?} must be WxH"))?;
+    let parse = |label: &str, raw: &str| {
+        raw.trim()
+            .parse::<u32>()
+            .map_err(|e| format!("bad canvas {label} {raw:?}: {e}"))
+    };
+    Ok((parse("width", w)?, parse("height", h)?))
+}
+
+fn canvas_num(raw: &str) -> Result<f64, String> {
+    let v = raw
+        .trim()
+        .parse::<f64>()
+        .map_err(|e| format!("bad canvas number {raw:?}: {e}"))?;
+    if !v.is_finite() {
+        return Err(format!("canvas number {raw:?} must be finite"));
+    }
+    Ok(v)
+}
+
+fn canvas_rect(s: &str, step: &str) -> Result<[f64; 4], String> {
+    let parts: Vec<&str> = s.split(',').collect();
+    if parts.len() != 4 {
+        return Err(format!("{step} needs x,y,w,h, got {s:?}"));
+    }
+    let mut out = [0.0; 4];
+    for (slot, raw) in out.iter_mut().zip(parts) {
+        *slot = canvas_num(raw)?;
+    }
+    Ok(out)
+}
+
+/// Parses `WxH|style=<fillStyle>|fill=<x,y,w,h>|clear=<x,y,w,h>|save|restore`.
+fn parse_canvas_steps(input: &str) -> Result<(u32, u32, Vec<CanvasStep>), String> {
+    let mut parts = input.split('|');
+    let size = parts
+        .next()
+        .ok_or_else(|| "empty canvas input".to_string())?;
+    let (w, h) = canvas_dim(size)?;
+    let mut steps = Vec::new();
+    for raw in parts {
+        let step = raw.trim();
+        if step.is_empty() {
+            continue;
+        }
+        if let Some(value) = step.strip_prefix("style=") {
+            steps.push(CanvasStep::Style(value.to_string()));
+        } else if let Some(value) = step.strip_prefix("fill=") {
+            steps.push(CanvasStep::Fill(canvas_rect(value, "fill")?));
+        } else if let Some(value) = step.strip_prefix("clear=") {
+            steps.push(CanvasStep::Clear(canvas_rect(value, "clear")?));
+        } else if step == "save" {
+            steps.push(CanvasStep::Save);
+        } else if step == "restore" {
+            steps.push(CanvasStep::Restore);
+        } else {
+            return Err(format!("unknown canvas step {step:?}"));
+        }
+    }
+    Ok((w, h, steps))
+}
+
+/// The real JS source that drives the canvas: size it, take its 2d context,
+/// then issue the recorded ops in order.
+fn canvas_script(w: u32, h: u32, steps: &[CanvasStep]) -> String {
+    let mut src = format!(
+        "var c = document.getElementById('c'); c.width = {w}; c.height = {h}; \
+         var ctx = c.getContext('2d');"
+    );
+    for step in steps {
+        match step {
+            CanvasStep::Style(value) => {
+                src.push_str("ctx.fillStyle = ");
+                src.push_str(&js_single_quoted(value));
+                src.push(';');
+            }
+            CanvasStep::Fill([x, y, width, height]) => src.push_str(&format!(
+                "ctx.fillRect({},{},{},{});",
+                format_f64(*x),
+                format_f64(*y),
+                format_f64(*width),
+                format_f64(*height)
+            )),
+            CanvasStep::Clear([x, y, width, height]) => src.push_str(&format!(
+                "ctx.clearRect({},{},{},{});",
+                format_f64(*x),
+                format_f64(*y),
+                format_f64(*width),
+                format_f64(*height)
+            )),
+            CanvasStep::Save => src.push_str("ctx.save();"),
+            CanvasStep::Restore => src.push_str("ctx.restore();"),
+        }
+    }
+    src
+}
+
+/// Paints a `WxH|steps` script into a fresh runtime canvas.
+fn paint_canvas(input: &str) -> Result<(WebRuntime, NodeId, u32, u32), String> {
+    let (w, h, steps) = parse_canvas_steps(input)?;
+    let (mut rt, id) = canvas_fixture();
+    rt.eval(&canvas_script(w, h, &steps))
+        .map_err(|e| format!("canvas script failed: {:?}", e.kind))?;
+    Ok((rt, id, w, h))
+}
+
+/// `style|style|...` → the engine's own serialization of `ctx.fillStyle` after
+/// each assignment, plus the initial value read before any assignment. Invalid
+/// assignments are ignored by the engine, so the previous value is reported
+/// again (that repetition is the observable "ignored" behavior).
+pub fn canvas_fill_style_digest(input: &str) -> Result<String, String> {
+    let (mut rt, _id) = canvas_fixture();
+    rt.eval("var ctx = document.getElementById('c').getContext('2d');")
+        .map_err(|e| format!("getContext failed: {:?}", e.kind))?;
+    let initial = eval_string(&mut rt, "ctx.fillStyle")?;
+    let mut after = Vec::new();
+    for raw in input.split('|') {
+        let value = raw.trim();
+        if value.is_empty() {
+            continue;
+        }
+        rt.eval(&format!(
+            "ctx.fillStyle = {};",
+            js_single_quoted(&unescape_dsl(value))
+        ))
+        .map_err(|e| format!("fillStyle assignment {value:?} failed: {:?}", e.kind))?;
+        after.push(eval_string(&mut rt, "ctx.fillStyle")?);
+    }
+    if after.is_empty() {
+        return Err("canvas-fill-style input needs at least one assignment".to_string());
+    }
+    Ok(format!("initial={initial};after={}", after.join(",")))
+}
+
+fn check_canvas_fill_style(row: &Row, out: &mut ScenarioOutcome) {
+    match canvas_fill_style_digest(row.input.trim()) {
+        Ok(got) => assert_row(row, out, got),
+        Err(e) => row_fail(row, out, e),
+    }
+}
+
+/// `WxH|steps` → the recorded op list the engine's `canvas_ops_for_test` seam
+/// reports: canvas size, op count and one `Op(args)` entry per recorded op
+/// (a `FillRect` carries the paint style captured at fill time, rendered with
+/// its derived `Debug` form — `Color("#ff0000")` for a solid serialized color).
+pub fn canvas_op_digest(input: &str) -> Result<String, String> {
+    let (rt, id, w, h) = paint_canvas(input)?;
+    let ops = rt.canvas_ops_for_test(id);
+    let rendered: Vec<String> = ops
+        .iter()
+        .map(|op| match op {
+            CanvasOp::FillRect {
+                x,
+                y,
+                width,
+                height,
+                fill_style,
+                ..
+            } => format!(
+                "FillRect({},{},{},{},{fill_style:?})",
+                format_f64(*x),
+                format_f64(*y),
+                format_f64(*width),
+                format_f64(*height)
+            ),
+            CanvasOp::ClearRect {
+                x,
+                y,
+                width,
+                height,
+                ..
+            } => format!(
+                "ClearRect({},{},{},{})",
+                format_f64(*x),
+                format_f64(*y),
+                format_f64(*width),
+                format_f64(*height)
+            ),
+            CanvasOp::Save => "Save".to_string(),
+            CanvasOp::Restore => "Restore".to_string(),
+            other => format!("{other:?}"),
+        })
+        .collect();
+    Ok(format!(
+        "w={w};h={h};ops={};{}",
+        ops.len(),
+        if rendered.is_empty() {
+            "-".to_string()
+        } else {
+            rendered.join(";")
+        }
+    ))
+}
+
+fn check_canvas_op(row: &Row, out: &mut ScenarioOutcome) {
+    match canvas_op_digest(row.input.trim()) {
+        Ok(got) => assert_row(row, out, got),
+        Err(e) => row_fail(row, out, e),
+    }
+}
+
+/// Parses a `x,y;x,y` probe list.
+fn canvas_probes(s: &str) -> Result<Vec<(u32, u32)>, String> {
+    let mut out = Vec::new();
+    for raw in s.split(';') {
+        let probe = raw.trim();
+        if probe.is_empty() {
+            continue;
+        }
+        let (x, y) = probe
+            .split_once(',')
+            .ok_or_else(|| format!("canvas probe {probe:?} needs x,y"))?;
+        let parse = |label: &str, raw: &str| {
+            raw.trim()
+                .parse::<u32>()
+                .map_err(|e| format!("bad canvas probe {label} {raw:?}: {e}"))
+        };
+        out.push((parse("x", x)?, parse("y", y)?));
+    }
+    Ok(out)
+}
+
+/// `WxH|steps|at=x,y;x,y` → the raster-replayed RGBA buffer's dimensions plus
+/// the exact straight-RGBA pixel at each requested coordinate (`oob` when the
+/// probe is outside the backing store). `raster=None` means the engine refused
+/// to allocate the backing store.
+pub fn canvas_pixel_digest(input: &str) -> Result<String, String> {
+    let mut parts: Vec<&str> = input.split('|').collect();
+    let probes = match parts.last().and_then(|s| s.trim().strip_prefix("at=")) {
+        Some(list) => {
+            let parsed = canvas_probes(list)?;
+            parts.pop();
+            parsed
+        }
+        None => Vec::new(),
+    };
+    let (rt, id, _w, _h) = paint_canvas(&parts.join("|"))?;
+    let mut out = String::new();
+    match rt.canvas_rgba_for_test(id) {
+        None => out.push_str("raster=None"),
+        Some((w, h, buf)) => {
+            out.push_str(&format!("raster={w}x{h}"));
+            for (x, y) in probes {
+                if x >= w || y >= h {
+                    out.push_str(&format!(";({x},{y})=oob"));
+                    continue;
+                }
+                let i = (((y * w) + x) * 4) as usize;
+                out.push_str(&format!(
+                    ";({x},{y})={},{},{},{}",
+                    buf[i],
+                    buf[i + 1],
+                    buf[i + 2],
+                    buf[i + 3]
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn check_canvas_pixel(row: &Row, out: &mut ScenarioOutcome) {
+    match canvas_pixel_digest(row.input.trim()) {
+        Ok(got) => assert_row(row, out, got),
+        Err(e) => row_fail(row, out, e),
+    }
+}
+
+fn canvas_get_args(s: &str) -> Result<[i64; 4], String> {
+    let parts: Vec<&str> = s.split(',').collect();
+    if parts.len() != 4 {
+        return Err(format!("getImageData needs x,y,w,h, got {s:?}"));
+    }
+    let mut out = [0i64; 4];
+    for (slot, raw) in out.iter_mut().zip(parts) {
+        *slot = raw
+            .trim()
+            .parse::<i64>()
+            .map_err(|e| format!("bad getImageData argument {raw:?}: {e}"))?;
+    }
+    Ok(out)
+}
+
+/// `WxH|steps|get=x,y,w,h` → `dims`/`len` of the `ImageData` the real engine
+/// returns plus every returned channel value, or `ERROR:<kind>` when the call
+/// throws (zero width or height).
+pub fn canvas_image_data_digest(input: &str) -> Result<String, String> {
+    let mut parts: Vec<&str> = input.split('|').collect();
+    let get = parts
+        .last()
+        .and_then(|s| s.trim().strip_prefix("get="))
+        .ok_or_else(|| "canvas-image-data input needs a final get=x,y,w,h segment".to_string())?
+        .to_string();
+    parts.pop();
+    let args = canvas_get_args(&get)?;
+    let (mut rt, _id, _w, _h) = paint_canvas(&parts.join("|"))?;
+    let setup = format!(
+        "var d = ctx.getImageData({},{},{},{});",
+        args[0], args[1], args[2], args[3]
+    );
+    if let Err(e) = rt.eval(&setup) {
+        return Ok(format!("ERROR:{:?}", e.kind));
+    }
+    let dims = eval_string(&mut rt, "d.width + 'x' + d.height")?;
+    let len = eval_string(&mut rt, "d.data.length")?;
+    let count: usize = len
+        .parse()
+        .map_err(|e| format!("getImageData data length {len:?}: {e}"))?;
+    if !count.is_multiple_of(4) {
+        return Err(format!(
+            "getImageData data length {count} is not a multiple of 4"
+        ));
+    }
+    let mut expr = String::from("''");
+    for pixel in 0..count / 4 {
+        let base = pixel * 4;
+        if pixel > 0 {
+            expr.push_str(" + ';'");
+        }
+        for channel in 0..4 {
+            if channel > 0 {
+                expr.push_str(" + ','");
+            }
+            expr.push_str(&format!(" + d.data[{}]", base + channel));
+        }
+    }
+    let data = eval_string(&mut rt, &expr)?;
+    Ok(format!("dims={dims};len={len};data={data}"))
+}
+
+fn check_canvas_image_data(row: &Row, out: &mut ScenarioOutcome) {
+    match canvas_image_data_digest(row.input.trim()) {
+        Ok(got) => assert_row(row, out, got),
+        Err(e) => row_fail(row, out, e),
+    }
+}
+
+/// `WxH|steps` → the real `toDataURL()` payload: MIME prefix, PNG byte length,
+/// the 8 PNG magic bytes, the IHDR dimensions read out of the encoded PNG, and
+/// the first pixel after decoding that PNG back with the real decoder.
+pub fn canvas_data_url_digest(input: &str) -> Result<String, String> {
+    let (mut rt, _id, _w, _h) = paint_canvas(input)?;
+    let url = eval_string(&mut rt, "document.getElementById('c').toDataURL()")?;
+    let encoded = url
+        .strip_prefix("data:image/png;base64,")
+        .ok_or_else(|| format!("toDataURL returned an unexpected URL: {url:?}"))?;
+    let png = gudea_network::websocket::base64_decode(encoded)
+        .map_err(|e| format!("base64 decode of the toDataURL payload failed: {e:?}"))?;
+    let magic: String = png.iter().take(8).map(|b| format!("{b:02x}")).collect();
+    let be_u32 = |range: std::ops::Range<usize>| -> Option<u32> {
+        png.get(range)
+            .and_then(|bytes| bytes.try_into().ok())
+            .map(u32::from_be_bytes)
+    };
+    let ihdr = match (be_u32(16..20), be_u32(20..24)) {
+        (Some(w), Some(h)) => format!("{w}x{h}"),
+        _ => "-".to_string(),
+    };
+    let decoded = decode_image(&png).map_err(|e| format!("PNG decode: {e}"))?;
+    let image = decoded.image();
+    let first = match image.as_raw().get(0..4) {
+        Some(px) => format!("{},{},{},{}", px[0], px[1], px[2], px[3]),
+        None => "-".to_string(),
+    };
+    Ok(format!(
+        "prefix=data:image/png;base64;bytes={};magic={};ihdr={};decoded={}x{};px0={}",
+        png.len(),
+        magic,
+        ihdr,
+        decoded.width,
+        decoded.height,
+        first
+    ))
+}
+
+fn check_canvas_data_url(row: &Row, out: &mut ScenarioOutcome) {
+    match canvas_data_url_digest(row.input.trim()) {
+        Ok(got) => assert_row(row, out, got),
+        Err(e) => row_fail(row, out, e),
+    }
+}
+
+/// First replaced-image box in preorder. A `<canvas>` is laid out as a replaced
+/// `BoxKind::Image` box, so on a page with no `<img>` element this is the
+/// canvas's own box.
+fn first_image_box(b: &LayoutBox) -> Option<&LayoutBox> {
+    if b.kind == BoxKind::Image {
+        return Some(b);
+    }
+    b.children.iter().find_map(first_image_box)
+}
+
+fn page_pixel(pixels: &[u8], w: usize, h: usize, x: i64, y: i64) -> String {
+    if x < 0 || y < 0 || x as usize >= w || y as usize >= h {
+        return "oob".to_string();
+    }
+    let i = ((y as usize) * w + x as usize) * 4;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}",
+        pixels[i],
+        pixels[i + 1],
+        pixels[i + 2],
+        pixels[i + 3]
+    )
+}
+
+/// `<viewportWidth>|<html>` → end-to-end page render through
+/// `gudea_browser::render_html_source`: raster/content sizes, the full
+/// distinct-`rgba` color histogram of the page raster (`<hex>/<pixel count>`,
+/// sorted), the laid-out canvas border box, and the exact page pixel color at
+/// three coordinates derived from that real box (top-left inset, center,
+/// bottom-right inset). Coordinates are absolute page pixels.
+pub fn canvas_blit_digest(input: &str) -> Result<String, String> {
+    let (width, html) = input
+        .split_once('|')
+        .ok_or_else(|| "canvas-blit input needs <viewportWidth>|<html>".to_string())?;
+    let width = width
+        .trim()
+        .parse::<u32>()
+        .map_err(|e| format!("bad viewport width {width:?}: {e}"))?;
+    let page = render_html_source(html.trim(), width)
+        .map_err(|e| format!("render_html_source failed: {e:?}"))?;
+    let raster_w = page.canvas.width();
+    let raster_h = page.canvas.height();
+    let pixels = page.canvas.pixels();
+    let mut histogram: BTreeMap<u32, usize> = BTreeMap::new();
+    for px in pixels.as_chunks::<4>().0.iter() {
+        let key = (u32::from(px[0]) << 24)
+            | (u32::from(px[1]) << 16)
+            | (u32::from(px[2]) << 8)
+            | u32::from(px[3]);
+        *histogram.entry(key).or_insert(0) += 1;
+    }
+    let colors: Vec<String> = histogram
+        .iter()
+        .map(|(rgba, count)| format!("{rgba:08x}/{count}"))
+        .collect();
+    let layout = page
+        .layout
+        .as_ref()
+        .ok_or_else(|| "render produced no layout tree".to_string())?;
+    let canvas_box = first_image_box(&layout.root)
+        .ok_or_else(|| "no replaced-image box (canvas) in the layout tree".to_string())?;
+    let b = &canvas_box.border_box;
+    let left = i64::from(b.x as i32);
+    let top = i64::from(b.y as i32);
+    let right = left + i64::from(b.width as i32);
+    let bottom = top + i64::from(b.height as i32);
+    let probes = [
+        (left + 1, top + 1),
+        ((left + right) / 2, (top + bottom) / 2),
+        (right - 2, bottom - 2),
+    ];
+    let mut out = format!(
+        "viewport={width};raster={raster_w}x{raster_h};content={}x{};box={},{},{},{};colors={}",
+        page.content_width,
+        page.content_height,
+        format_f64(f64::from(b.x)),
+        format_f64(f64::from(b.y)),
+        format_f64(f64::from(b.width)),
+        format_f64(f64::from(b.height)),
+        colors.join(",")
+    );
+    for (x, y) in probes {
+        out.push_str(&format!(
+            ";at=({x},{y}):{}",
+            page_pixel(pixels, raster_w, raster_h, x, y)
+        ));
+    }
+    Ok(out)
+}
+
+fn check_canvas_blit(row: &Row, out: &mut ScenarioOutcome) {
+    match canvas_blit_digest(row.input.trim()) {
+        Ok(got) => assert_row(row, out, got),
+        Err(e) => row_fail(row, out, e),
+    }
+}
+
+fn platform_from(s: &str) -> Result<Platform, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "linux" => Ok(Platform::Linux),
+        "windows" => Ok(Platform::Windows),
+        "macos" | "darwin" | "osx" => Ok(Platform::MacOS),
+        other => Err(format!("unknown platform {other:?} (linux|windows|macos)")),
+    }
+}
+
+fn env_policy_label(policy: &EnvPolicy) -> String {
+    match policy {
+        EnvPolicy::Empty => "Empty".to_string(),
+        EnvPolicy::InheritAll => "InheritAll".to_string(),
+        EnvPolicy::AllowList(_) => {
+            let keys: Vec<&str> = policy.keys().collect();
+            if keys.is_empty() {
+                "AllowList[]".to_string()
+            } else {
+                format!("AllowList[{}]", keys.join(","))
+            }
+        }
+    }
+}
+
+fn limits_label(limits: &ResourceLimits) -> String {
+    let part = |label: &str, value: Option<u64>| match value {
+        Some(v) => format!("{label}={v}"),
+        None => format!("{label}=-"),
+    };
+    format!(
+        "{},{},{},{},{}",
+        part("mem", limits.max_memory_bytes()),
+        part("as", limits.max_address_space_bytes()),
+        part("cpu", limits.max_cpu_seconds()),
+        part("files", limits.max_open_files()),
+        part("procs", limits.max_process_count().map(u64::from)),
+    )
+}
+
+fn plan_label(plan: &SandboxPlan) -> String {
+    format!(
+        "{}:{}",
+        plan.platform().as_str(),
+        if plan.is_enforced() {
+            "enforced"
+        } else {
+            "planned-not-applied"
+        }
+    )
+}
+
+fn path_label(path: Option<&PathBuf>) -> String {
+    match path {
+        Some(p) => escape_dsl(&p.to_string_lossy()),
+        None => "none".to_string(),
+    }
+}
+
+/// `empty` | `inherit` | `allow` | `allow:K1,K2,...`.
+fn parse_env_policy(spec: &str) -> Result<EnvPolicy, String> {
+    let spec = spec.trim();
+    if spec.is_empty() || spec.eq_ignore_ascii_case("empty") {
+        return Ok(EnvPolicy::Empty);
+    }
+    if spec.eq_ignore_ascii_case("inherit") {
+        return Ok(EnvPolicy::InheritAll);
+    }
+    let list = match spec.strip_prefix("allow:") {
+        Some(list) => Some(list),
+        None if spec.eq_ignore_ascii_case("allow") => Some(""),
+        None => None,
+    };
+    let Some(list) = list else {
+        return Err(format!(
+            "unknown env policy {spec:?} (empty|inherit|allow[:K1,K2])"
+        ));
+    };
+    let mut policy = EnvPolicy::allow_list();
+    for raw in list.split(',') {
+        let key = raw.trim();
+        if key.is_empty() {
+            continue;
+        }
+        let key = unescape_dsl(key);
+        policy
+            .allow(key.clone())
+            .map_err(|e| format!("env key {key:?} rejected: {e:?}"))?;
+    }
+    Ok(policy)
+}
+
+struct LaunchSpec {
+    platform: Platform,
+    argv: Vec<String>,
+    env: EnvPolicy,
+    working_dir: Option<PathBuf>,
+}
+
+/// `platform|argv|env|working-dir` — argv is `;`-separated or `-` for empty,
+/// working-dir is `none` or a path; both use the DSL escapes.
+fn parse_launch_spec(rest: &str) -> Result<LaunchSpec, String> {
+    let parts: Vec<&str> = rest.split('|').collect();
+    if parts.len() != 4 {
+        return Err(format!(
+            "launch-shaping config input needs <platform>|<argv>|<env>|<working-dir>, \
+             got {} segment(s)",
+            parts.len()
+        ));
+    }
+    let argv = if parts[1].trim() == "-" || parts[1].trim().is_empty() {
+        Vec::new()
+    } else {
+        parts[1]
+            .split(';')
+            .map(|arg| unescape_dsl(arg.trim()))
+            .collect()
+    };
+    let working_dir = match parts[3].trim() {
+        "none" | "-" => None,
+        path => Some(PathBuf::from(unescape_dsl(path))),
+    };
+    Ok(LaunchSpec {
+        platform: platform_from(parts[0])?,
+        argv,
+        env: parse_env_policy(parts[2])?,
+        working_dir,
+    })
+}
+
+fn config_from(spec: &LaunchSpec) -> Result<ProcessConfig, ProcessConfigError> {
+    let config = ProcessConfig::new(spec.platform, &spec.argv)?.with_env(spec.env.clone());
+    Ok(match &spec.working_dir {
+        Some(dir) => config.with_working_dir(dir.clone()),
+        None => config,
+    })
+}
+
+/// `env|empty|inherit|allow[:...]` plus `+KEY` (attempt `allow`) and `?KEY`
+/// (probe `allows`) tokens, comma-separated and applied in order. The digest
+/// reports the resulting policy, every action's typed result, every probe's
+/// visibility at that point, the stable key order and the final validation.
+fn launch_env_digest(rest: &str) -> Result<String, String> {
+    let mut policy = EnvPolicy::Empty;
+    let mut actions: Vec<String> = Vec::new();
+    let mut probes: Vec<String> = Vec::new();
+    let mut base_seen = false;
+    for raw in rest.split(',') {
+        let token = raw.trim();
+        if token.is_empty() {
+            continue;
+        }
+        if let Some(key) = token.strip_prefix('+') {
+            let key = unescape_dsl(key);
+            match policy.allow(key.clone()) {
+                Ok(()) => actions.push(format!("allow({key:?})=Ok")),
+                Err(e) => actions.push(format!("allow({key:?})=Err({e:?})")),
+            }
+            continue;
+        }
+        if let Some(key) = token.strip_prefix('?') {
+            let key = unescape_dsl(key);
+            probes.push(format!("{key:?}={}", policy.allows(&key)));
+            continue;
+        }
+        if base_seen {
+            return Err(format!(
+                "env spec declares more than one base policy ({token:?})"
+            ));
+        }
+        policy = parse_env_policy(token)?;
+        base_seen = true;
+    }
+    let keys: Vec<String> = policy.keys().map(|key| format!("{key:?}")).collect();
+    let validate = match policy.validate() {
+        Ok(()) => "Ok".to_string(),
+        Err(e) => format!("Err({e:?})"),
+    };
+    Ok(format!(
+        "policy={};steps={};probes={};keys={};validate={validate}",
+        env_policy_label(&policy),
+        if actions.is_empty() {
+            "-".to_string()
+        } else {
+            actions.join(";")
+        },
+        if probes.is_empty() {
+            "-".to_string()
+        } else {
+            probes.join(";")
+        },
+        if keys.is_empty() {
+            "-".to_string()
+        } else {
+            keys.join(",")
+        },
+    ))
+}
+
+/// `config|platform|argv|env|working-dir` → the config's own data (argv, env
+/// policy, working dir, limits, plan + enforcement status) and its validation
+/// result. A construction error is reported as `new=Err(<typed error>)`.
+fn launch_config_digest(rest: &str) -> Result<String, String> {
+    let spec = parse_launch_spec(rest)?;
+    let config = match ProcessConfig::new(spec.platform, &spec.argv) {
+        Ok(config) => config,
+        Err(e) => return Ok(format!("new=Err({e:?})")),
+    };
+    let config = match &spec.working_dir {
+        Some(dir) => config.with_working_dir(dir.clone()),
+        None => config,
+    }
+    .with_env(spec.env.clone());
+    let validate = match config.validate() {
+        Ok(()) => "Ok".to_string(),
+        Err(e) => format!("Err({e:?})"),
+    };
+    Ok(format!(
+        "new=Ok;argv={};env={};wd={};limits={};plan={};validate={validate}",
+        if config.argv().is_empty() {
+            "-".to_string()
+        } else {
+            config
+                .argv()
+                .iter()
+                .map(|arg| escape_dsl(arg))
+                .collect::<Vec<_>>()
+                .join(",")
+        },
+        env_policy_label(config.env()),
+        config
+            .working_dir()
+            .map_or_else(|| "none".to_string(), |p| escape_dsl(&p.to_string_lossy())),
+        limits_label(config.limits()),
+        plan_label(config.plan()),
+    ))
+}
+
+fn launch_site() -> Result<SiteInstance, String> {
+    let origin = Origin::parse("https://a.example/").map_err(|e| format!("origin parse: {e:?}"))?;
+    Ok(SiteInstance::for_origin(origin))
+}
+
+/// `spec|platform|argv|env|working-dir` → a fresh `ChildSpec`'s deny-by-default
+/// launch shaping alongside the same spec after `with_process_config` layered
+/// the config's env/working dir/limits/plan onto it.
+fn launch_spec_digest(rest: &str) -> Result<String, String> {
+    let spec = parse_launch_spec(rest)?;
+    let config = match config_from(&spec) {
+        Ok(config) => config,
+        Err(e) => return Ok(format!("config=Err({e:?})")),
+    };
+    let site = launch_site()?;
+    let process_key = site.process_key().clone();
+    let base = ChildSpec::new(
+        PathBuf::from("gudea"),
+        1,
+        process_key,
+        site,
+        SandboxPlan::for_platform(Platform::Linux),
+    );
+    let defaults = format!(
+        "env={};wd={};limits={};plan={};child_argv={}",
+        env_policy_label(&base.env),
+        path_label(base.working_dir.as_ref()),
+        limits_label(&base.limits),
+        plan_label(&base.plan),
+        base.argv().join(" "),
+    );
+    Ok(match base.with_process_config(&config) {
+        Err(e) => format!("defaults={defaults};applied=Err({e:?})"),
+        Ok(applied) => format!(
+            "defaults={defaults};applied_env={};applied_wd={};applied_limits={};\
+             applied_plan={};applied_argv={}",
+            env_policy_label(&applied.env),
+            path_label(applied.working_dir.as_ref()),
+            limits_label(&applied.limits),
+            plan_label(&applied.plan),
+            applied.argv().join(" "),
+        ),
+    })
+}
+
+/// `supervisor|platform|argv|env|working-dir` → the real `ProcessSupervisor`
+/// path: install the config as the launch template (which validates it), then
+/// spawn one child through the recording fake factory and report the shaping
+/// that actually reached the spawn spec.
+fn launch_supervisor_digest(rest: &str) -> Result<String, String> {
+    let spec = parse_launch_spec(rest)?;
+    let config = match config_from(&spec) {
+        Ok(config) => config,
+        Err(e) => return Ok(format!("config=Err({e:?})")),
+    };
+    let site = launch_site()?;
+    let factory = Rc::new(RefCell::new(FakeChildFactory::new()));
+    let mut supervisor = ProcessSupervisor::new(
+        PathBuf::from("gudea"),
+        Box::new(Rc::clone(&factory)),
+        SiteIsolationPolicy::strict(),
+        SupervisorOptions::default(),
+    )
+    .map_err(|e| format!("supervisor construction: {e:?}"))?;
+    if let Err(e) = supervisor.set_process_template(Some(config)) {
+        return Ok(format!(
+            "template=rejected;err={e:?};spawned={}",
+            factory.borrow().spawned_count()
+        ));
+    }
+    let child_id = match supervisor.ensure_child(&site) {
+        Ok(id) => id,
+        Err(e) => {
+            return Ok(format!(
+                "template=accepted;spawn=Err({e:?});spawned={}",
+                factory.borrow().spawned_count()
+            ))
+        }
+    };
+    let recorded = factory.borrow();
+    let first = recorded
+        .spawned_specs()
+        .first()
+        .ok_or_else(|| "the fake child factory recorded no spawn spec".to_string())?;
+    Ok(format!(
+        "template=accepted;spawned={};child_id={child_id};spawn_env={};spawn_wd={};\
+         spawn_limits={};spawn_plan={};spawn_argv={}",
+        recorded.spawned_count(),
+        env_policy_label(&first.env),
+        path_label(first.working_dir.as_ref()),
+        limits_label(&first.limits),
+        plan_label(&first.plan),
+        first.argv().join(" "),
+    ))
+}
+
+/// `launch-shaping` mode entry point. The first segment selects the aspect:
+/// `env`, `config`, `spec` or `supervisor` (documented in c114's header).
+pub fn launch_shaping_digest(input: &str) -> Result<String, String> {
+    let (aspect, rest) = input.split_once('|').ok_or_else(|| {
+        "launch-shaping input needs <aspect>|<args> (aspect: env, config, spec, supervisor)"
+            .to_string()
+    })?;
+    match aspect.trim() {
+        "env" => launch_env_digest(rest.trim()),
+        "config" => launch_config_digest(rest.trim()),
+        "spec" => launch_spec_digest(rest.trim()),
+        "supervisor" => launch_supervisor_digest(rest.trim()),
+        other => Err(format!("unknown launch-shaping aspect {other:?}")),
+    }
+}
+
+fn check_launch_shaping(row: &Row, out: &mut ScenarioOutcome) {
+    match launch_shaping_digest(row.input.trim()) {
+        Ok(got) => assert_row(row, out, got),
+        Err(e) => row_fail(row, out, e),
+    }
 }
