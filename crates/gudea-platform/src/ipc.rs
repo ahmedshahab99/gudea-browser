@@ -6,7 +6,7 @@
 //!   big-endian length header followed by exactly that many UTF-8 JSON bytes,
 //!   with strict, typed caps ([`FrameCap`]).
 //! * [`IpcRequest`] / [`IpcResponse`] — owned, serializable message types.
-//! * [`send_request`] / [`recv_response`] as methods on [`IpcChannel`], with
+//! * [`IpcChannel::send`] / [`IpcChannel::recv`] as methods on [`IpcChannel`], with
 //!   the timeout carried as data ([`IpcTimeout`]), plus a single-step
 //!   [`IpcChannel::pump_once`] for callers that want an explicit pump.
 //!

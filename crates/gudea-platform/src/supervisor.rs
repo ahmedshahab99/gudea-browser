@@ -28,6 +28,16 @@
 //!   Resource limits and the sandbox plan ride along on the spec as data
 //!   for the future enforcement layer; they are not OS-applied yet.
 //! * Process keys are strings from `gudea-security`, not PIDs or handles.
+//! * Enforcement requests are **fail-closed** (ADR 0006, Phase 1a): if the
+//!   embedder requests [`EnforcementMode::JobLimits`] via
+//!   [`ProcessSupervisor::set_enforcement_mode`], `ensure_child` runs
+//!   [`crate::sandbox::require_enforceable`] **before** it builds or spawns
+//!   anything. Since no backend exists in this build, the request is refused
+//!   with [`SupervisorError::SandboxUnsupported`] and **no child is spawned**.
+//!   The default [`EnforcementMode::Off`] keeps the previous behavior exactly.
+//!   The post-spawn half of the same rule
+//!   ([`crate::sandbox::require_applied`]) exists in the seam for Phase 1b,
+//!   where a backend can hand back a proof after `Command::spawn`.
 //! * Attestation checks are applied by [`ProcessSupervisor::send`] and
 //!   [`ProcessSupervisor::dispatch`] before any bytes are written; a denied
 //!   attempt writes nothing to the child. Every attempt appends one record to
@@ -53,7 +63,9 @@ use crate::ipc::{
     decode_frame, encode_response, parse_request, ChildHandle, FrameCap, IpcChannel, IpcError,
     IpcRequest, IpcResponse, IpcTimeout,
 };
+use crate::platform::Platform;
 use crate::process::{EnvPolicy, ProcessConfig, ProcessConfigError, ResourceLimits};
+use crate::sandbox::{require_enforceable, EnforcementMode, SandboxError};
 use crate::sandbox_plan::SandboxPlan;
 
 /// Description of one child the supervisor wants to launch.
@@ -756,6 +768,9 @@ pub enum SupervisorError {
     /// validation; no template was installed and the previous one (if any)
     /// is retained.
     InvalidProcessTemplate(ProcessConfigError),
+    /// Enforcement was requested but cannot be applied (unsupported platform
+    /// or no backend in this build). Fail-closed: **no child was spawned**.
+    SandboxUnsupported(SandboxError),
     /// The embedder supplied an empty binary path.
     EmptyBinaryPath,
     /// Child ids were exhausted.
@@ -780,6 +795,11 @@ impl fmt::Display for SupervisorError {
             Self::InvalidProcessTemplate(error) => {
                 write!(f, "invalid process template: {}", error)
             }
+            Self::SandboxUnsupported(error) => write!(
+                f,
+                "sandbox enforcement unavailable, no child spawned: {}",
+                error
+            ),
             Self::EmptyBinaryPath => f.write_str("binary path must not be empty"),
             Self::ChildIdExhausted => f.write_str("child ids exhausted"),
         }
@@ -845,6 +865,10 @@ pub struct ProcessSupervisor {
     /// (Wave 21 Phase 0 bridge). `None` keeps the deny-by-default shaping
     /// of [`ChildSpec::new`].
     process_template: Option<ProcessConfig>,
+    /// Enforcement mode requested by the embedder (ADR 0006, Phase 1a).
+    /// Defaults to [`EnforcementMode::Off`]; any other mode is refused
+    /// fail-closed by [`ProcessSupervisor::ensure_child`] in this build.
+    enforcement_mode: EnforcementMode,
     children: Vec<ManagedProcess>,
     attestations: BTreeMap<String, ProcessCapabilityAttestation>,
     next_child_id: u64,
@@ -878,6 +902,7 @@ impl ProcessSupervisor {
             policy,
             options,
             process_template: None,
+            enforcement_mode: EnforcementMode::Off,
             children: Vec::new(),
             attestations: BTreeMap::new(),
             next_child_id: 1,
@@ -929,6 +954,25 @@ impl ProcessSupervisor {
         self.process_template.as_ref()
     }
 
+    /// Sets the OS-enforcement mode requested for subsequently spawned
+    /// children (ADR 0006, Phase 1a).
+    ///
+    /// The default is [`EnforcementMode::Off`], which applies nothing and
+    /// claims nothing. Requesting [`EnforcementMode::JobLimits`] is
+    /// fail-closed: this build has no enforcement backend, so
+    /// [`Self::ensure_child`] returns
+    /// [`SupervisorError::SandboxUnsupported`] **before spawning** and pool
+    /// contents are left untouched. Already-running children are unaffected
+    /// (nothing was ever enforced on them).
+    pub fn set_enforcement_mode(&mut self, mode: EnforcementMode) {
+        self.enforcement_mode = mode;
+    }
+
+    /// The currently requested enforcement mode.
+    pub fn enforcement_mode(&self) -> EnforcementMode {
+        self.enforcement_mode
+    }
+
     /// Current number of live children.
     pub fn child_count(&self) -> usize {
         self.children.len()
@@ -976,7 +1020,25 @@ impl ProcessSupervisor {
     ///
     /// Reuse refreshes LRU recency. A spawn that would exceed the bound first
     /// kills and removes the least-recently-used child.
+    ///
+    /// # Fail-closed enforcement gate
+    ///
+    /// If an enforcement mode other than [`EnforcementMode::Off`] is set, the
+    /// request is validated first with [`require_enforceable`]; when it cannot
+    /// be applied (unsupported platform, or no backend in this build) the call
+    /// returns [`SupervisorError::SandboxUnsupported`] and **no child is
+    /// spawned** — neither a new child nor a pooled child is used, so an
+    /// enforcement request can never silently serve an unenforced process.
+    /// With the default [`EnforcementMode::Off`], behavior is unchanged.
     pub fn ensure_child(&mut self, site: &SiteInstance) -> Result<u64, SupervisorError> {
+        // Platform detection always succeeds on the three supported OSes. The
+        // fallback is a non-Windows platform on purpose: on a target this
+        // crate has no mapping for, `JobLimits` therefore fails closed instead
+        // of being assumed supported.
+        let host_platform = Platform::detect_or(Platform::Linux);
+        require_enforceable(self.enforcement_mode, host_platform)
+            .map_err(SupervisorError::SandboxUnsupported)?;
+
         if let Placement::Reuse { child_id } = self.placement_for(site) {
             self.touch(child_id);
             return Ok(child_id);
@@ -995,9 +1057,7 @@ impl ProcessSupervisor {
             // Default plan when no template is installed. On the three
             // supported OSes detection always succeeds; the fallback only
             // labels inert data on unsupported targets.
-            SandboxPlan::for_platform(crate::platform::Platform::detect_or(
-                crate::platform::Platform::Linux,
-            )),
+            SandboxPlan::for_platform(host_platform),
         );
         if let Some(template) = &self.process_template {
             spec = spec
@@ -1447,6 +1507,95 @@ mod tests {
         // Clearing works.
         supervisor.set_process_template(None).unwrap();
         assert_eq!(supervisor.process_template(), None);
+    }
+
+    #[test]
+    fn supervisor_defaults_to_off_enforcement_and_still_spawns() {
+        let factory = Rc::new(RefCell::new(FakeChildFactory::new()));
+        let mut supervisor = supervisor(
+            Rc::clone(&factory),
+            SiteIsolationPolicy::default(),
+            options(4),
+        );
+        // Off is the default and stays bit-identical to the previous behavior.
+        assert_eq!(supervisor.enforcement_mode(), EnforcementMode::Off);
+        supervisor.set_enforcement_mode(EnforcementMode::Off);
+        assert_eq!(supervisor.enforcement_mode(), EnforcementMode::Off);
+        assert_eq!(
+            supervisor
+                .ensure_child(&site("https://example.com"))
+                .unwrap(),
+            1
+        );
+        assert_eq!(supervisor.child_count(), 1);
+        assert_eq!(factory.borrow().spawned_count(), 1);
+    }
+
+    #[test]
+    fn supervisor_with_job_limits_spawns_nothing_and_fails_closed() {
+        let factory = Rc::new(RefCell::new(FakeChildFactory::new()));
+        let mut supervisor = supervisor(
+            Rc::clone(&factory),
+            SiteIsolationPolicy::default(),
+            options(4),
+        );
+        supervisor.set_enforcement_mode(EnforcementMode::JobLimits);
+        assert_eq!(supervisor.enforcement_mode(), EnforcementMode::JobLimits);
+
+        let first = supervisor.ensure_child(&site("https://example.com"));
+        let Err(SupervisorError::SandboxUnsupported(error)) = first else {
+            panic!("JobLimits must fail closed before spawning, got {first:?}");
+        };
+        // Deterministic on every OS: Windows reports "no backend", Linux and
+        // macOS report "unsupported"; both refuse before any spawn.
+        assert!(error.to_string().contains("job-limits"), "got {error}");
+        assert!(
+            error.to_string().contains("no OS enforcement applied"),
+            "got {error}"
+        );
+
+        // A second site is refused the same way; nothing is ever spawned.
+        assert!(matches!(
+            supervisor.ensure_child(&site("https://example.org")),
+            Err(SupervisorError::SandboxUnsupported(_))
+        ));
+        assert_eq!(factory.borrow().spawned_count(), 0);
+        assert!(factory.borrow().spawned_specs().is_empty());
+        assert_eq!(supervisor.child_count(), 0);
+    }
+
+    #[test]
+    fn job_limits_request_refuses_reuse_of_an_existing_child() {
+        let factory = Rc::new(RefCell::new(FakeChildFactory::new()));
+        let mut supervisor = supervisor(
+            Rc::clone(&factory),
+            SiteIsolationPolicy::default(),
+            options(4),
+        );
+        let target = site("https://example.com");
+        assert_eq!(supervisor.ensure_child(&target).unwrap(), 1);
+        assert_eq!(supervisor.child_count(), 1);
+
+        // Requesting enforcement afterwards cannot retroactively enforce the
+        // pooled child, so even a reuse placement is refused: the request must
+        // never be satisfied silently by an unenforced process.
+        supervisor.set_enforcement_mode(EnforcementMode::JobLimits);
+        assert!(matches!(
+            supervisor.ensure_child(&target),
+            Err(SupervisorError::SandboxUnsupported(_))
+        ));
+        assert_eq!(supervisor.child_count(), 1);
+        assert_eq!(factory.borrow().spawned_count(), 1);
+    }
+
+    #[test]
+    fn sandbox_unsupported_error_says_no_child_was_spawned() {
+        let message =
+            SupervisorError::SandboxUnsupported(crate::sandbox::SandboxError::NoBackend {
+                mode: EnforcementMode::JobLimits,
+            })
+            .to_string();
+        assert!(message.contains("no child spawned"), "got {message}");
     }
 
     #[test]

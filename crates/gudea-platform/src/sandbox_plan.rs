@@ -8,12 +8,29 @@
 //! [`SandboxPlan::is_enforced`] is always `false`. Serialized plans carry the
 //! same marker so a downstream consumer cannot mistake a plan for a applied
 //! sandbox.
+//!
+//! ## Phase 1a note (ADR 0006)
+//!
+//! The enforcement seam in [`crate::sandbox`] — a requested
+//! [`crate::sandbox::EnforcementMode`], fail-closed gates, an
+//! [`crate::sandbox::AppliedEnforcement`] proof value and the
+//! [`crate::sandbox::EnforcementBackend`] trait — does **not** change anything
+//! in this module. No plan is applied, [`EnforcementStatus`] still has exactly
+//! one variant ([`EnforcementStatus::PlannedNotApplied`]), and
+//! [`SandboxPlan::is_enforced`] still returns `false`. The seam exists so a
+//! future audited backend (ADR 0006 Phase 1b) has a place to plug in; until
+//! that backend exists and is tested, a plan remains a description and nothing
+//! more.
 
 use std::fmt;
 
 use crate::platform::Platform;
 
 /// Honest status marker attached to every generated plan.
+///
+/// Phase 1a of ADR 0006 added the enforcement seam in [`crate::sandbox`] but
+/// not an implementation, so this marker keeps its single value: no plan is
+/// applied by this crate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum EnforcementStatus {
     /// The plan describes primitives but no OS enforcement is performed.
