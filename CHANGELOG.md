@@ -82,9 +82,25 @@ Run as eight parallel agents on disjoint crates, integrated by the lead.
 Verification (final integrated run, 2026-12-13):
 `cargo fmt --all -- --check` clean; `cargo clippy --workspace --all-targets
 -- -D warnings` exit 0 (with the three documented MSRV-clippy allowances);
-`cargo test --workspace` → **4,990 passed, 0 failed, 24 ignored across 168
-suites**; conformance **114 files / 427 scenarios / 426 verified / 1
-allowlisted / 0 failing / 0 pending**.
+`cargo test --workspace` → **4,991 passed, 0 failed, 25 ignored across 168
+suites**; `cargo check --workspace --all-targets` exit 0 on the pinned MSRV
+Rust 1.88; conformance **114 files / 427 scenarios / 426 verified / 1
+allowlisted / 0 failing / 0 pending**. CI green on `ddfdf0b`
+(run 49154757388).
+
+Two integration lessons from this wave's CI debugging, both now enforced
+rather than remembered:
+
+* **Stack-depth caps must be measured, not guessed.** The parser caps were
+  first set to 256/128, which passes on a 2 MiB stack but aborted the Linux
+  runner with `STATUS_STACK_OVERFLOW`. Caps are now measured against real
+  consumption and a guard test drives every recursive parser at its cap on a
+  1 MiB thread.
+* **MSRV must be checked with `--all-targets`.** A test file that only newer
+  rustc accepts (`T = &str` vs `T = str` inference) compiled locally but
+  failed inside `cargo test` on 1.88 with no per-test name. CI now runs
+  `cargo check --workspace --all-targets` on 1.88 as its own annotated step,
+  and test output is de-colorized so failures are never anonymous.
 
 All entries are verified milestones: every wave was built, tested, audited and
 pushed only after a green workspace run. No performance or compatibility
