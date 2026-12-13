@@ -61,6 +61,11 @@ jobs:
         # Tee the output; on failure surface the failing test names and the
         # panic/assert lines as ::error:: annotations (readable via the Checks
         # API without downloading the full log).
+        env:
+          # Without this, cargo/libtest colorize their output and the anchored
+          # greps below match nothing — which is exactly how a failing run can
+          # report only "exit code 101" with no test name.
+          CARGO_TERM_COLOR: never
         run: |
           set +e
           cargo test --workspace 2>&1 | tee test.log
@@ -69,12 +74,21 @@ jobs:
             {
               echo "## Tests failed"
               echo '```'
-              grep -E '^test result: FAILED|^failures:$|^\s{4,}[a-z0-9_:]+$|panicked at|assertion' test.log | head -60
+              grep -E '^test .* FAILED|^test result: FAILED|^failures:$|panicked at|assertion|overflowed its stack|^error: test failed|^error\[|^error:' test.log | head -60
               echo '```'
             } >> "$GITHUB_STEP_SUMMARY"
-            grep -E '^test .* FAILED|panicked at|has overflowed its stack|STATUS_STACK_OVERFLOW|^error: test failed' test.log | head -40 | while IFS= read -r line; do
-              printf '::error::%s\n' "$line"
-            done
+            # Annotate the matched diagnostics; if nothing matched, annotate the
+            # tail of the log so the failure is never anonymous.
+            matched=$(grep -E '^test .* FAILED|panicked at|overflowed its stack|STATUS_STACK_OVERFLOW|^error' test.log | head -40)
+            if [ -n "$matched" ]; then
+              printf '%s\n' "$matched" | while IFS= read -r line; do
+                printf '::error::%s\n' "$line"
+              done
+            else
+              tail -40 test.log | while IFS= read -r line; do
+                printf '::error::(no diagnostic matched, log tail) %s\n' "$line"
+              done
+            fi
           fi
           exit "$code"
 
