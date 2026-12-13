@@ -993,6 +993,7 @@ name = "gudea-tests"
 version = "0.1.0"
 dependencies = [
  "gudea-a11y",
+ "gudea-browser",
  "gudea-css",
  "gudea-dom",
  "gudea-engine",
@@ -1001,6 +1002,7 @@ dependencies = [
  "gudea-javascript",
  "gudea-layout",
  "gudea-network",
+ "gudea-platform",
  "gudea-privacy",
  "gudea-renderer",
  "gudea-security",
