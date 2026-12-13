@@ -72,7 +72,7 @@ jobs:
               grep -E '^test result: FAILED|^failures:$|^\s{4,}[a-z0-9_:]+$|panicked at|assertion' test.log | head -60
               echo '```'
             } >> "$GITHUB_STEP_SUMMARY"
-            grep -E '^test .* FAILED|panicked at' test.log | head -40 | while IFS= read -r line; do
+            grep -E '^test .* FAILED|panicked at|has overflowed its stack|STATUS_STACK_OVERFLOW|^error: test failed' test.log | head -40 | while IFS= read -r line; do
               printf '::error::%s\n' "$line"
             done
           fi
