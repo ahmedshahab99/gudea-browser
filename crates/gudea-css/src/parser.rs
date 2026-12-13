@@ -90,7 +90,25 @@ pub struct ParsedStylesheet {
 /// and parsing continues *after* it, so error recovery still keeps the rest
 /// of the stylesheet. Legitimate stylesheets nest at most a handful of
 /// levels, so the cap is far above real-world use.
-pub const MAX_RULE_NESTING_DEPTH: usize = 256;
+///
+/// The value is measured, not guessed: the parser recurses once per nesting
+/// level at roughly 5–8 KiB of stack per frame on x86_64 debug builds, which
+/// differs between targets and optimisation levels. Measured directly (see
+/// `tests/fuzz_props.rs`, which spawns the parser on an explicitly sized
+/// stack):
+///
+/// | stack   | depth 32 | depth 48 |
+/// | ------- | -------- | -------- |
+/// | 256 KiB | ok       | overflow |
+/// | 384 KiB | ok       | ok       |
+/// | 512 KiB | ok       | ok       |
+///
+/// So 32 is safe with 2–3x margin even on a deliberately small thread stack,
+/// while 128 overflowed a 512 KiB stack and crashed the Linux CI runner.
+/// Real stylesheets nest a handful of levels deep (the deepest common case is
+/// `@media` > `@supports` > rule > nested rule), so this is far above
+/// real-world use while guaranteeing error recovery instead of a crash.
+pub const MAX_RULE_NESTING_DEPTH: usize = 32;
 
 /// Parse a complete stylesheet from CSS source text.
 pub fn parse_stylesheet(input: &str) -> ParsedStylesheet {

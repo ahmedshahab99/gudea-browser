@@ -137,7 +137,14 @@ pub fn parse_supports_condition_from_str(
 /// at-rule with a raw prelude, so error recovery is unchanged. The cap also
 /// bounds the recursion of [`SupportsCondition::to_css`] and of the AST's
 /// `Drop`.
-pub const MAX_SUPPORTS_NESTING_DEPTH: usize = 256;
+///
+/// The value is measured rather than guessed: this parser's frames are much
+/// heavier than the rule parser's (each `not`/paren level builds and returns a
+/// boxed condition), and 256 levels overflowed a 768 KiB test-thread stack.
+/// 32 levels is safe with margin on a 512 KiB stack and still far beyond any
+/// real prelude (the deepest realistic form is
+/// `not (not (display: grid))`).
+pub const MAX_SUPPORTS_NESTING_DEPTH: usize = 32;
 
 /// Maximum number of terms in one `and`/`or` chain of a `@supports`
 /// condition (`a and b and c …`).

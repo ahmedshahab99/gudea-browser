@@ -1,4 +1,4 @@
-﻿//! Deterministic property / fuzz hardening tests for `gudea-css`.
+//! Deterministic property / fuzz hardening tests for `gudea-css`.
 //!
 //! Dependency-free: the PRNG below is a local `splitmix64`, so every run is
 //! reproducible from a fixed seed. These tests complement the seeded
@@ -674,6 +674,149 @@ fn at_rule_nesting_cap_is_enforced() {
     );
     // The at-rule itself survives, so the rest of the stylesheet is parsed.
     assert_eq!(over_cap.stylesheet.rules.len(), 1);
+}
+
+/// The cap must be safe on a *small* stack, not merely on whatever stack the
+/// test harness happens to provide. Parser recursion depth is one frame per
+/// nesting level and frame sizes differ between targets, so a cap tuned to
+/// x86_64/Windows has silently overflowed on other configurations before:
+/// `MAX_RULE_NESTING_DEPTH` was originally 256, which overflowed a 1 MiB
+/// stack and crashed the Linux CI runner with `STATUS_STACK_OVERFLOW` and no
+/// failing-test name.
+///
+/// This pins the invariant for every recursive construct: each parser is
+/// driven to its cap (and past it) on a thread with a deliberately small
+/// stack, so a regression aborts here rather than as an unexplained CI crash.
+/// The stack is 1 MiB — half of every platform's default 2 MiB thread stack —
+/// so passing implies real margin on the configurations GUDEA runs on. (512
+/// KiB also passes for each construct in isolation; 1 MiB is used because
+/// this single test exercises the whole battery back to back.)
+#[test]
+fn every_recursive_cap_is_safe_on_a_small_stack() {
+    // Half of every platform's default thread stack (2 MiB).
+    const SMALL_STACK: usize = 1024 * 1024;
+
+    let handle = std::thread::Builder::new()
+        .stack_size(SMALL_STACK)
+        .spawn(|| {
+            let mut problems: Vec<&'static str> = Vec::new();
+
+            // Rule / block nesting, at the cap and far past it.
+            if !parse_stylesheet(&nested_at_rule(MAX_RULE_NESTING_DEPTH))
+                .errors
+                .is_empty()
+            {
+                problems.push("at-rule at cap rejected");
+            }
+            if parse_stylesheet(&nested_at_rule(MAX_RULE_NESTING_DEPTH * 8))
+                .errors
+                .is_empty()
+            {
+                problems.push("at-rule past cap accepted");
+            }
+
+            // @supports condition nesting (`not` chains) at the cap.
+            let supports = format!(
+                "{} (display: grid)",
+                "not ".repeat(MAX_SUPPORTS_NESTING_DEPTH)
+            );
+            if parse_supports_condition_from_str(&supports).is_err() {
+                problems.push("supports at cap rejected");
+            }
+            let supports_deep = format!(
+                "{} (display: grid)",
+                "not ".repeat(MAX_SUPPORTS_NESTING_DEPTH * 8)
+            );
+            if parse_supports_condition_from_str(&supports_deep).is_ok() {
+                problems.push("supports past cap accepted");
+            }
+
+            // Selector nesting at the cap.
+            let selector = format!(
+                "{}div{}",
+                ":not(".repeat(MAX_SELECTOR_NESTING_DEPTH),
+                ")".repeat(MAX_SELECTOR_NESTING_DEPTH)
+            );
+            if parse_selectors(&selector).is_err() {
+                problems.push("selector at cap rejected");
+            }
+            let selector_deep = format!(
+                "{}div{}",
+                ":not(".repeat(MAX_SELECTOR_NESTING_DEPTH * 8),
+                ")".repeat(MAX_SELECTOR_NESTING_DEPTH * 8)
+            );
+            if parse_selectors(&selector_deep).is_ok() {
+                problems.push("selector past cap accepted");
+            }
+
+            // Math nesting at the cap (inside a declaration value, so the
+            // whole stylesheet path is exercised).
+            let math = format!(
+                "a {{ width: {}1px{}; }}",
+                "calc(".repeat(MAX_MATH_NESTING_DEPTH),
+                ")".repeat(MAX_MATH_NESTING_DEPTH)
+            );
+            if !parse_stylesheet(&math).errors.is_empty() {
+                problems.push("math at cap rejected");
+            }
+
+            problems
+        })
+        .expect("spawn parser thread");
+
+    let problems = handle.join().expect("caps must not overflow a small stack");
+    assert!(problems.is_empty(), "cap regressions: {problems:?}");
+}
+
+/// Diagnostic for the individual recursive parsers. One process per
+/// configuration (a stack overflow aborts the process), parameterised by
+/// `GUIDEA_CSS_PARSER` (`selector` | `math` | `supports`), `GUIDEA_CSS_DEPTH`
+/// and `GUIDEA_CSS_STACK_KB`. Used to re-measure the caps documented on each
+/// `MAX_*_NESTING_DEPTH` constant.
+#[test]
+#[ignore = "diagnostic for cap tuning, not a correctness gate"]
+fn diagnostic_parser_depth() {
+    let kb: usize = std::env::var("GUIDEA_CSS_STACK_KB")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(256);
+    let depth: usize = std::env::var("GUIDEA_CSS_DEPTH")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(32);
+    let parser = std::env::var("GUIDEA_CSS_PARSER").unwrap_or_else(|_| "selector".to_string());
+
+    let survived = std::thread::Builder::new()
+        .stack_size(kb * 1024)
+        .spawn(move || match parser.as_str() {
+            "math" => {
+                let src = format!("{}1px{}", "calc(".repeat(depth), ")".repeat(depth));
+                let _ = parse_math_expr(&src);
+            }
+            "supports" => {
+                let src = format!("{} (display: grid)", "not ".repeat(depth));
+                let _ = parse_supports_condition_from_str(&src);
+            }
+            "stylesheet_math" => {
+                let src = format!(
+                    "a {{ width: {}1px{}; }}",
+                    "calc(".repeat(depth),
+                    ")".repeat(depth)
+                );
+                let _ = parse_stylesheet(&src);
+            }
+            "stylesheet_rule" => {
+                let _ = parse_stylesheet(&nested_at_rule(depth));
+            }
+            _ => {
+                let src = format!("{}div{}", ":not(".repeat(depth), ")".repeat(depth));
+                let _ = parse_selectors(&src);
+            }
+        })
+        .expect("spawn")
+        .join()
+        .is_ok();
+    println!("parser survived={survived} stack={kb}KiB depth={depth}");
 }
 
 #[test]

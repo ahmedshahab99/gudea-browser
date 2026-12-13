@@ -29,7 +29,7 @@ measurement behind it; where a number would go and none exists, the note says
 | --- | --- | --- | --- |
 | DOM | `gudea-dom` | **Implemented and tested** | Arena DOM, events, mutation observers, ranges (incl. selectNode/collapse), collections, forms, foreign namespaces on elements, template contents as a document fragment. 140 tests |
 | HTML engine | `gudea-html` | **Implemented and tested** (documented subset) | Tokenizer/tree builder, adoption agency, table modes, forms, SVG/MathML foreign content (integration points + case tables), fragment parsing (Wave 17 subset), template contents in a separate document fragment (Wave 18), `pre`/`listing` leading-newline rule and `&#x7F;` control-ref error (Wave 23 fidelity fixes). 262 tests + fuzz/property suites. Deferred: frameset, incremental parsing |
-| CSS engine | `gudea-css` | **Implemented and tested** (documented subset) | CSS L3 subset, selectors L4, nesting, `@layer`/`@container`/`@page` ASTs, `@property` rule data and `@supports` ASTs, math, grid, and Wave 23 nesting depth caps (`MAX_RULE_NESTING_DEPTH` 256, `MAX_SELECTOR_NESTING_DEPTH` 64, `MAX_MATH_NESTING_DEPTH` 64, condition-term caps 256) that turned nine stack overflows into typed errors. 260 tests + fuzz/property suites |
+| CSS engine | `gudea-css` | **Implemented and tested** (documented subset) | CSS L3 subset, selectors L4, nesting, `@layer`/`@container`/`@page` ASTs, `@property` rule data and `@supports` ASTs, math, grid, and Wave 23 recursion caps that turned nine stack overflows into typed errors. The caps are **measured against stack depth, not guessed** (`MAX_RULE_NESTING_DEPTH` 32, `MAX_SUPPORTS_NESTING_DEPTH` 32, `MAX_SELECTOR_NESTING_DEPTH` 64, `MAX_MATH_NESTING_DEPTH` 64, condition-term caps 256); a guard test drives every recursive parser at its cap on a 1 MiB thread so a too-deep cap fails locally instead of crashing CI. 260 tests + fuzz/property suites |
 | Style engine | `gudea-engine` | **Implemented and tested** | Cascade layers, container queries, nesting, computed values, `var()`, `@supports` evaluation, `@property` registry subset, `env()` safe-area subset, math, animation interpolation, break/page properties, `:has()` matching. 551 tests across `gudea-css`+`gudea-engine` (260 + 291, measured 2026-12-13) |
 | Font stack | `gudea-font` | **Implemented but not fully tested** | System font discovery, selection, rustybuzz shaping, skrifa outline masks with bounded LRU; bitmap fallback. 26 tests + 4 system-font tests ignored by default (pass with `--ignored` on this host) |
 | Layout engine | `gudea-layout` | **Implemented and tested** (core) | Block/inline/flex/grid/float/table layout, `<canvas>`/`<img>` replaced boxes, constraints, animated overrides, pagination by geometric slicing, hit-testing, atomic-inline `vertical-align`, flex `wrap-reverse` cross-axis mirroring + `space-evenly` (Wave 19), grid `minmax()` sizing via layout-owned track override (Wave 17) and authored-CSS `minmax()` parsing in `gudea-css`/`gudea-engine` (`TrackBreadth::MinMax`; `gudea-css/tests/grid.rs`, `gudea-engine/tests/grid_style.rs`). 297 tests. Pagination splits boxes geometrically, not by formatting-context rules |
@@ -106,10 +106,15 @@ parallel agents on disjoint crates:
   gaps: `catch`/`switch` scopes are not snapshotted, and suspending inside
   `for…of` over a generator re-derives the item list.
 - **Parser hardening** (`gudea-html` / `gudea-css`): nine reproducible
-  **stack overflows** turned into typed errors with documented depth caps
-  (`MAX_RULE_NESTING_DEPTH` 256, `MAX_SELECTOR_NESTING_DEPTH` 64,
-  `MAX_MATH_NESTING_DEPTH` 64, supports/container nesting 256,
-  condition-term caps 256), plus three correctness fixes (an entity-table
+  **stack overflows** turned into typed errors with depth caps that are
+  measured against real stack consumption rather than guessed —
+  `MAX_RULE_NESTING_DEPTH` 32 and `MAX_SUPPORTS_NESTING_DEPTH` 32 (the
+  original 256/128 values overflowed a test-thread stack and crashed the
+  Linux CI runner), `MAX_SELECTOR_NESTING_DEPTH` 64,
+  `MAX_MATH_NESTING_DEPTH` 64, condition-term caps 256 — plus a guard test
+  that runs every recursive parser at its cap on a 1 MiB thread so an
+  over-deep cap fails locally instead of as a nameless CI crash. Three
+  correctness fixes came with it (an entity-table
   panic on a multibyte prefix, the missing `&#x7F;` control-character
   reference error, and the `pre`/`listing` leading-newline rule that broke
   serialize/parse fixed points). New fuzz/property suites in both crates:

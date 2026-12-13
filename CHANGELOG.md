@@ -57,10 +57,13 @@ Run as eight parallel agents on disjoint crates, integrated by the lead.
   `catch`/`switch` scopes are not snapshotted; `for…of` over a generator
   re-derives items across a suspension.
 - **Parser hardening** (`gudea-html`/`gudea-css`): nine reproducible **stack
-  overflows** converted to typed errors behind documented caps
-  (`MAX_RULE_NESTING_DEPTH` 256, `MAX_SELECTOR_NESTING_DEPTH` 64,
-  `MAX_MATH_NESTING_DEPTH` 64, supports/container nesting 256,
-  condition-term caps 256), plus three correctness fixes (entity-table
+  overflows** converted to typed errors behind **measured** caps
+  (`MAX_RULE_NESTING_DEPTH` 32, `MAX_SUPPORTS_NESTING_DEPTH` 32,
+  `MAX_SELECTOR_NESTING_DEPTH` 64, `MAX_MATH_NESTING_DEPTH` 64,
+  condition-term caps 256). The first attempt used 256/128 and still crashed:
+  a guard test now runs every recursive parser at its cap on a 1 MiB thread,
+  so an over-deep cap fails locally instead of as a nameless CI abort. Plus
+  three correctness fixes (entity-table
   panic on a multibyte prefix, missing `&#x7F;` control-ref error,
   `pre`/`listing` leading-newline rule that broke serialize/parse fixed
   points). New fuzz/property suites: html 236 → 262, css 232 → 260.
