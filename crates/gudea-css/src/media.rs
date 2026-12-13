@@ -193,6 +193,18 @@ pub fn parse_media_query_list_from_str(input: &str) -> Result<MediaQueryList, Me
     parse_media_query_list(&r.tokens)
 }
 
+/// Maximum number of `and`-joined feature terms in one media query
+/// (`screen and (a) and (b) …`).
+///
+/// A media query's condition chain is stored as a left-nested binary AST, so
+/// its depth equals the number of terms. `@media` preludes are otherwise
+/// parsed iteratively, but an unbounded chain would still make `Drop` and
+/// [`MediaQueryList::to_css`] recurse without bound — a stack overflow on
+/// input that the parser accepts. At the cap the prelude is rejected with a
+/// [`MediaParseError`]; the stylesheet parser records it and keeps the
+/// at-rule with a raw prelude, so error recovery is unchanged.
+pub const MAX_MEDIA_CONDITION_TERMS: usize = 256;
+
 struct MediaParser<'a> {
     tokens: &'a [SpannedToken],
     pos: usize,
@@ -268,10 +280,19 @@ impl<'a> MediaParser<'a> {
         if media_type.is_none() && matches!(self.peek().map(|t| &t.token), Some(Token::LParen)) {
             condition = Some(self.parse_feature_condition()?);
         }
+        // Count the operands of the `and` chain, not the `and` keywords: a
+        // query with the media type plus `n` features has `n + 1` terms.
+        let mut terms = 1usize;
         loop {
             self.skip_ws();
             if !self.eat_ident("and") {
                 break;
+            }
+            terms += 1;
+            if terms > MAX_MEDIA_CONDITION_TERMS {
+                return Err(self.error(format!(
+                    "media query has more than {MAX_MEDIA_CONDITION_TERMS} 'and' terms"
+                )));
             }
             self.skip_ws();
             if !matches!(self.peek().map(|t| &t.token), Some(Token::LParen)) {

@@ -11250,13 +11250,19 @@ pub fn lookup(name: &str) -> Option<&'static Entity> {
 /// `word` must be an ASCII alphanumeric run: the part of the input after
 /// `&` up to the first non-alphanumeric character. Used for the spec's
 /// longest-match rule on legacy named references (e.g. `not` in `&notit;`).
+///
+/// Entity identifiers are ASCII, so only byte prefixes are candidates. The
+/// prefix is taken with [`str::get`] (which refuses a split code point)
+/// instead of slicing `&word[..len]`, so calling this with a non-ASCII string
+/// cannot panic: such a string simply has no legacy entity prefix.
 pub fn lookup_longest_legacy_prefix(word: &str) -> Option<&'static Entity> {
-    debug_assert!(word.is_ascii(), "entity identifiers are ASCII");
     let mut len = word.len();
     while len > 0 {
-        if let Some(entity) = lookup(&word[..len]) {
-            if entity.legacy_no_semicolon {
-                return Some(entity);
+        if let Some(prefix) = word.get(..len) {
+            if let Some(entity) = lookup(prefix) {
+                if entity.legacy_no_semicolon {
+                    return Some(entity);
+                }
             }
         }
         len -= 1;

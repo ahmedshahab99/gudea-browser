@@ -95,7 +95,11 @@ pub struct SupportsDecl {
 pub fn parse_supports_condition(
     tokens: &[SpannedToken],
 ) -> Result<SupportsCondition, SupportsParseError> {
-    let mut p = SupportsParser { tokens, pos: 0 };
+    let mut p = SupportsParser {
+        tokens,
+        pos: 0,
+        depth: 0,
+    };
     p.skip_ws();
     if p.token().is_none() {
         return Err(p.error("empty @supports condition"));
@@ -122,9 +126,35 @@ pub fn parse_supports_condition_from_str(
     parse_supports_condition(&r.tokens)
 }
 
+/// Maximum nesting depth of `@supports` conditions: nested parenthesised
+/// conditions and nested `not` operators.
+///
+/// `@supports` preludes are parsed by recursive descent; without a cap a
+/// hostile prelude such as `(not (not (not (…))))` nested a few hundred
+/// thousand times would overflow the call stack instead of producing a parse
+/// error. At the cap the prelude is rejected with a
+/// [`SupportsParseError`]; the stylesheet parser records it and keeps the
+/// at-rule with a raw prelude, so error recovery is unchanged. The cap also
+/// bounds the recursion of [`SupportsCondition::to_css`] and of the AST's
+/// `Drop`.
+pub const MAX_SUPPORTS_NESTING_DEPTH: usize = 256;
+
+/// Maximum number of terms in one `and`/`or` chain of a `@supports`
+/// condition (`a and b and c …`).
+///
+/// The chain is stored as a left-nested binary AST, so its depth equals the
+/// number of terms: an unbounded chain would make `Drop` and
+/// [`SupportsCondition::to_css`] recurse without bound (a stack overflow on
+/// otherwise-accepted input). At the cap the prelude is rejected with a
+/// [`SupportsParseError`].
+pub const MAX_CONDITION_TERMS: usize = 256;
+
 struct SupportsParser<'a> {
     tokens: &'a [SpannedToken],
     pos: usize,
+    /// Current condition nesting depth, bounded by
+    /// [`MAX_SUPPORTS_NESTING_DEPTH`].
+    depth: usize,
 }
 
 impl<'a> SupportsParser<'a> {
@@ -153,6 +183,23 @@ impl<'a> SupportsParser<'a> {
         }
     }
 
+    /// Enters one nested condition level, enforcing
+    /// [`MAX_SUPPORTS_NESTING_DEPTH`].
+    ///
+    /// Supports conditions are parsed by recursive descent (parenthesised
+    /// conditions and `not` chains), so without a bound a prelude such as
+    /// `(not (not (not (…))))` would overflow the call stack. The depth is
+    /// left incremented on the error path only, where parsing is abandoned.
+    fn enter_nesting(&mut self) -> Result<(), SupportsParseError> {
+        if self.depth >= MAX_SUPPORTS_NESTING_DEPTH {
+            return Err(self.error(format!(
+                "@supports condition nesting deeper than {MAX_SUPPORTS_NESTING_DEPTH} levels"
+            )));
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
     fn eat_ident(&mut self, word: &str) -> bool {
         match self.token() {
             Some(Token::Ident(name)) if name.eq_ignore_ascii_case(word) => {
@@ -165,10 +212,17 @@ impl<'a> SupportsParser<'a> {
 
     fn parse_or(&mut self) -> Result<SupportsCondition, SupportsParseError> {
         let mut cond = self.parse_and()?;
+        let mut terms = 1usize;
         loop {
             self.skip_ws();
             if !self.eat_ident("or") {
                 break;
+            }
+            terms += 1;
+            if terms > MAX_CONDITION_TERMS {
+                return Err(self.error(format!(
+                    "@supports condition has more than {MAX_CONDITION_TERMS} 'or' terms"
+                )));
             }
             self.skip_ws();
             let rhs = self.parse_and()?;
@@ -179,10 +233,17 @@ impl<'a> SupportsParser<'a> {
 
     fn parse_and(&mut self) -> Result<SupportsCondition, SupportsParseError> {
         let mut cond = self.parse_negation()?;
+        let mut terms = 1usize;
         loop {
             self.skip_ws();
             if !self.eat_ident("and") {
                 break;
+            }
+            terms += 1;
+            if terms > MAX_CONDITION_TERMS {
+                return Err(self.error(format!(
+                    "@supports condition has more than {MAX_CONDITION_TERMS} 'and' terms"
+                )));
             }
             self.skip_ws();
             let rhs = self.parse_negation()?;
@@ -195,7 +256,9 @@ impl<'a> SupportsParser<'a> {
         self.skip_ws();
         if self.eat_ident("not") {
             self.skip_ws();
+            self.enter_nesting()?;
             let inner = self.parse_negation()?;
+            self.depth -= 1;
             Ok(SupportsCondition::Not(Box::new(inner)))
         } else {
             self.parse_atom()
@@ -220,7 +283,9 @@ impl<'a> SupportsParser<'a> {
         }
         self.pos += 1; // consume '('
         self.skip_ws();
+        self.enter_nesting()?;
         let inner = self.parse_or()?;
+        self.depth -= 1;
         self.skip_ws();
         if !matches!(self.token(), Some(Token::RParen)) {
             return Err(self.error("expected ')' to close supports condition"));

@@ -579,9 +579,29 @@ impl PseudoElement {
 // Parsing
 // ---------------------------------------------------------------------------
 
+/// Maximum nesting depth of functional pseudo-class arguments such as
+/// `:not()`, `:is()`, `:where()`, `:has()` and `:nth-child(… of …)`.
+///
+/// Selector parsing is recursive descent, so a hostile selector such as
+/// `:not(:not(:not(…)))` nested a few hundred thousand times would overflow
+/// the call stack (a crash, not a parse error). At the cap the selector is
+/// rejected with a [`ParseError`] instead; the rule that owns it is dropped
+/// with a recorded error, exactly like any other invalid selector. The AST
+/// produced for accepted selectors is at most this deep, which also bounds
+/// the recursion of [`Selector::specificity`] and the serializers.
+///
+/// The value is deliberately conservative: each nesting level costs about six
+/// recursive frames with sizeable debug-build locals, so 256 levels is
+/// already enough to overflow a default 2 MiB test thread (measured), while
+/// real selectors nest a handful of levels. 64 keeps a wide safety margin.
+pub const MAX_SELECTOR_NESTING_DEPTH: usize = 64;
+
 pub(crate) struct SelectorParser<'a> {
     tokens: &'a [SpannedToken],
     pos: usize,
+    /// Current functional-pseudo-class nesting depth, bounded by
+    /// [`MAX_SELECTOR_NESTING_DEPTH`].
+    depth: usize,
 }
 
 impl<'a> SelectorParser<'a> {
@@ -608,6 +628,24 @@ impl<'a> SelectorParser<'a> {
         while matches!(self.peek(), Some(Token::Whitespace)) {
             self.pos += 1;
         }
+    }
+
+    /// Enters one nested functional-pseudo-class argument.
+    ///
+    /// Returns an error once [`MAX_SELECTOR_NESTING_DEPTH`] is reached, so the
+    /// parser never recurses deeper than the cap.
+    fn enter_nesting(&mut self) -> Result<(), ParseError> {
+        if self.depth >= MAX_SELECTOR_NESTING_DEPTH {
+            return Err(self.err(format!(
+                "selector nesting deeper than {MAX_SELECTOR_NESTING_DEPTH} levels"
+            )));
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
+    fn leave_nesting(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
     }
 
     fn err(&self, message: impl Into<String>) -> ParseError {
@@ -909,10 +947,30 @@ impl<'a> SelectorParser<'a> {
                 }
                 let lower = fname.to_ascii_lowercase();
                 let class = match lower.as_str() {
-                    "not" => PseudoClass::Not(self.parse_nested_list()?),
-                    "is" => PseudoClass::Is(self.parse_nested_list()?),
-                    "where" => PseudoClass::Where(self.parse_nested_list()?),
-                    "has" => PseudoClass::Has(self.parse_relative_nested_list()?),
+                    "not" => {
+                        self.enter_nesting()?;
+                        let list = self.parse_nested_list();
+                        self.leave_nesting();
+                        PseudoClass::Not(list?)
+                    }
+                    "is" => {
+                        self.enter_nesting()?;
+                        let list = self.parse_nested_list();
+                        self.leave_nesting();
+                        PseudoClass::Is(list?)
+                    }
+                    "where" => {
+                        self.enter_nesting()?;
+                        let list = self.parse_nested_list();
+                        self.leave_nesting();
+                        PseudoClass::Where(list?)
+                    }
+                    "has" => {
+                        self.enter_nesting()?;
+                        let list = self.parse_relative_nested_list();
+                        self.leave_nesting();
+                        PseudoClass::Has(list?)
+                    }
                     "nth-child" => {
                         let (a, b) = self.parse_an_plus_b()?;
                         let save = self.pos;
@@ -921,7 +979,10 @@ impl<'a> SelectorParser<'a> {
                             Some(Token::Ident(n)) if n.eq_ignore_ascii_case("of") => {
                                 self.pos += 1;
                                 self.skip_ws();
-                                Some(self.parse_list()?)
+                                self.enter_nesting()?;
+                                let list = self.parse_list();
+                                self.leave_nesting();
+                                Some(list?)
                             }
                             _ => {
                                 self.pos = save;
@@ -1211,6 +1272,7 @@ pub fn parse_selectors(input: &str) -> Result<SelectorList, Vec<ParseError>> {
     let mut p = SelectorParser {
         tokens: &r.tokens,
         pos: 0,
+        depth: 0,
     };
     match p.parse_list() {
         Ok(list) => {
@@ -1236,7 +1298,11 @@ pub fn parse_selectors(input: &str) -> Result<SelectorList, Vec<ParseError>> {
 pub(crate) fn parse_selector_list_from_tokens(
     tokens: &[SpannedToken],
 ) -> Result<SelectorList, ParseError> {
-    let mut p = SelectorParser { tokens, pos: 0 };
+    let mut p = SelectorParser {
+        tokens,
+        pos: 0,
+        depth: 0,
+    };
     let list = p.parse_list()?;
     p.skip_ws();
     if p.pos < tokens.len() {

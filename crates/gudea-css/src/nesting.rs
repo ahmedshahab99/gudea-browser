@@ -75,42 +75,96 @@ fn has_nesting(step: &Step) -> bool {
         .any(|s| matches!(s, SimpleSelector::Nesting))
 }
 
-/// Expand the first `&` in `steps`, recursing into the tail for further ones.
+/// Expand every `&` in `steps` against `parents`, returning all resulting
+/// selector paths (the cross product of the parent list for each `&`).
+///
+/// This is an iterative depth-first expansion. The recursive form recursed
+/// once per `&`-bearing compound, so a hostile selector such as `& & & …`
+/// repeated a few hundred thousand times would overflow the call stack. The
+/// explicit work stack below never grows the call stack, and it produces the
+/// expansions in exactly the same order as the previous recursive
+/// implementation (parents in list order, depth first).
 fn expand_steps(steps: &[Step], parents: &[Vec<Step>]) -> Vec<Vec<Step>> {
-    let k = match steps.iter().position(has_nesting) {
-        Some(k) => k,
-        None => return vec![steps.to_vec()],
-    };
-    // Other simple selectors sharing the compound with `&` belong on the
-    // parent's subject compound: `&:hover` → `<parent>:hover`.
-    let extra: Vec<SimpleSelector> = steps[k]
-        .compound
-        .0
-        .iter()
-        .filter(|s| !matches!(s, SimpleSelector::Nesting))
-        .cloned()
-        .collect();
-
-    let mut out = Vec::new();
-    for parent in parents {
-        let mut p = parent.clone();
-        if let Some(last) = p.last_mut() {
-            last.compound.0.extend(extra.iter().cloned());
-        }
-        // The combinator that led to `&` now leads into the parent selector.
-        if let Some(combo) = steps[k].combo {
-            if let Some(first) = p.first_mut() {
-                first.combo = Some(combo);
+    // Fast path: a single parent means there is no cross product at all, so
+    // every `&`-bearing compound is simply replaced in place in one linear
+    // pass. (The general path below copies a growing prefix per `&`, which is
+    // quadratic when a hostile selector contains thousands of them.)
+    if let [parent] = parents {
+        let mut result: Vec<Step> = Vec::with_capacity(steps.len() + parent.len());
+        for step in steps {
+            if !has_nesting(step) {
+                result.push(step.clone());
+                continue;
             }
+            // Other simple selectors sharing the compound with `&` belong on
+            // the parent's subject compound: `&:hover` → `<parent>:hover`.
+            let extra: Vec<SimpleSelector> = step
+                .compound
+                .0
+                .iter()
+                .filter(|s| !matches!(s, SimpleSelector::Nesting))
+                .cloned()
+                .collect();
+            let mut p = parent.clone();
+            if let Some(last) = p.last_mut() {
+                last.compound.0.extend(extra);
+            }
+            // The combinator that led to `&` now leads into the parent
+            // selector.
+            if let Some(combo) = step.combo {
+                if let Some(first) = p.first_mut() {
+                    first.combo = Some(combo);
+                }
+            }
+            result.extend(p);
         }
-        let mut built = Vec::with_capacity(steps.len() + p.len());
-        built.extend_from_slice(&steps[..k]);
-        built.extend(p);
-        for tail in expand_steps(&steps[k + 1..], parents) {
-            let mut combined = built.clone();
-            combined.extend(tail);
-            out.push(combined);
+        return vec![result];
+    }
+    // A pending expansion: the already-built prefix and the index of the next
+    // step in `steps` to process.
+    let mut out: Vec<Vec<Step>> = Vec::new();
+    let mut pending: Vec<(Vec<Step>, usize)> = vec![(Vec::new(), 0)];
+    while let Some((prefix, next)) = pending.pop() {
+        let k = match steps[next..].iter().position(has_nesting) {
+            Some(offset) => next + offset,
+            None => {
+                // No further `&`: the rest of `steps` is final.
+                let mut combined = prefix;
+                combined.extend_from_slice(&steps[next..]);
+                out.push(combined);
+                continue;
+            }
+        };
+        // Other simple selectors sharing the compound with `&` belong on the
+        // parent's subject compound: `&:hover` → `<parent>:hover`.
+        let extra: Vec<SimpleSelector> = steps[k]
+            .compound
+            .0
+            .iter()
+            .filter(|s| !matches!(s, SimpleSelector::Nesting))
+            .cloned()
+            .collect();
+        // Push the parents in reverse so that the first parent is expanded
+        // first (the depth-first order of the recursive implementation).
+        let mut branch: Vec<(Vec<Step>, usize)> = Vec::with_capacity(parents.len());
+        for parent in parents {
+            let mut p = parent.clone();
+            if let Some(last) = p.last_mut() {
+                last.compound.0.extend(extra.iter().cloned());
+            }
+            // The combinator that led to `&` now leads into the parent
+            // selector.
+            if let Some(combo) = steps[k].combo {
+                if let Some(first) = p.first_mut() {
+                    first.combo = Some(combo);
+                }
+            }
+            let mut built = prefix.clone();
+            built.extend_from_slice(&steps[next..k]);
+            built.extend(p);
+            branch.push((built, k + 1));
         }
+        pending.extend(branch.into_iter().rev());
     }
     out
 }

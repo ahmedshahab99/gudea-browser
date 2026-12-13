@@ -161,10 +161,32 @@ impl From<MathParseError> for ParseError {
     }
 }
 
+/// Maximum nesting depth of math values: nested parentheses and nested
+/// `calc()`/`min()`/`max()`/`clamp()` calls (and spaced unary signs, which are
+/// also parsed recursively).
+///
+/// The math parser is recursive descent; without a cap a value such as
+/// `calc(calc(calc(…)))` nested a few hundred thousand times would overflow
+/// the call stack. At the cap the value is rejected with a
+/// [`MathParseError`] (recorded as a stylesheet error) while the declaration
+/// itself is kept verbatim, so CSS error recovery is unchanged. The cap also
+/// bounds the recursion of [`MathExpr::to_css`] and of the AST's `Drop`.
+///
+/// The value is deliberately conservative: each nesting level costs three
+/// recursive frames (`parse_sum` → `parse_product` → `parse_value`) with
+/// sizeable debug-build frames, so 256 levels is already enough to overflow a
+/// default 2 MiB test thread (measured), while real `calc()` nesting is a
+/// handful of levels at most. 64 keeps a wide safety margin.
+pub const MAX_MATH_NESTING_DEPTH: usize = 64;
+
 /// Parse a math expression from a token slice, requiring all tokens to be
 /// consumed (apart from trailing whitespace).
 pub fn parse_math_expr_from_tokens(tokens: &[SpannedToken]) -> Result<MathExpr, MathParseError> {
-    let mut p = MathParser { tokens, pos: 0 };
+    let mut p = MathParser {
+        tokens,
+        pos: 0,
+        depth: 0,
+    };
     p.skip_ws();
     let expr = p.parse_sum()?;
     p.skip_ws();
@@ -189,6 +211,8 @@ pub fn parse_math_expr(input: &str) -> Result<MathExpr, MathParseError> {
 struct MathParser<'a> {
     tokens: &'a [SpannedToken],
     pos: usize,
+    /// Current nesting depth, bounded by [`MAX_MATH_NESTING_DEPTH`].
+    depth: usize,
 }
 
 impl<'a> MathParser<'a> {
@@ -235,6 +259,21 @@ impl<'a> MathParser<'a> {
         } else {
             false
         }
+    }
+
+    /// Enters one nested math value, enforcing [`MAX_MATH_NESTING_DEPTH`].
+    ///
+    /// The depth is left incremented on the error path, but that is harmless:
+    /// the parse is abandoned as soon as an error is returned and the parser
+    /// is dropped.
+    fn enter_nesting(&mut self) -> Result<(), MathParseError> {
+        if self.depth >= MAX_MATH_NESTING_DEPTH {
+            return Err(self.error(format!(
+                "math expression nesting deeper than {MAX_MATH_NESTING_DEPTH} levels"
+            )));
+        }
+        self.depth += 1;
+        Ok(())
     }
 
     /// `calc-sum = calc-product ( ('+' | '-') whitespace+ calc-product )*`.
@@ -323,7 +362,9 @@ impl<'a> MathParser<'a> {
             let negative = matches!(self.token(), Some(Token::Delim('-')));
             self.pos += 1;
             self.skip_ws();
+            self.enter_nesting()?;
             let inner = self.parse_value()?;
+            self.depth -= 1;
             return Ok(if negative {
                 MathExpr::Sub(
                     Box::new(MathExpr::Number {
@@ -358,6 +399,7 @@ impl<'a> MathParser<'a> {
             Token::Function(ref name) => {
                 let lower = name.to_ascii_lowercase();
                 self.pos += 1; // consume the function token (its '(' is already consumed)
+                self.enter_nesting()?;
                 let expr = match lower.as_str() {
                     "calc" => {
                         let inner = self.parse_sum()?;
@@ -402,12 +444,15 @@ impl<'a> MathParser<'a> {
                         return Err(self.error(format!("unsupported math function {}", name)));
                     }
                 };
+                self.depth -= 1;
                 Ok(expr)
             }
             Token::LParen => {
                 self.pos += 1; // consume '('
+                self.enter_nesting()?;
                 let inner = self.parse_sum()?;
                 self.expect_rparen()?;
+                self.depth -= 1;
                 Ok(MathExpr::Group(Box::new(inner)))
             }
             _ => Err(self.error("expected a number, length, percentage, or math function")),

@@ -236,7 +236,11 @@
 //! * Form insertion: nested `<form>` ignored with a parse error, `</form>`
 //!   clears the form pointer, nested `<button>` implicitly closes the previous
 //!   one, `textarea` strips one leading LF from RCDATA — **Implemented and
-//!   tested** in `tests/forms.rs`.
+//!   tested** in `tests/forms.rs`. The same "ignore one leading LF" rule is
+//!   applied to `pre` and `listing` (the flag is cancelled by any token other
+//!   than the immediately following character data), which also keeps
+//!   parse → serialize → parse a fixed point for those elements —
+//!   **Implemented and tested** in `tests/conformance_states.rs`.
 //! * After-body modes do not pop the stack; non-whitespace trailing characters
 //!   are parse errors reprocessed at the current node — **Implemented and
 //!   tested** in `tests/parsing.rs` and `tests/adoption_agency.rs`.
@@ -1213,9 +1217,12 @@ struct TreeBuilder {
     /// DOM data model; this pointer exists only to enforce the nested-form
     /// parse rule.
     form_element: Option<NodeId>,
-    /// Set when a `<textarea>` is inserted. The HTML "ignore the next LF
-    /// token" rule strips one leading newline from its RCDATA content.
-    textarea_leading_lf: bool,
+    /// Set when an element for which the HTML "ignore one leading LF" rule
+    /// applies is inserted: `textarea` (RCDATA) plus `pre` and `listing`.
+    /// The rule strips one U+000A from the *immediately following* character
+    /// token, which is why any other token clears the flag (see
+    /// [`TreeBuilder::process`]).
+    pending_leading_lf: bool,
     /// Fragment parsing (see [`parse_fragment`]): when set, no
     /// `html`/`head`/`body` elements are created for the content, `ensure_*`
     /// helpers are no-ops returning the current node, and the scaffold stack
@@ -1248,7 +1255,7 @@ impl TreeBuilder {
             foster_parenting: false,
             afe: Vec::new(),
             form_element: None,
-            textarea_leading_lf: false,
+            pending_leading_lf: false,
             fragment: false,
             scaffolds: Vec::new(),
             template_modes: Vec::new(),
@@ -1299,7 +1306,7 @@ impl TreeBuilder {
         // The context element is not a start-tag token in the source, so the
         // "ignore one leading LF" rule for a real <textarea> must not eat
         // the fragment's first character.
-        builder.textarea_leading_lf = false;
+        builder.pending_leading_lf = false;
         builder.scaffolds = builder.open.clone();
         builder
     }
@@ -1521,6 +1528,13 @@ impl TreeBuilder {
         // the buffered characters and is then reprocessed in the restored mode.
         if !matches!(token, Token::Character(_)) && !self.pending_table_text.is_empty() {
             self.flush_table_text();
+        }
+        // The "ignore one leading LF" rule for `textarea`/`pre`/`listing`
+        // applies only to the character token that immediately follows the
+        // start tag; any other token cancels it. This runs before dispatch, so
+        // the start tag that *sets* the flag in this call is unaffected.
+        if !matches!(token, Token::Character(_)) {
+            self.pending_leading_lf = false;
         }
         match token {
             Token::Doctype {
@@ -1828,8 +1842,10 @@ impl TreeBuilder {
         if name == "form" {
             self.form_element = Some(el);
         }
-        if name == "textarea" {
-            self.textarea_leading_lf = true;
+        if matches!(name, "textarea" | "pre" | "listing") {
+            // WHATWG: "If the next token is a U+000A LINE FEED (LF) character
+            // token, then ignore that token."
+            self.pending_leading_lf = true;
         }
         if is_formatting(name) {
             self.push_afe(el, name, attributes);
@@ -2090,8 +2106,8 @@ impl TreeBuilder {
             // `<form>` is a new form rather than a nested one.
             self.form_element = None;
         }
-        if name == "textarea" {
-            self.textarea_leading_lf = false;
+        if matches!(name.as_str(), "textarea" | "pre" | "listing") {
+            self.pending_leading_lf = false;
         }
         match name.as_str() {
             "body" => {
@@ -2259,12 +2275,15 @@ impl TreeBuilder {
     }
 
     fn insert_text_in_body(&mut self, text: &str) {
-        // HTML preprocessing rule for `<textarea>`: ignore one leading LF in
-        // its RCDATA so `<textarea>\ntext</textarea>` stores just `text`.
-        // The tokenizer emits the whole RCDATA run as a single Character
-        // token, so this runs exactly once per textarea.
-        let text = if self.textarea_leading_lf {
-            self.textarea_leading_lf = false;
+        // HTML preprocessing rule for `<textarea>`, `<pre>` and `<listing>`:
+        // ignore one leading LF so `<pre>\ntext</pre>` stores just `text`
+        // (and the DOM serializer's protective newline after those tags
+        // re-parses to the same tree, i.e. parse → serialize → parse is a
+        // fixed point). The tokenizer emits a whole RCDATA run as a single
+        // Character token, so this runs exactly once per element; any other
+        // token cancels the rule (see `process`).
+        let text = if self.pending_leading_lf {
+            self.pending_leading_lf = false;
             if let Some(rest) = text.strip_prefix('\n') {
                 rest
             } else {

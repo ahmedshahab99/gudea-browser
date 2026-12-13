@@ -1930,7 +1930,10 @@ fn map_numeric_reference(value: u64) -> (char, Option<&'static str>) {
             Some("a control character reference (C1 code point) was used"),
         );
     }
-    if v < 0x20 && !matches!(v, 0x09 | 0x0A | 0x0C | 0x0D) {
+    // Control characters other than ASCII whitespace are a parse error (the
+    // reference is still decoded): C0 controls except TAB/LF/FF/CR, plus
+    // U+007F DEL, which the WHATWG spec also counts as a control.
+    if (v < 0x20 || v == 0x7F) && !matches!(v, 0x09 | 0x0A | 0x0C | 0x0D) {
         return (
             char::from_u32(v).unwrap(),
             Some("a control character reference was used"),

@@ -112,7 +112,11 @@ pub enum ContainerValue {
 pub fn parse_container_condition(
     tokens: &[SpannedToken],
 ) -> Result<ContainerCondition, ContainerParseError> {
-    let mut p = ContainerParser { tokens, pos: 0 };
+    let mut p = ContainerParser {
+        tokens,
+        pos: 0,
+        depth: 0,
+    };
     p.skip_ws();
     if p.token().is_none() {
         return Ok(ContainerCondition {
@@ -162,9 +166,31 @@ pub fn parse_container_condition_from_str(
     parse_container_condition(&r.tokens)
 }
 
+/// Maximum nesting depth of `@container` queries: nested parenthesised
+/// conditions and nested `not` operators.
+///
+/// The prelude parser is recursive descent; without a cap a hostile prelude
+/// such as `((((…))))` nested a few hundred thousand times would overflow the
+/// call stack instead of producing a parse error. At the cap the prelude is
+/// rejected with a [`ContainerParseError`]; the stylesheet parser records it
+/// and keeps the at-rule, so error recovery is unchanged. The cap also bounds
+/// the recursion of [`ContainerCondition::to_css`] and of the AST's `Drop`.
+pub const MAX_CONTAINER_NESTING_DEPTH: usize = 256;
+
+/// Maximum number of terms in one `and`/`or` chain of a `@container` query.
+///
+/// The chain is stored as a left-nested binary AST, so its depth equals the
+/// number of terms; an unbounded chain would make `Drop` and
+/// [`ContainerCondition::to_css`] recurse without bound. At the cap the
+/// prelude is rejected with a [`ContainerParseError`].
+pub const MAX_CONDITION_TERMS: usize = 256;
+
 struct ContainerParser<'a> {
     tokens: &'a [SpannedToken],
     pos: usize,
+    /// Current query nesting depth, bounded by
+    /// [`MAX_CONTAINER_NESTING_DEPTH`].
+    depth: usize,
 }
 
 impl<'a> ContainerParser<'a> {
@@ -191,6 +217,19 @@ impl<'a> ContainerParser<'a> {
         }
     }
 
+    /// Enters one nested query level, enforcing
+    /// [`MAX_CONTAINER_NESTING_DEPTH`]. The depth is left incremented on the
+    /// error path only, where parsing is abandoned.
+    fn enter_nesting(&mut self) -> Result<(), ContainerParseError> {
+        if self.depth >= MAX_CONTAINER_NESTING_DEPTH {
+            return Err(self.error(format!(
+                "@container query nesting deeper than {MAX_CONTAINER_NESTING_DEPTH} levels"
+            )));
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
     fn eat_ident(&mut self, word: &str) -> bool {
         match self.token() {
             Some(Token::Ident(name)) if name.eq_ignore_ascii_case(word) => {
@@ -203,10 +242,17 @@ impl<'a> ContainerParser<'a> {
 
     fn parse_or(&mut self) -> Result<ContainerQuery, ContainerParseError> {
         let mut query = self.parse_and()?;
+        let mut terms = 1usize;
         loop {
             self.skip_ws();
             if !self.eat_ident("or") {
                 break;
+            }
+            terms += 1;
+            if terms > MAX_CONDITION_TERMS {
+                return Err(self.error(format!(
+                    "@container query has more than {MAX_CONDITION_TERMS} 'or' terms"
+                )));
             }
             self.skip_ws();
             let rhs = self.parse_and()?;
@@ -217,10 +263,17 @@ impl<'a> ContainerParser<'a> {
 
     fn parse_and(&mut self) -> Result<ContainerQuery, ContainerParseError> {
         let mut query = self.parse_negation()?;
+        let mut terms = 1usize;
         loop {
             self.skip_ws();
             if !self.eat_ident("and") {
                 break;
+            }
+            terms += 1;
+            if terms > MAX_CONDITION_TERMS {
+                return Err(self.error(format!(
+                    "@container query has more than {MAX_CONDITION_TERMS} 'and' terms"
+                )));
             }
             self.skip_ws();
             let rhs = self.parse_negation()?;
@@ -233,7 +286,10 @@ impl<'a> ContainerParser<'a> {
         self.skip_ws();
         if self.eat_ident("not") {
             self.skip_ws();
-            Ok(ContainerQuery::Not(Box::new(self.parse_negation()?)))
+            self.enter_nesting()?;
+            let inner = self.parse_negation()?;
+            self.depth -= 1;
+            Ok(ContainerQuery::Not(Box::new(inner)))
         } else {
             self.parse_atom()
         }
@@ -258,7 +314,9 @@ impl<'a> ContainerParser<'a> {
         }
         self.pos += 1; // consume '('
         self.skip_ws();
+        self.enter_nesting()?;
         let inner = self.parse_or()?;
+        self.depth -= 1;
         self.skip_ws();
         if !matches!(self.token(), Some(Token::RParen)) {
             return Err(self.error("expected ')' to close container query"));

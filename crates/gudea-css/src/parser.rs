@@ -79,6 +79,19 @@ pub struct ParsedStylesheet {
     pub errors: Vec<ParseError>,
 }
 
+/// Maximum nesting depth of rule lists and style blocks the parser descends
+/// into: `@media`-in-`@media`, `@supports`-in-`@supports`, `@layer` blocks,
+/// nested style rules (CSS Nesting) and any combination of those.
+///
+/// The stylesheet parser is a recursive-descent parser: without a limit a
+/// hostile stylesheet such as `@media x {` repeated a few hundred thousand
+/// times would overflow the call stack — a process crash, not a parse error.
+/// At the cap the offending block is skipped with a recorded [`ParseError`]
+/// and parsing continues *after* it, so error recovery still keeps the rest
+/// of the stylesheet. Legitimate stylesheets nest at most a handful of
+/// levels, so the cap is far above real-world use.
+pub const MAX_RULE_NESTING_DEPTH: usize = 256;
+
 /// Parse a complete stylesheet from CSS source text.
 pub fn parse_stylesheet(input: &str) -> ParsedStylesheet {
     let mut p = Parser::new(input);
@@ -96,6 +109,37 @@ struct Parser<'a> {
     tokens: Vec<SpannedToken>,
     pos: usize,
     errors: Vec<ParseError>,
+    /// Current rule/block nesting depth, bounded by [`MAX_RULE_NESTING_DEPTH`].
+    depth: usize,
+}
+
+/// The kind of token that closes an opened block, used by the iterative
+/// [`Parser::consume_block_range`] scan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Closing {
+    Brace,
+    Bracket,
+    Paren,
+}
+
+/// If `token` opens a block, the kind of token that closes it.
+fn opens_block(token: &Token) -> Option<Closing> {
+    match token {
+        Token::LBrace => Some(Closing::Brace),
+        Token::LBracket => Some(Closing::Bracket),
+        Token::LParen | Token::Function(_) => Some(Closing::Paren),
+        _ => None,
+    }
+}
+
+/// If `token` closes a block, its kind.
+fn closes_block(token: &Token) -> Option<Closing> {
+    match token {
+        Token::RBrace => Some(Closing::Brace),
+        Token::RBracket => Some(Closing::Bracket),
+        Token::RParen => Some(Closing::Paren),
+        _ => None,
+    }
 }
 
 impl<'a> Parser<'a> {
@@ -106,6 +150,7 @@ impl<'a> Parser<'a> {
             tokens: r.tokens,
             pos: 0,
             errors: r.errors,
+            depth: 0,
         }
     }
 
@@ -232,9 +277,23 @@ impl<'a> Parser<'a> {
                     prelude_end = self.pos;
                     let lower = name.to_ascii_lowercase();
                     if matches!(lower.as_str(), "media" | "supports" | "container" | "layer") {
-                        self.pos += 1; // consume `{`
-                        let rules = self.parse_rule_list(false);
-                        block = AtRuleBlock::Rules(rules);
+                        if self.depth >= MAX_RULE_NESTING_DEPTH {
+                            // Depth cap: skip the block iteratively instead of
+                            // recursing (see `MAX_RULE_NESTING_DEPTH`). The
+                            // at-rule itself is kept with an empty rule list so
+                            // serialization still round-trips.
+                            self.err_here(format!(
+                                "at-rule block nesting deeper than {MAX_RULE_NESTING_DEPTH} levels; block skipped"
+                            ));
+                            let _ = self.consume_block_range();
+                            block = AtRuleBlock::Rules(Vec::new());
+                        } else {
+                            self.pos += 1; // consume `{`
+                            self.depth += 1;
+                            let rules = self.parse_rule_list(false);
+                            self.depth -= 1;
+                            block = AtRuleBlock::Rules(rules);
+                        }
                     } else {
                         let (open, close) = self.consume_block_range();
                         block_start_byte = self.tokens.get(open).map(|t| t.start).unwrap_or(0);
@@ -384,6 +443,9 @@ impl<'a> Parser<'a> {
             tokens: interior,
             pos: 0,
             errors: Vec::new(),
+            // The interior inherits the nesting level of the block it came
+            // from, so the depth cap counts the whole stylesheet.
+            depth: self.depth,
         };
         let mut declarations = Vec::new();
         let mut nested = Vec::new();
@@ -405,8 +467,19 @@ impl<'a> Parser<'a> {
                     // serializer always emits `;` after a declaration that
                     // precedes a nested rule, so accepted input round-trips.
                     if sub.looks_like_nested_rule() {
-                        if let Some(rule) = sub.parse_qualified_rule(true) {
-                            nested.push(NestedRule::Style(rule));
+                        if sub.depth >= MAX_RULE_NESTING_DEPTH {
+                            // Depth cap: skip the whole nested rule (prelude
+                            // and block) without recursing.
+                            sub.err_here(format!(
+                                "nested rule nesting deeper than {MAX_RULE_NESTING_DEPTH} levels; rule skipped"
+                            ));
+                            sub.skip_nested_rule();
+                        } else {
+                            sub.depth += 1;
+                            if let Some(rule) = sub.parse_qualified_rule(true) {
+                                nested.push(NestedRule::Style(rule));
+                            }
+                            sub.depth -= 1;
                         }
                     } else if let Some(decl) = sub.parse_declaration() {
                         declarations.push(decl);
@@ -570,35 +643,70 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Skips one whole nested style rule (its prelude up to and including its
+    /// balanced `{ … }` block) without recursing into it. Used when the
+    /// nesting depth cap is reached.
+    fn skip_nested_rule(&mut self) {
+        loop {
+            match self.peek() {
+                None | Some(Token::RBrace) => return,
+                Some(Token::Semicolon) => {
+                    self.pos += 1;
+                    return;
+                }
+                Some(Token::LBrace) => {
+                    let _ = self.consume_block_range();
+                    return;
+                }
+                Some(_) => self.skip_one_component_value(),
+            }
+        }
+    }
+
     /// Consume a balanced block starting at the current open token
     /// (`{`, `[`, `(` or function). Returns `(open_index, close_index)`
     /// where `close_index` is the index of the closing token, or `None`
     /// when the block was terminated by EOF. The interior of the block is
     /// `open_index + 1 .. close_index.unwrap_or(tokens.len())`.
+    ///
+    /// The scan is iterative (an explicit stack of expected closing tokens),
+    /// not recursive: a declaration value such as `a { b: ((((…)))) }` may
+    /// contain an unbounded number of nested blocks and recursive descent
+    /// would overflow the call stack. For EOF-terminated input one
+    /// "unexpected EOF" error is recorded per still-unclosed block, exactly
+    /// matching the previous recursive implementation.
     fn consume_block_range(&mut self) -> (usize, Option<usize>) {
         let open = self.pos;
         let close_kind = match self.tokens.get(self.pos).map(|t| &t.token) {
-            Some(Token::LBrace) => Token::RBrace,
-            Some(Token::LBracket) => Token::RBracket,
-            Some(Token::LParen | Token::Function(_)) => Token::RParen,
+            Some(Token::LBrace) => Closing::Brace,
+            Some(Token::LBracket) => Closing::Bracket,
+            Some(Token::LParen | Token::Function(_)) => Closing::Paren,
             _ => return (open, None),
         };
         self.pos += 1;
+        let mut expected: Vec<Closing> = vec![close_kind];
         loop {
-            match self.peek() {
+            match self.tokens.get(self.pos).map(|t| &t.token) {
                 None => {
-                    self.err_here("unexpected EOF inside a block");
+                    // One error per unclosed block (matches the recursive
+                    // implementation this replaces).
+                    for _ in 0..expected.len() {
+                        self.err_here("unexpected EOF inside a block");
+                    }
                     return (open, None);
                 }
-                Some(t) if std::mem::discriminant(t) == std::mem::discriminant(&close_kind) => {
+                Some(token) if closes_block(token) == expected.last().copied() => {
                     let close = self.pos;
                     self.pos += 1;
-                    return (open, Some(close));
+                    expected.pop();
+                    if expected.is_empty() {
+                        return (open, Some(close));
+                    }
                 }
-                Some(Token::LBrace | Token::LBracket | Token::LParen | Token::Function(_)) => {
-                    let _ = self.consume_block_range();
-                }
-                Some(_) => {
+                Some(token) => {
+                    if let Some(closing) = opens_block(token) {
+                        expected.push(closing);
+                    }
                     self.pos += 1;
                 }
             }
